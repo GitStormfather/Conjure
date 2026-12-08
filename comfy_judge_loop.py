@@ -17,7 +17,7 @@ import html, ipaddress, socket
 import urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob
-import comfy_builder, comfy_agent, comfy_feedback, comfy_models, comfy_profile, comfy_templates
+import comfy_builder, comfy_agent, comfy_civitai, comfy_feedback, comfy_models, comfy_profile, comfy_tags, comfy_templates
 
 # ================== DEFAULTS - do not edit, your settings go in ==================
 # ================== comfy_judge_settings.py (created on first run) ===============
@@ -505,6 +505,109 @@ PROTECTED = r"<lora:[^>]+>|embedding:[^\s,()]+|\bscore_\d+(?:_up)?\b|\b(?:source
 def keep_protected(new, old):
     lost = [t for t in dict.fromkeys(re.findall(PROTECTED, old)) if t not in new]
     return ", ".join(lost + [new]) if lost else new
+
+
+# ----------------------------- Danbooru tags for tag-trained models ----------
+TAG_STYLES = ("pony", "anime_tags")
+TAG_ASK = """You write prompts for an anime image model trained on Danbooru tags.
+USER REQUEST: {goal}
+Rewrite each PHRASE below as the Danbooru tag(s) that mean the same thing. Danbooru tags are short, standard labels
+(e.g. "1girl", "solo", "looking at viewer", "outdoors", "standing", "smile"). For one person add the count tags
+("1girl, solo" or "1boy, solo"). A pose or action is a pose tag (e.g. "bent over", "squatting", "arms up"), not a
+description. Prefer the CANDIDATE tags listed under each phrase (they exist); a tag you know that is not listed is
+allowed, it will be checked. Do not add anything the phrase does not say. Leave the art style words to the phrase
+that says them ("anime" -> nothing extra is needed for this model; "photo" -> "realistic").
+{phrases}
+STILL MISSING FROM THE PICTURES (the judge's words; return the tags for these under "stress"): {missing}
+Reply with JSON {{"tags": {{"<phrase>": ["tag", ...]}}, "stress": ["tag", ...]}}."""
+_TAG_CACHE = {}
+
+
+def strip_unasked_control(prompt, goal):
+    """Drop Pony source_/rating_ tags the request did not ask for (see comfy_tags.allowed_control)."""
+    terms = comfy_tags.split_prompt(prompt)
+    keep = [(t, w) for t, w in terms if not comfy_tags.CONTROL.match(comfy_tags.norm(t)) or comfy_tags.allowed_control(t, goal)]
+    if len(keep) == len(terms):
+        return prompt
+    print("  removed tags the request did not ask for: %s" % ", ".join(t for t, w in terms if (t, w) not in keep))
+    return comfy_tags.join_prompt(keep)
+
+
+def tagify(prompt, goal, missing=()):
+    """For tag-trained models: every term of the prompt becomes a tag Danbooru really has ('bending at the waist' ->
+    'bent over'), Pony's score tags stay first, source_/rating_ tags only when asked for, and the tags of anything the
+    judge still finds missing get more weight. Needs a model loaded in LM Studio for phrases that are not tags yet.
+    Returns the new prompt (the old one if nothing could be done)."""
+    prompt = strip_unasked_control(prompt, goal)
+    b = comfy_tags.book(print, allow_download=CFG["research_syntax"] != "never")
+    if not b:
+        return prompt
+    terms = comfy_tags.split_prompt(prompt)
+    out, unknown = [], []
+    for t, w in terms:
+        n = comfy_tags.norm(t)
+        if comfy_tags.CONTROL.match(n) or re.search(PROTECTED, t) or "<" in t or "embedding:" in t:
+            out.append((t, w))
+            continue
+        c = comfy_tags.canonical(b, t)
+        if c:
+            out.append((comfy_tags.show(c), w))
+        else:
+            out.append((None, (t, w)))
+            unknown.append(t)
+    missing = [str(m) for m in missing or [] if str(m).strip()]
+    asked = [u for u in unknown if u not in _TAG_CACHE]
+    stress = []
+    if asked or missing:
+        phrases = "\n".join("PHRASE: %s\n  CANDIDATES: %s" % (u, ", ".join(comfy_tags.show(c) for c in comfy_tags.candidates(b, u, 10)))
+                            for u in asked) or "(none)"
+        miss_txt = "; ".join(missing) or "(nothing)"
+        if missing:
+            miss_txt += "\n" + "\n".join("  CANDIDATES for %r: %s" % (m, ", ".join(comfy_tags.show(c) for c in comfy_tags.candidates(b, m, 10)))
+                                          for m in missing)
+        r = ask_json(TAG_ASK.format(goal=goal, phrases=phrases, missing=miss_txt), "tags" if asked else "stress") or {}
+        for u in asked:
+            got = (r.get("tags") or {}).get(u) or []
+            tags = [comfy_tags.canonical(b, x) for x in (got if isinstance(got, list) else [got])]
+            _TAG_CACHE[u] = [x for x in tags if x]
+        stress = [x for x in (comfy_tags.canonical(b, s_) for s_ in (r.get("stress") or []) if isinstance(s_, str)) if x]
+    for m in missing:                      # a missing part that was one of the request's phrases: its own tags
+        for key, tags in _TAG_CACHE.items():
+            if comfy_tags.norm(key) == comfy_tags.norm(m) or comfy_tags.norm(key) in comfy_tags.norm(m):
+                stress += [x for x in tags if x not in stress]
+    new, notes = [], []
+    for item in out:
+        if item[0] is not None:
+            new.append(item)
+            continue
+        t, w = item[1]
+        tags = _TAG_CACHE.get(t) or []
+        if tags:
+            new += [(comfy_tags.show(x), w) for x in tags]
+            notes.append("%r -> %s" % (t, ", ".join(comfy_tags.show(x) for x in tags)))
+        else:
+            new.append((t, w))                         # no tag says it: the words stay (the model may still get it)
+    for x in stress:
+        shown = comfy_tags.show(x)
+        hit = [i for i, (t, w) in enumerate(new) if comfy_tags.norm(t) == x]
+        if hit:
+            i = hit[0]
+            new[i] = (new[i][0], min(1.5, (new[i][1] or 1.0) + 0.2))
+        else:
+            new.append((shown, 1.2))
+        notes.append("more weight on %s" % shown)
+    if SYNTAX.get("name") == "pony" or any(comfy_tags.norm(t).startswith("score_") for t, w in new):
+        have = {comfy_tags.norm(t) for t, w in new}
+        for word, tag in (("anime", "source_anime"), ("cartoon", "source_cartoon"), ("furry", "source_furry")):
+            if re.search(r"\b%s" % word, goal or "", re.I) and tag not in have:
+                new.append((tag, None))               # Pony says the requested art style with its source_ tag
+                notes.append("%r -> %s" % (word, tag))
+    # score tags first, as Pony was trained
+    new.sort(key=lambda tw: 0 if comfy_tags.norm(tw[0]).startswith("score_") else 1)
+    result = comfy_tags.join_prompt(new)
+    if notes:
+        print("  tags: " + "; ".join(notes))
+    return result
 
 _SOUND = (r"(?:sounds?|noises?|roar\w*|music|musical|soundtrack|song|singing|sings?|voices?|narrat\w+|audio|ambien\w+|"
           r"chirp\w*|crackl\w*|rumbl\w*|whisper\w*|thunder|birdsong|speech|speak\w*|jazz|piano|guitar|drums?|"
@@ -2342,8 +2445,41 @@ def wrong_family(guide, family):
             return other
     return ""
 
-RESEARCH_NOTE = ("\nHOW TO PROMPT THIS MODEL (found on the web for this model or its base model; it outranks the "
-                 "example prompt where they disagree): %s")
+COMMUNITY_NOTE = ("\nHOW PEOPLE WHO USE THIS MODEL PROMPT IT (from the most-liked images made with this exact model file): %s "
+                  "The EXAMPLE PROMPTS are theirs: copy their FORMAT (order, tags or sentences, quality tags), never their subject.")
+
+
+def civitai_entry(model):
+    """The Civitai prompts for an installed model file (comfy_civitai.lookup), or None (offline mode, not found)."""
+    if CFG["research_syntax"] == "never" or not model:
+        return None
+    path = comfy_profile.find_file(model, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
+    if not path or not os.path.isfile(path):
+        return None
+    return comfy_civitai.lookup(path, print)
+
+
+def apply_community(wf):
+    """Give the judge's prompt rewrites the real prompts of the workflow's model. Returns True when found."""
+    mains = comfy_agent.main_models(wf)
+    entry = civitai_entry(mains[0]) if mains else None
+    prof = comfy_profile.community_profile(mains[0], entry) if entry else None
+    if not prof:
+        return False
+    ex = comfy_civitai.examples(entry, 3, keep=comfy_profile.typical(prof))
+    SYNTAX["example"] = "\n".join(ex)[:1500] or SYNTAX["example"]
+    SYNTAX["guide"] += COMMUNITY_NOTE % prof["notes"]
+    if prof["style"] == "tags" and SYNTAX.get("name") not in TAG_STYLES and SYNTAX.get("name") != "sd":
+        SYNTAX["guide"] += " They are TAG prompts: write comma-separated tags too."
+    elif prof["style"] == "sentences" and SYNTAX.get("name") in ("sd", "keep"):
+        SYNTAX["guide"] += " They are written in SENTENCES: write natural-language sentences too."
+    print("  prompt format from %s" % prof["sources"][0])
+    return True
+
+
+RESEARCH_NOTE = ("\nHOW TO PROMPT THIS MODEL (found on the web for this model or its base model). Use it for the model's "
+                 "special quality tags and settings. The PROMPT SYNTAX rule above decides tags or sentences. Never add "
+                 "rating, source or other content tags it mentions unless the USER REQUEST asks for that: %s")
 
 
 def wants_research(wf):
@@ -3345,6 +3481,19 @@ def main():
                        "image). Load an example workflow that already has a LoadImage if there is one" % START["name"])
         return out
 
+    def tag_prompt(g):
+        """A freshly built graph for a tag-trained model: its positive prompt becomes real Danbooru tags."""
+        if not g:
+            return
+        try:
+            if detect_style(g) not in TAG_STYLES:
+                return
+            p_, _, _ = detect_nodes(g)
+            f_ = field_of(g, p_, "positive")
+            g[p_]["inputs"][f_] = tagify(str(g[p_]["inputs"][f_]), goal)
+        except Exception as e:
+            print("  could not check the prompt's tags: %s" % e)
+
     def build_phase(baseline, problem="", start=None, title=None, notes=""):
         """Build (or repair) a workflow. ComfyUI answers what is installed, then only LM Studio runs.
         Returns True when a workflow was adopted."""
@@ -3445,7 +3594,7 @@ def main():
                         template_dirs=FILE_DIRS["templates"],
                         research=(lambda b: (research_cached([b]) or {}).get("guide")) if CFG["research_syntax"] != "never" else None,
                         on_download=on_download if CFG["ask_download"] else None,
-                        media=media, library=library.get("lib"), start_image=START["name"],
+                        media=media, library=library.get("lib"), start_image=START["name"], community=civitai_entry,
                         notes=(notes + (" " if notes else "") + (EDIT_BUILD if editing() else START_BUILD) % START["name"]) if START["name"] else notes,
                         **({"problem_title": title} if title else {}))
                     holder["agent"] = agent
@@ -3483,6 +3632,7 @@ def main():
                     built = comfy_builder.build(goal, info, ask_schema, PROMPT_STYLES, catalog, exclude=skip,
                                                 use_loras=CFG["tune_loras"])
                     built["models"] = comfy_agent.main_models(built["workflow"])
+            tag_prompt(built["workflow"])                     # LM Studio is still loaded here
             if START["name"] and not start_loaders(built["workflow"]) and media == "image":
                 note = make_img2img(built["workflow"], info)       # any image model can edit as image-to-image
                 if note:
@@ -3519,7 +3669,9 @@ def main():
         with open(os.path.join(run_dir, "built_workflow_%02d_api.json" % stamp), "w", encoding="utf-8") as f:
             json.dump(built["workflow"], f, indent=2, ensure_ascii=False)
         adopt(built["workflow"], fresh=True, example=built.get("example_prompt") or "")
-        if wants_research(built["workflow"]):
+        if CFG["prompt_style"] == "auto" and not CFG["prompt_guide"] and apply_community(built["workflow"]):
+            pass
+        elif wants_research(built["workflow"]):
             guide = lookup_guide(built["workflow"], baseline)
             if guide:
                 SYNTAX["guide"] += RESEARCH_NOTE % guide
@@ -3557,7 +3709,9 @@ def main():
             print("\nBuilt workflow (%s): %s" % (last_built["option"], last_built["why"]))
             print("Saved in %s" % run_dir)
             return
-        if wf is not None and wants_research(wf):
+        if wf is not None and CFG["prompt_style"] == "auto" and not CFG["prompt_guide"] and apply_community(wf):
+            pass
+        elif wf is not None and wants_research(wf):
             guide = lookup_guide(wf, baseline)
             if guide: SYNTAX["guide"] += RESEARCH_NOTE % guide
         for rnd in range(1, CFG["max_rounds"] + 1):
@@ -3791,6 +3945,9 @@ def main():
                             plan["negative_add"] = list(plan.get("negative_add") or []) + [avoid]
                         plan.setdefault("diagnosis", "the requested relation keeps coming out wrong")
                         print("  relation still missed - trying a camera description instead of the failed wording")
+            if plan is not None and not done and rnd < CFG["max_rounds"] and SYNTAX.get("name") in TAG_STYLES:
+                base_prompt = str(plan.get("prompt") or "").strip() or stage_best["prompt"]
+                plan["prompt"] = tagify(base_prompt, goal, req_miss)
             stop_lms(baseline, idle)
             if done:
                 print("\nPASS: score %.1f >= %s" % (best["score"], CFG["pass_threshold"]))
@@ -3805,6 +3962,8 @@ def main():
             print("  judge's diagnosis: %s" % plan.get("diagnosis"))
             nxt = str(plan.get("prompt") or "").strip()
             active_prompt = keep_protected(nxt, stage_best["prompt"]) if len(nxt) > 5 else stage_best["prompt"]
+            if SYNTAX.get("name") == "pony":
+                active_prompt = strip_unasked_control(active_prompt, goal)
             if nn:
                 active_negative = edit_negative(stage_best["negative"], _terms(plan.get("negative_add")),
                                                 _terms(plan.get("negative_remove")), goal)

@@ -1064,7 +1064,7 @@ class Agent:
                  start_graph=None, problem="", avoid_models=(), notes="", max_steps=60, log=print,
                  problem_title="THE GRAPH BELOW FAILED when ComfyUI tried to run it. Fix it. ComfyUI said:",
                  profiles=None, model_dirs=(), lora_dirs=(), research=None, history_dirs=(), template_dirs=(),
-                 on_download=None, media=None, library=None, start_image=None):
+                 on_download=None, media=None, library=None, start_image=None, community=None):
         self.info, self.goal, self.ask, self.guides = info, goal, ask, guides
         self.cat = Catalog(info)
         self.notes = lora_notes or {}
@@ -1072,6 +1072,7 @@ class Agent:
         self.library = library              # comfy_templates.Library: ComfyUI's example workflows fitted to this computer
         self.index = library.index if library else comfy_models.Index(info)
         self.example_dirs = list(example_dirs)
+        self.community = community          # base model file -> its Civitai prompts (comfy_civitai.lookup), or None
         self.start_image = start_image      # name of the user's first-frame picture in ComfyUI's input folder, or None
         self.examples = load_examples(example_dirs, info, library, start_image)
         self.compat = compat or (lambda g: [])
@@ -1441,7 +1442,8 @@ class Agent:
         if not self.profiles: return None
         mains = main_models(self.g.nodes)
         if not mains: return None
-        self.profile = self.profiles.get(mains[0], self.examples, self.ask, self.model_dirs, self.log, self.research, self.history_dirs, self.template_dirs)
+        self.profile = self.profiles.get(mains[0], self.examples, self.ask, self.model_dirs, self.log, self.research, self.history_dirs, self.template_dirs,
+                                         self.community)
         return self.profile
 
     def profile_problems(self):

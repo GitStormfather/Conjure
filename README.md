@@ -8,7 +8,7 @@ Conjure does the expert part for you:
 
 - it picks a suitable model from the ones you have in ComfyUI and builds the workflow;
 - it turns your words into a proper prompt in the exact style that model needs (tags, sentences, special quality
-  tags), looked up on the web for each model;
+  tags), learned from real prompts people wrote for that exact model;
 - a local AI checks every result against what you asked for and for flaws, and Conjure improves the prompt and the
   settings and tries again until the result is good.
 
@@ -18,9 +18,12 @@ No account, no upload, no credits: everything runs on your own computer, with th
 
 - **Images and videos.** Choose Image or Video; for videos, choose the length. Pick a shape (1:1, 16:9, 9:16, 4:3, 3:4)
   or leave it on Auto - sizes are rounded to what each model works best at.
-- **Plain words in, proper prompt out.** You never need to learn a model's prompt syntax. Conjure looks it up for each
-  model (or its model family), checks the guide is about the right kind of model, and writes the prompt that way. It
-  starts from ComfyUI's own example workflows, so you do not need any saved workflows of your own.
+- **Plain words in, proper prompt out.** You never need to learn a model's prompt syntax. Conjure finds your model
+  file on Civitai and learns its format from the prompts of its most-liked images (tags or sentences, the quality
+  tags they all start with, the usual negative prompt). For anime models trained on Danbooru tags, your words become
+  real Danbooru tags. Models that are not on Civitai fall back to a web guide
+  (checked to be about the right kind of model) and ComfyUI's official examples. It starts from ComfyUI's own example
+  workflows, so you do not need any saved workflows of your own.
 - **Edit pictures, or bring them to life.** Any picture (one it made, or one of yours) can be edited, or be the first
   frame of a new video. Editing uses an installed edit model if there is one; otherwise your normal image model
   redraws the picture (image-to-image), so it works with whatever you have.
@@ -96,7 +99,14 @@ Images, videos, prompts and the judge all stay on your computer. The program con
 
 - download things you agreed to (Python, ComfyUI, LM Studio, models, ffmpeg, libraries);
 - look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`).
-  Set `"research_syntax": "never"` in the settings to stay fully offline.
+- find each model file you use on Civitai by its fingerprint (SHA-256) and read the prompts of its most-liked
+  safe-for-work images, so prompts follow the format people who use that exact model write. Only the fingerprint is
+  sent; results are kept in `civitai_cache.json`;
+- download Danbooru's public tag list once (`tags_danbooru.json`, about 1.5 MB), so prompts for anime models trained
+  on Danbooru tags (Pony, Illustrious, NoobAI...) use tags that really exist. Only the list is fetched; your prompts
+  are not sent.
+
+Set `"research_syntax": "never"` in the settings to stay fully offline.
 
 ## Files
 
@@ -106,6 +116,9 @@ Images, videos, prompts and the judge all stay on your computer. The program con
 | `Conjure.bat`, `comfy_judge_gui.py` | the program's window |
 | `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
+| `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
+| `comfy_tags.py` | turns plain words into real Danbooru tags for anime models |
+| `comfy_feedback.py` | your corrections of the judge's scores |
 | `requirements*.txt` | the Python libraries it uses |
 
 ## License

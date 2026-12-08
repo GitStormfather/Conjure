@@ -407,19 +407,79 @@ def _extract_from_text(base, text, ask):
             [surface(t) for t in res.get("negative_required", []) if ok(t)][:20])
 
 
-PROFILE_VERSION = 2      # profiles built by an older version are rebuilt (unless locked)
+PROFILE_VERSION = 3      # profiles built by an older version are rebuilt (unless locked)
 
 
-def build_profile(base, examples, ask, model_dirs=(), log=print, research=None, history_dirs=(), template_dirs=()):
+def community_profile(base, entry):
+    """A profile from the prompts of a model file's most-liked Civitai images (comfy_civitai.lookup), or None when there
+    are too few. The leading terms most prompts share are required; source_/rating_ tags are not (they choose content)."""
+    prompts = [p["prompt"] for p in (entry or {}).get("prompts", [])]
+    if len(prompts) < 8:
+        return None
+    negs = [p["negative"] for p in entry["prompts"] if p.get("negative")]
+    lead = {}
+    for p in prompts:
+        for t in {norm_term(x) for x in split_terms(p)[:10]}:
+            lead[t] = lead.get(t, 0) + 1
+    first = []
+    for p in prompts:
+        for x in split_terms(p)[:10]:
+            n = norm_term(x)
+            if n and lead.get(n, 0) >= 0.5 * len(prompts) and surface(x) not in first and n != "break" \
+                    and not re.match(r"^(source|rating)[_ ]", n):
+                first.append(surface(x))
+    words = sorted(len(p.split()) for p in prompts)
+    cfgs = sorted(p["cfg"] for p in entry["prompts"] if isinstance(p.get("cfg"), (int, float)))
+    steps = sorted(p["steps"] for p in entry["prompts"] if isinstance(p.get("steps"), (int, float)))
+    style = style_of(prompts)
+    prof = {"style": style, "positive_required": [t for t in first if t],
+            "negative_required": [t for t in frequent_terms(negs, share=0.4) if t][:25] if len(negs) >= 5 else [],
+            "uses_negative": len(negs) >= 0.4 * len(prompts),
+            "examples": [], "sources": ["%d prompts from the most-liked images made with this exact file on Civitai (%s %s, %s)"
+                                        % (len(prompts), entry.get("model"), entry.get("version"), entry.get("base_model"))],
+            "notes": "People who use this model write %s prompts of about %d words%s%s%s." % (
+                "comma-separated TAG" if style == "tags" else "natural-language SENTENCE" if style == "sentences" else "mixed",
+                words[len(words) // 2],
+                ("; most start with: " + ", ".join(first)) if first else "",
+                ("; typical CFG %g" % cfgs[len(cfgs) // 2]) if cfgs else "",
+                ("; typical steps %d" % steps[len(steps) // 2]) if steps else ""),
+            "locked": False, "v": PROFILE_VERSION, "community": True}
+    if entry.get("trained_words"):
+        prof["notes"] += " Trigger words the model page lists (only for what they are for): %s." % ", ".join(entry["trained_words"][:8])
+    return prof
+
+
+def typical(prof):
+    """A test for prompts in the format a community profile found (same style, same opening tags)."""
+    lead = [norm_term(t) for t in prof.get("positive_required") or []][:2]
+    def ok(p):
+        terms = [norm_term(x) for x in split_terms(p)[:12]]
+        return style_of([p]) == prof["style"] and all(t in terms for t in lead)
+    return ok
+
+
+def build_profile(base, examples, ask, model_dirs=(), log=print, research=None, history_dirs=(), template_dirs=(),
+                  community=None):
     """Evidence -> {"style", "positive_required", "negative_required", "notes", "sources"}.
 
     Who is trusted, in order (the user is NOT assumed to know the model's prompt syntax - finding it is this
     program's job):
+      0. the prompts of the most-liked images made with this exact file (found on Civitai by its fingerprint),
       1. what the web says about this model or its base model family (research; needs internet, cached),
       2. ComfyUI's official example workflows for the model family,
       3. notes the user keeps next to the model file (often copied from the model page),
       4. only when none of those exist: example workflows and earlier pictures made with the model - they show what
          was used, not what is right, so the profile is marked unverified."""
+    if community:
+        try:
+            prof = community_profile(base, community(base))
+        except Exception as e:
+            log("  [profile] Civitai lookup failed: %s" % e)
+            prof = None
+        if prof:
+            from comfy_civitai import examples as _examples
+            prof["examples"] = _examples(community(base), keep=typical(prof))
+            return prof
     pos_t, neg_t, names = mine_examples(examples, base)
     notes = find_notes(base, model_dirs)
     tpl = mine_templates(template_dirs, base) if (template_dirs or EXTRA_TEMPLATES) else {"pos": [], "neg": [], "n": 0, "files": []}
@@ -498,7 +558,8 @@ class Profiles:
         except ValueError:
             self.data = {}
 
-    def get(self, base, examples, ask, model_dirs=(), log=print, research=None, history_dirs=(), template_dirs=()):
+    def get(self, base, examples, ask, model_dirs=(), log=print, research=None, history_dirs=(), template_dirs=(),
+            community=None):
         names = sorted(mine_examples(examples, base)[2])
         if template_dirs or EXTRA_TEMPLATES:
             names.append("templates:%d" % mine_templates(template_dirs, base)["n"])
@@ -506,7 +567,7 @@ class Profiles:
         if have and (have.get("locked") or (sorted(have.get("_evidence", [])) == names and have.get("v") == PROFILE_VERSION
                                             and not (have.get("unverified") and research and not have.get("researched")))):
             return have
-        prof = build_profile(base, examples, ask, model_dirs, log, research, history_dirs, template_dirs)
+        prof = build_profile(base, examples, ask, model_dirs, log, research, history_dirs, template_dirs, community)
         prof["_evidence"] = names
         self.data[base] = prof
         try:
@@ -531,6 +592,9 @@ def describe(prof):
     if prof.get("notes"):
         bits.append("%s: " % ("how to prompt this model (from the web)" if "web research" in prof.get("sources", [])
                               else "notes kept for this model") + re.sub(r"\s+", " ", prof["notes"])[:600])
+    if prof.get("examples"):
+        bits.append("REAL PROMPTS people wrote for this exact model (copy their FORMAT - order, tags or sentences, "
+                    "quality tags - never their subject):\n" + "\n".join("  - " + x for x in prof["examples"]))
     if prof.get("unverified"):
         bits.append("(no web guide or official example was found for this model: the above only copies earlier prompts "
                     "and may be wrong)")
