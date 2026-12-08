@@ -1,23 +1,32 @@
-# Automated Judge
+# Conjure
 
-Type what you want to see. Automated Judge builds a ComfyUI workflow for it from the models you have installed, makes
-the image or video, and has a local AI judge (running in LM Studio) look at every result. The judge scores it,
-explains the score, and the workflow and prompt are improved round after round until the result passes.
+**Say what you want in plain words. Get a good picture or video. All on your own PC.**
 
-Everything runs on your own computer. Nothing is uploaded anywhere.
+Conjure is a simple, local alternative to online image and video makers such as Grok Imagine. You type an ordinary
+request ("a lighthouse at dusk, waves crashing", "make the fox yawn"), choose Image or Video, and press Make.
+Conjure does the expert part for you:
+
+- it picks a suitable model from the ones you have in ComfyUI and builds the workflow;
+- it turns your words into a proper prompt in the exact style that model needs (tags, sentences, special quality
+  tags), looked up on the web for each model;
+- a local AI checks every result against what you asked for and for flaws, and Conjure improves the prompt and the
+  settings and tries again until the result is good.
+
+No account, no upload, no credits: everything runs on your own computer, with the models you choose.
 
 ## What it does
 
-- **Images and videos.** Choose Image or Video; for videos, choose the length. Pick a shape (1:1, 16:9, 9:16, 4:3, 3:4) or leave it on Auto.
-- **Builds the workflow for you.** It looks at the models installed in ComfyUI, starts from ComfyUI's own example workflows,
-  and writes the prompt in the syntax the chosen model expects. It looks that syntax up on the web for each model (or
-  its model family) and checks the guide is about the right kind of model, so you do not need to know it yourself.
-  You do not need any saved workflows of your own.
-- **A judge that explains itself.** Every result gets a score, and *Why this score* shows how it was worked out:
-  how well it matches the request, picture quality flaws, and (for videos with sound) what the sound check heard.
+- **Images and videos.** Choose Image or Video; for videos, choose the length. Pick a shape (1:1, 16:9, 9:16, 4:3, 3:4)
+  or leave it on Auto - sizes are rounded to what each model works best at.
+- **Plain words in, proper prompt out.** You never need to learn a model's prompt syntax. Conjure looks it up for each
+  model (or its model family), checks the guide is about the right kind of model, and writes the prompt that way. It
+  starts from ComfyUI's own example workflows, so you do not need any saved workflows of your own.
 - **Edit pictures, or bring them to life.** Any picture (one it made, or one of yours) can be edited, or be the first
   frame of a new video. Editing uses an installed edit model if there is one; otherwise your normal image model
   redraws the picture (image-to-image), so it works with whatever you have.
+- **Quality you can see the reasons for.** Every result gets a score, and *Why this score* explains it: how well it
+  matches your request, any flaws found, and (for videos with sound) what the sound check heard. Disagree with a score
+  and say why, and the checker learns your standards.
 - **Asks before downloading.** If no installed model can do what you asked, it shows which model to get and a button
   that downloads it into the right ComfyUI folder - only when you press it.
 - **Library.** Earlier results, their scores and prompts, ready to reuse.
@@ -54,7 +63,7 @@ in the program) to change any of it.
 
 ## Use
 
-Double-click **`Run_Judge_GUI.bat`** (or the desktop shortcut the setup made).
+Double-click **`Conjure.bat`** (or the desktop shortcut the setup made).
 
 - Type what you want, choose **Image** or **Video**, and press **Make** (or Ctrl+Enter).
 - Results appear as they are made. Click one to see it, **Why this score**, and the prompt the model got.
@@ -72,10 +81,10 @@ Results are saved in the `runs` folder.
 ### Command line
 
 ```
-Run_Judge.bat --prompt "a lighthouse at dusk, waves crashing" --video --set video_seconds=8 --set aspect_ratio=9:16
-Run_Judge.bat --prompt "the fox yawns, snow falls" --video --start-image path\to\picture.png
-Run_Judge.bat --prompt "put a green scarf on the fox" --edit-image path\to\picture.png
-Run_Judge.bat --check
+Conjure_CLI.bat --prompt "a lighthouse at dusk, waves crashing" --video --set video_seconds=8 --set aspect_ratio=9:16
+Conjure_CLI.bat --prompt "the fox yawns, snow falls" --video --start-image path\to\picture.png
+Conjure_CLI.bat --prompt "put a green scarf on the fox" --edit-image path\to\picture.png
+Conjure_CLI.bat --check
 ```
 
 `--set KEY=VALUE` changes one setting for one run. Your settings are in `comfy_judge_settings.py` (made by the setup);
@@ -94,8 +103,8 @@ Images, videos, prompts and the judge all stay on your computer. The program con
 | File | What it is |
 |---|---|
 | `Setup.bat`, `setup/`, `setup_wizard.py` | the setup |
-| `Run_Judge_GUI.bat`, `comfy_judge_gui.py` | the program's window |
-| `Run_Judge.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
+| `Conjure.bat`, `comfy_judge_gui.py` | the program's window |
+| `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
 | `requirements*.txt` | the Python libraries it uses |
 

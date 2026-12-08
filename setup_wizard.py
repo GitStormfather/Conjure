@@ -1,4 +1,4 @@
-"""Automated Judge - setup window.
+"""Conjure - setup window.
 
 Asks whether ComfyUI and LM Studio are already installed. If they are, it looks for them (and asks you to point at
 them if it cannot find them); if not, it downloads and installs them into folders you choose. Python libraries the
@@ -368,7 +368,7 @@ class Wizard:
                 self.old = runpy.run_path(SETTINGS).get("SETTINGS", {})
             except Exception:
                 self.old = {}
-        root.title("Automated Judge - setup")
+        root.title("Conjure - setup")
         root.configure(bg=BG)
         root.geometry("980x900")
         root.minsize(860, 700)
@@ -395,7 +395,7 @@ class Wizard:
     def build(self):
         head = tk.Frame(self.root, bg=BG)
         head.pack(fill="x", padx=20, pady=(16, 6))
-        tk.Label(head, text="Automated Judge setup", bg=BG, fg=TEXT, font=(FONT, 16, "bold")).pack(side="left")
+        tk.Label(head, text="Conjure setup", bg=BG, fg=TEXT, font=(FONT, 16, "bold")).pack(side="left")
         tk.Label(self.root, text="Anything already on this computer is used as it is. Only what is missing is downloaded, "
                  "and only after you say so.", bg=BG, fg=MUTED, font=(FONT, 10), anchor="w").pack(fill="x", padx=20)
         # the bottom part (progress, log, save button) stays in view; the steps above it scroll
@@ -468,11 +468,11 @@ class Wizard:
         frow = tk.Frame(bottom, bg=BG)
         frow.pack(fill="x", pady=(0, 8))
         self.shortcut_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(frow, text="Put an 'Automated Judge' shortcut on the desktop", variable=self.shortcut_var, bg=BG, fg=TEXT,
+        tk.Checkbutton(frow, text="Put a 'Conjure' shortcut on the desktop", variable=self.shortcut_var, bg=BG, fg=TEXT,
                        selectcolor=CARD_HI, activebackground=BG, activeforeground=TEXT, font=(FONT, 9)).pack(side="left")
         self.f_st = tk.Label(frow, text="", bg=BG, fg=MUTED, font=(FONT, 9, "bold"))
         self.f_st.pack(side="left", padx=12)
-        self.finish_btn = Pill(frow, "Save settings and open Automated Judge", self.finish, primary=True)
+        self.finish_btn = Pill(frow, "Save settings and open Conjure", self.finish, primary=True)
         self.finish_btn.pack(side="right")
         prow = tk.Frame(bottom, bg=BG)
         prow.pack(fill="x")
@@ -981,13 +981,13 @@ class Wizard:
         self.status(self.f_st, True, "saved")
         gui = os.path.join(HERE, "comfy_judge_gui.py")
         pyw = os.path.join(HERE, "venv", "Scripts", "pythonw.exe")
-        if os.path.isfile(gui) and messagebox.askyesno("Setup", "Setup is finished. Open Automated Judge now?"):
+        if os.path.isfile(gui) and messagebox.askyesno("Setup", "Setup is finished. Open Conjure now?"):
             subprocess.Popen([pyw if os.path.isfile(pyw) else VENV_PY, gui], cwd=HERE)
             self.root.destroy()
 
     def make_shortcut(self):
-        desk = os.path.join(os.path.expanduser("~"), "Desktop", "Automated Judge.lnk")
-        target = os.path.join(HERE, "Run_Judge_GUI.bat")
+        desk = os.path.join(os.path.expanduser("~"), "Desktop", "Conjure.lnk")
+        target = os.path.join(HERE, "Conjure.bat")
         ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%s'); $s.TargetPath = '%s'; $s.WorkingDirectory = '%s'; "
               "$s.WindowStyle = 7; $s.Save()" % (desk.replace("'", "''"), target.replace("'", "''"), HERE.replace("'", "''")))
         code, out = run(["powershell", "-NoProfile", "-Command", ps], 60)

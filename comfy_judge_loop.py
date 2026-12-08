@@ -3163,7 +3163,7 @@ def start_run_log(path):
 
 # ----------------------------- main loop -------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="Offline ComfyUI + LM Studio judge loop")
+    ap = argparse.ArgumentParser(description="Conjure: plain words in, a judged picture or video out (ComfyUI + LM Studio, all local)")
     ap.add_argument("--check", action="store_true", help="verify setup only")
     ap.add_argument("--prompt", help="the prompt to satisfy (required unless --check)")
     ap.add_argument("--workflow", help="use this API-format workflow file instead of building one (sets workflow_mode to file)")

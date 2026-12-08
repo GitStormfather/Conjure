@@ -1,4 +1,4 @@
-# Automated Judge - first step of the setup.
+# Conjure - first step of the setup.
 # Finds a Python 3.10-3.13 that is already on this computer (preferring the one that already has the most of the
 # libraries this program uses, so nothing is downloaded twice), or offers to install Python into a folder you pick.
 # Then it makes the program's own environment (venv) on top of that Python and opens the setup window.
@@ -13,11 +13,11 @@ $PyVersion = "3.12.10"
 $PyUrl = "https://www.python.org/ftp/python/$PyVersion/python-$PyVersion-amd64.exe"
 
 function Say($text) { Write-Host $text }
-function Ask($text, $title = "Automated Judge setup") {
+function Ask($text, $title = "Conjure setup") {
     return [System.Windows.Forms.MessageBox]::Show($text, $title, "YesNo", "Question") -eq "Yes"
 }
 function Tell($text, $icon = "Information") {
-    [void][System.Windows.Forms.MessageBox]::Show($text, "Automated Judge setup", "OK", $icon)
+    [void][System.Windows.Forms.MessageBox]::Show($text, "Conjure setup", "OK", $icon)
 }
 
 # ---- a Python this program can use: 3.10-3.13 with tkinter (the windows) and venv -------------------------------
@@ -78,7 +78,7 @@ if ($ListPythons) {
         ForEach-Object { "{0}  Python {1}  ({2} of 7 libraries)" -f $_.Exe, $_.Version, $_.Have }
     exit 0
 }
-Say "Automated Judge setup"
+Say "Conjure setup"
 Say "======================"
 $Ready = (Test-Path $VenvPy) -and (Test-Python $VenvPy)
 if ($Ready) {

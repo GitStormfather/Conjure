@@ -2,7 +2,7 @@
 """
 comfy_builder.py - builds a ComfyUI API workflow from a plain-text description.
 
-Used by comfy_judge_loop.py (Run_Judge.bat) when workflow_mode is "build".
+Used by comfy_judge_loop.py (Conjure_CLI.bat) when workflow_mode is "build".
 Fully offline: the only "AI" part is the local LM Studio model, and the only
 network traffic is to your own ComfyUI.
 

@@ -1,7 +1,7 @@
-"""Window for the Automated Judge: describe what you want, choose image or video (and how long), press Make.
+"""Conjure's window: describe what you want, choose image or video (and how long), press Make.
 
 Runs comfy_judge_loop.py as a separate process (a crash or a stop never takes the window down) and reads its
-output line by line. Start it with Run_Judge_GUI.bat, or: venv\\Scripts\\pythonw.exe comfy_judge_gui.py
+output line by line. Start it with Conjure.bat, or: venv\\Scripts\\pythonw.exe comfy_judge_gui.py
 """
 import json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
 import tkinter as tk
@@ -380,7 +380,7 @@ class App:
         self.state = self._load_state()
         self.cfg = {}
 
-        root.title("Automated Judge")
+        root.title("Conjure")
         root.geometry(self.state.get("geometry", "1280x860"))
         root.minsize(980, 680)
         root.configure(bg=BG)
@@ -430,7 +430,7 @@ class App:
     def _build_top(self):
         top = tk.Frame(self.root, bg=BG)
         top.pack(fill="x", padx=18, pady=(12, 6))
-        tk.Label(top, text="Automated Judge", bg=BG, fg=TEXT, font=(FONT, 15, "bold")).pack(side="left")
+        tk.Label(top, text="Conjure", bg=BG, fg=TEXT, font=(FONT, 15, "bold")).pack(side="left")
         tk.Label(top, text="  ComfyUI + LM Studio", bg=BG, fg=FAINT, font=(FONT, 10)).pack(side="left", pady=(4, 0))
         right = tk.Frame(top, bg=BG)
         right.pack(side="right")
@@ -1196,7 +1196,7 @@ class App:
             self.set_stage("Describe what you want to make first")
             return
         if not os.path.isfile(self.settings_path.get()):
-            if not messagebox.askyesno("Automated Judge", "The settings file does not exist yet. Create it now? "
+            if not messagebox.askyesno("Conjure", "The settings file does not exist yet. Create it now? "
                                        "(It opens so you can fill in the first settings; then press Make again.)"):
                 return
         self._save_state()
@@ -1207,7 +1207,7 @@ class App:
             self.proc = subprocess.Popen(self._command(check), cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL, env=env, creationflags=NO_WINDOW | NEW_GROUP)
         except OSError as e:
-            messagebox.showerror("Automated Judge", "Could not start the run: %s" % e)
+            messagebox.showerror("Conjure", "Could not start the run: %s" % e)
             return
         self.started = time.time()
         self.set_stage("Checking the setup" if check else "Starting")
@@ -1536,7 +1536,7 @@ class App:
     # ---------------------------------------------------------------- closing
     def on_close(self):
         if self.proc and self.proc.poll() is None:
-            if not messagebox.askyesno("Automated Judge", "A run is still going. Stop it and close the window?"):
+            if not messagebox.askyesno("Conjure", "A run is still going. Stop it and close the window?"):
                 return
             self._request_stop()
             try:
