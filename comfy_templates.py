@@ -77,10 +77,14 @@ def _assign_widgets(cls_meta, values, dest):
         if "DYNAMICCOMBO" in t.upper():                     # the chosen option's own widgets follow, named option.sub
             for opt in extra.get("options") or []:
                 if isinstance(opt, dict) and opt.get("key") == v:
-                    for sub, sspec in _widget_inputs(opt):
+                    # ComfyUI lists an option's own inputs under "inputs" (a node's under "input")
+                    for sub, sspec in _widget_inputs({"input": opt.get("inputs") or opt.get("input") or {}}):
                         if _is_widget(sspec) and i < len(vals):
                             dest["%s.%s" % (name, sub)] = vals[i]
                             i += 1
+                            if (_spec_type(sspec) == "INT" and i < len(vals) and isinstance(vals[i], str)
+                                    and vals[i] in CONTROL_WORDS):
+                                i += 1                      # a sub-seed's "randomize/fixed" widget
         if t == "COMBO" and extra.get("image_upload") and i < len(vals) and vals[i] in ("image", "video", "audio"):
             i += 1                                          # the upload button keeps a value too
 
@@ -242,6 +246,55 @@ def ui_to_api(ui, info):
     c = Converter(ui, info)
     g = c.convert()
     return g, c.models, sorted(c.missing_classes)
+
+
+def resolve_switches(g, info):
+    """Settle what a template fixes in place: a switch whose on/off value is a constant becomes the branch it picks,
+    and a preview node used as a pass-through (it only shows a value in the editor) is skipped. Nodes that then feed
+    no output are dropped (e.g. a prompt enhancer that is switched off). The graph keeps doing exactly what it did,
+    but a prompt reaches its text encoder as plain text, where the builder and the loop can find it."""
+    g = {k: dict(copy.deepcopy(n), inputs=dict(n.get("inputs") or {})) for k, n in g.items()}
+
+    def link(v):
+        return isinstance(v, list) and len(v) == 2 and isinstance(v[1], int) and str(v[0]) in g
+
+    def replace(nid, value):
+        """Everything that used node nid's first output gets value (a link or a literal) instead."""
+        for n in g.values():
+            for k, v in list(n["inputs"].items()):
+                if isinstance(v, list) and len(v) == 2 and str(v[0]) == nid and v[1] == 0:
+                    n["inputs"][k] = copy.deepcopy(value)
+
+    for _ in range(len(g)):
+        done = True
+        for nid, n in list(g.items()):
+            ins, c = n["inputs"], n["class_type"]
+            if "Switch" in c and "on_true" in ins and "on_false" in ins and len((info.get(c) or {}).get("output") or [0]) == 1:
+                on = _const(g, ins.get("switch"))
+                if isinstance(on, bool):
+                    pick = ins.get("on_true" if on else "on_false")
+                    if pick is not None and pick != [nid, 0]:
+                        replace(nid, pick)
+                        del g[nid]
+                        done = False
+                        break
+            if c == "PreviewAny" and "source" in ins and any(
+                    isinstance(v, list) and len(v) == 2 and str(v[0]) == nid for m in g.values() for v in m["inputs"].values()):
+                replace(nid, ins["source"])
+                del g[nid]
+                done = False
+                break
+        if done:
+            break
+    # keep what leads to an output node
+    keep, stack = set(), [k for k, n in g.items() if (info.get(n["class_type"]) or {}).get("output_node")]
+    while stack:
+        k = stack.pop()
+        if k in keep or k not in g:
+            continue
+        keep.add(k)
+        stack.extend(str(v[0]) for v in g[k]["inputs"].values() if link(v))
+    return {k: n for k, n in g.items() if k in keep} if keep else g
 
 
 def broken_inputs(g, info):
@@ -500,6 +553,13 @@ def adapt(g, models, info, index):
                     n["inputs"] = {"ckpt_name": alt}
                     swaps.append("%s -> %s (checkpoint file, %s)" % (v, alt, how2))
                     continue
+                # the same model as a GGUF (a smaller, quantized copy in models/unet): load it with UnetLoaderGGUF
+                alt, how2 = match_file(v, fields.get(("UnetLoaderGGUF", "unet_name"), []), index)
+                if alt:
+                    n["class_type"] = "UnetLoaderGGUF"
+                    n["inputs"] = {"unet_name": alt}
+                    swaps.append("%s -> %s (GGUF file, %s)" % (v, alt, how2))
+                    continue
             if hit:
                 if hit != v:
                     swaps.append("%s -> %s (%s)" % (v, hit, how))
@@ -548,6 +608,10 @@ class Library:
                     continue
                 if not api:
                     continue
+                try:
+                    api = resolve_switches(api, self.info)
+                except Exception:
+                    pass
                 if any((self.info.get(n["class_type"]) or {}).get("api_node") for n in api.values()):
                     continue
                 media = media_of(api)

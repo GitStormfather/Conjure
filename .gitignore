@@ -26,3 +26,5 @@ old_script.py
 node_modules/
 package.json
 package-lock.json
+recipes.json
+recipes.json.tmp

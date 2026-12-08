@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import tk_editing                                # Ctrl+Backspace, Ctrl+Z and the other usual text shortcuts
+import comfy_recipes                            # the workflows Conjure learned (a Disagree takes back a recipe's win)
 import comfy_feedback                             # your corrections of the judge's scores (standard library only)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -867,11 +868,22 @@ class App:
                 "judge_reason": v.get("reason") or "",
                 "judge_missing": v.get("missing") or [], "judge_wrong": v.get("wrong") or [],
                 "your_score": score, "why": text})
+            try:                # scored lower than the judge did: the recipe that made it loses that win
+                if isinstance(judge_score, (int, float)) and score < judge_score:
+                    comfy_recipes.disagree(os.path.dirname(f))
+                else:
+                    comfy_recipes.undisagree(os.path.dirname(f))
+            except Exception:
+                pass
             w.destroy()
             self._fill_detail()
 
         def drop():
             comfy_feedback.remove(it["file"])
+            try:
+                comfy_recipes.undisagree(os.path.dirname(it["file"]))
+            except Exception:
+                pass
             w.destroy()
             self._fill_detail()
         Pill(bar, "Save", command=save, selected=True, bg=PANEL).pack(side="right")

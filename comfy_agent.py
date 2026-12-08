@@ -12,9 +12,9 @@ custom node packs...): whatever is installed in ComfyUI shows up in the search a
 Every step is checked against ComfyUI's own node definitions (/object_info), so the model gets an
 exact error message instead of silently building a broken graph. Fully offline.
 """
-import copy, difflib, json, os, random, re, time
+import copy, math, difflib, json, os, random, re, time
 
-import comfy_builder, comfy_models, comfy_profile, comfy_templates
+import comfy_builder, comfy_models, comfy_profile, comfy_recipes, comfy_templates
 
 
 class AgentError(Exception):
@@ -272,6 +272,11 @@ class Catalog:
                 types=set(_tokens(" ".join(str(spec_type(s)) for s, _ in ins.values()) + " " +
                                   " ".join(str(o) for o in m.get("output", []) if isinstance(o, str)))),
                 flat=re.sub(r"[^a-z0-9]", "", c.lower()))
+        # how many nodes use each word: a rare word ('dtype') says more about what is wanted than a common one ('model')
+        self._df = {}
+        for ix in self._index.values():
+            for w in ix["name"] | ix["display"]:
+                self._df[w] = self._df.get(w, 0) + 1
         self.groups = self._model_groups()
 
     # ---- search
@@ -281,17 +286,18 @@ class Catalog:
         if not qt:
             return []
         scored = []
+        n_all = max(len(self._index), 1)
+        weight = {t: max(0.3, math.log(n_all / (1 + sum(v for w, v in self._df.items() if w == t or w.startswith(t)))))
+                  for t in qt}
         for c, ix in self._index.items():
             sc = 0
             if flat_q and flat_q in ix["flat"]:
                 sc += 8 + (6 if flat_q == ix["flat"] else 0)
             for t in qt:
-                sc += (6 if t in ix["name"] else 0) + (3 if any(w.startswith(t) for w in ix["name"]) else 0)
-                sc += 4 if t in ix["display"] else 0
-                sc += 2 if t in ix["cat"] else 0
-                sc += 2 if t in ix["pack"] else 0
-                sc += 1 if t in ix["desc"] else 0
-                sc += 1 if t in ix["types"] else 0
+                hit = ((6 if t in ix["name"] else 0) + (3 if any(w.startswith(t) for w in ix["name"]) else 0)
+                       + (4 if t in ix["display"] else 0) + (2 if t in ix["cat"] else 0) + (2 if t in ix["pack"] else 0)
+                       + (1 if t in ix["desc"] else 0) + (1 if t in ix["types"] else 0))
+                sc += hit * weight[t]
             if sc:
                 scored.append((-sc, len(c), c))
         scored.sort()
@@ -447,10 +453,24 @@ class Catalog:
 
 # ----------------------------- examples (workflows that already work) --------
 def load_examples(dirs, info, library=None, start_image=None):
-    """{name: api-format graph}: your own saved workflows, ComfyUI's example workflows that run with what is installed,
-    plus a valid starter for each built-in model family. With start_image (a picture in ComfyUI's input folder), the
-    examples that start from a picture (image-to-video) are included too, pointed at that picture."""
+    """{name: api-format graph}: the recipes Conjure learned from its own passing runs (comfy_recipes), your own saved
+    workflows, and ComfyUI's example workflows that run with what is installed. With start_image (a picture in
+    ComfyUI's input folder), the ones that start from a picture are included too, pointed at that picture."""
     ex = {}
+    try:
+        have = _installed(info)
+        for name, g in comfy_recipes.examples().items():
+            if takes_picture(g):
+                if not start_image:
+                    continue
+                for n in g.values():
+                    if re.search(r"^LoadImage", n["class_type"]) and isinstance(n["inputs"].get("image"), str):
+                        n["inputs"]["image"] = start_image
+            if all(comfy_models.FILE_RE.search(v) is None or v in have
+                   for n in g.values() for v in (n.get("inputs") or {}).values() if isinstance(v, str)):
+                ex[name] = g                       # only while every file it uses is still installed
+    except Exception:
+        pass
     index = library.index if library else None
     for d in dirs:
         if not d or not os.path.isdir(d): continue
@@ -490,13 +510,18 @@ def load_examples(dirs, info, library=None, start_image=None):
                 ex.setdefault("template: " + e["name"], g)
         except Exception:
             pass
-    try:
-        for o in comfy_builder.discover(info):
-            p = dict(positive="(prompt)", negative="", size=o["sizes"]["portrait"], loras=[], seed=1)
-            ex["starter: %s" % o["key"]] = comfy_builder._MAKERS[o["family"]](o, p)
-    except Exception:
-        pass
     return ex
+
+
+def _installed(info):
+    """Every file name ComfyUI lists for any loader."""
+    out = set()
+    for meta in (info or {}).values():
+        for group in ("required", "optional"):
+            for spec in ((meta.get("input") or {}).get(group) or {}).values():
+                if isinstance(spec, list) and spec and isinstance(spec[0], list):
+                    out.update(x for x in spec[0] if isinstance(x, str))
+    return out
 
 
 def takes_picture(g):
@@ -504,6 +529,17 @@ def takes_picture(g):
     used = {str(v[0]) for n in g.values() for v in (n.get("inputs") or {}).values()
             if isinstance(v, list) and len(v) == 2 and isinstance(v[1], int)}
     return any(re.search(r"^LoadImage", n.get("class_type", "")) and str(nid) in used for nid, n in g.items())
+
+
+# models made to edit a picture from an instruction (Qwen-Image-Edit, Flux Kontext...): they keep the picture's style
+
+
+EDIT_NAME = re.compile(r"edit|kontext|instruct", re.I)     # a model file whose name says it edits pictures
+
+
+def edits_picture(g):
+    """The graph takes the user's picture as a REFERENCE for an edit model (not only image-to-image)."""
+    return takes_picture(g) and comfy_recipes.picture_guides(g)
 
 
 SUPPORT_RE = re.compile(r"Lora|Upscale|Control|Detector|SAM|Segm|Provider|Style|IPAdapter|Patch|Embedding", re.I)
@@ -1026,7 +1062,7 @@ PLANNED REQUIREMENTS: {reqs}
 THE GRAPH (node id, node type, inputs; 'name<-N.s' means linked to output slot s of node N):
 {graph}
 For EACH requirement decide if the graph really does it (a node for it exists AND is wired into the path that produces the saved image). A requirement about the picture's subject is met if the prompt text mentions it. A requirement about sound (speech, music, noises) is met if the graph produces audio (an audio decode node feeding the saved video) and the prompt text describes that sound: video models that make sound need no separate audio node.
-{declined}Return JSON: all_met (true only if every requirement is met), missing (what is not done, as short instructions for the builder; [] if all met)."""
+{origin}{declined}Return JSON: all_met (true only if every requirement is met), missing (what is not done, as short instructions for the builder; [] if all met)."""
 
 SYSTEM = """You are an expert ComfyUI user. You build a ComfyUI workflow one step at a time by using the tools below, exactly like a person working in the editor who knows every node and model installed on this computer. You make a workflow that produces what the USER REQUEST asks for, using only what is installed.
 
@@ -1064,7 +1100,8 @@ class Agent:
                  start_graph=None, problem="", avoid_models=(), notes="", max_steps=60, log=print,
                  problem_title="THE GRAPH BELOW FAILED when ComfyUI tried to run it. Fix it. ComfyUI said:",
                  profiles=None, model_dirs=(), lora_dirs=(), research=None, history_dirs=(), template_dirs=(),
-                 on_download=None, media=None, library=None, start_image=None, community=None):
+                 on_download=None, media=None, library=None, start_image=None, community=None, research_wiring=None,
+                 speed_hint=None):
         self.info, self.goal, self.ask, self.guides = info, goal, ask, guides
         self.cat = Catalog(info)
         self.notes = lora_notes or {}
@@ -1073,6 +1110,8 @@ class Agent:
         self.index = library.index if library else comfy_models.Index(info)
         self.example_dirs = list(example_dirs)
         self.community = community          # base model file -> its Civitai prompts (comfy_civitai.lookup), or None
+        self.speed_hint = speed_hint  # base model file -> how fast an output should be made, and its installed speed LoRA
+        self.research_wiring = research_wiring  # base model file -> how it is wired, read online (stored in recipes.json)
         self.start_image = start_image      # name of the user's first-frame picture in ComfyUI's input folder, or None
         self.examples = load_examples(example_dirs, info, library, start_image)
         self.compat = compat or (lambda g: [])
@@ -1954,11 +1993,20 @@ class Agent:
             if not p: self.snapshot = copy.deepcopy(self.g.nodes)
             if not p and self.ok_checks >= 2:
                 return self._do({"action": "finish", "query": "", "class_type": "", "node_id": "", "entries": []})
+            drift = self.drift()
             return ("OK - the graph is valid. If everything the request needs is in it, call finish now; otherwise add the missing stage."
-                    if not p else "PROBLEMS:\n- " + "\n- ".join(p[:12]))
+                    if not p else "PROBLEMS:\n- " + "\n- ".join(p[:12])) + (("\nCOMPARED WITH THE WORKING GRAPH YOU STARTED FROM:\n- "
+                    + "\n- ".join(drift) + "\nIts nodes and settings are what make it work: put them back unless the request "
+                    "itself needs this change.") if drift else "")
         if act == "finish":
             p = self.problems()
             if p: return "CANNOT FINISH yet:\n- " + "\n- ".join(p[:12])
+            noisy = self.noisy_denoise()
+            if noisy:
+                return ("CANNOT FINISH yet: the denoise of node %s was lowered below 1, but that sampler does not start from "
+                        "an encoded picture (its latent is not made by VAEEncode), so a denoise below 1 leaves noise in the "
+                        "result. The working graph you started from uses denoise 1 there: set it back to 1. (An edit model "
+                        "keeps the picture through its text-encode node, not through denoise.)" % ", ".join(noisy))
             if self.stages and not self.added and not getattr(self, "stage_warned", False):
                 self.stage_warned = True
                 return ("CANNOT FINISH yet - the plan listed extra stages and none have been added: "
@@ -1972,7 +2020,8 @@ class Agent:
                             "when the graph does the closest thing possible with what is installed (for example a hires pass "
                             "instead of an upscale model).\n" % ", ".join(kinds)) if kinds else ""
                 r = self.ask(REVIEW_TEXT.format(goal=self.goal, reqs="; ".join(self.reqs) or "(none listed)",
-                                                graph=self.g.text(self.cat, 5000), declined=declined), REVIEW_SCHEMA)
+                                                graph=self.g.text(self.cat, 5000), declined=declined,
+                                                origin=self._review_origin()), REVIEW_SCHEMA)
                 if r and not r.get("all_met") and r.get("missing"):
                     return "CANNOT FINISH yet - the review found requirements that are not done:\n- " + "\n- ".join(
                         str(m) for m in r["missing"][:6]) + "\nDo these (or, if one is impossible with what is installed, say so by calling finish again)."
@@ -1982,11 +2031,97 @@ class Agent:
             return "finished"
         return "unknown action"
 
+    def pick_start(self, names):
+        """Which working example to start from, when several use the chosen model: the builder reads their names and
+        descriptions and picks the one made for this kind of request (a general edit, not background removal).
+        names is in the script's order of preference; the first is kept when there is no clear answer."""
+        names = names[:8]
+        if len(names) < 2:
+            return names[0]
+        proven = [n for n in names if n.startswith("learned") and "weak" not in n]
+        if proven:
+            return proven[0]        # it already passed for this model and job: reuse it (a weak one is left to the builder)
+        about = {}
+        if self.library is not None:
+            try:
+                for e in self.library.load(self.media):
+                    about["template: " + e["name"]] = ("%s - %s" % (e.get("title") or "", e.get("description") or "")).strip(" -")
+            except Exception:
+                pass
+        lines = "\n".join("- %s (%d nodes)%s" % (n, len(self.examples[n]),
+                                                  (": " + about[n][:240]) if about.get(n) else "") for n in names)
+        schema = {"type": "object", "properties": {"start": {"type": "string", "enum": names}}, "required": ["start"]}
+        r = self.ask("USER REQUEST: %s\nThese working ComfyUI workflows all use the chosen model. Which one is the best "
+                     "starting point for this request? Prefer one made for this general kind of job over one made for a "
+                     "special job the request does not ask for (e.g. background removal, relighting, a fixed style or "
+                     "effect LoRA). A learned recipe has already passed for this kind of job.\n%s\nReply with JSON {\"start\": "
+                     "name}." % (self.goal, lines), schema)
+        pick = (r or {}).get("start")
+        return pick if pick in names else names[0]
+
+    def _review_origin(self):
+        """For the review: the graph grew from a working example, so that model's own wiring is not a mistake."""
+        if not getattr(self, "start_nodes", None):
+            return ""
+        return ("THIS GRAPH STARTED FROM A WORKING EXAMPLE of this model, so the way it feeds the picture, latent and "
+                "conditioning to the sampler is right for this model even when it differs from a plain image-to-image "
+                "graph: an EDIT model's text-encode node reads the picture itself, and its latent can come from that "
+                "node (or through a switch) instead of a VAEEncode. Do not ask for that wiring to be changed; judge only "
+                "whether the request's own content and stages are there.\n")
+
     def _lora_tag(self, lname):
         mains = main_models(self.g.nodes)
         if not mains: return ""
         v, why = comfy_profile.lora_fit(comfy_profile.find_file(mains[0], self.model_dirs), comfy_profile.find_file(lname, self.lora_dirs))
         return {"ok": "   [FITS the current base model]", "no": "   [WRONG BASE MODEL - do not use]"}.get(v, "")
+
+    def drift(self):
+        """What changed from the working graph the build started from: its nodes removed or cut off from the sampler,
+        and its sampler settings changed. LoRAs and prompt text are not counted (changing those is normal)."""
+        start = getattr(self, "start_nodes", None)
+        if not start or not self.g.nodes:
+            return []
+        def feeding(g):
+            seen, stack = set(), [nid for nid, n in g.items() if re.search(r"Sampler|Guider", n["class_type"])]
+            while stack:
+                x = stack.pop()
+                if x in seen or x not in g:
+                    continue
+                seen.add(x)
+                stack += [str(v[0]) for v in g[x]["inputs"].values() if is_link(v)]
+            return seen
+        before, now = feeding(start), feeding(self.g.nodes)
+        out = []
+        for nid in sorted(before - now):
+            cls = start[nid]["class_type"]
+            if re.search(r"Lora|Primitive|Note", cls):
+                continue
+            gone = nid not in self.g.nodes or self.g.nodes[nid]["class_type"] != cls
+            out.append("node %s (%s) was %s" % (nid, cls, "removed" if gone else "cut off from the sampler (nothing uses it any more)"))
+        for nid in before & now:
+            a, b = start[nid]["inputs"], self.g.nodes[nid]["inputs"]
+            for k in ("steps", "cfg", "denoise", "sampler_name", "scheduler", "shift", "guidance"):
+                if k in a and k in b and not is_link(a[k]) and a[k] != b[k]:
+                    out.append("%s.%s was changed from %s to %s" % (nid, k, a[k], b[k]))
+        return out[:8]
+
+    def noisy_denoise(self):
+        """Samplers whose denoise was lowered below the working graph's 1 although their latent does not come from an
+        encoded picture (VAEEncode): there the start is noise, and a denoise below 1 leaves part of it in the result."""
+        start = getattr(self, "start_nodes", None)
+        if not start:
+            return []
+        out = []
+        for nid, n in self.g.nodes.items():
+            a, b = (start.get(nid) or {}).get("inputs") or {}, n["inputs"]
+            if not (isinstance(a.get("denoise"), (int, float)) and a["denoise"] >= 0.99
+                    and isinstance(b.get("denoise"), (int, float)) and b["denoise"] < 0.99):
+                continue
+            lat = b.get("latent_image")
+            src = self.g.nodes.get(str(lat[0])) if is_link(lat) else None
+            if not (src and re.search(r"VAEEncode", src["class_type"])):
+                out.append(nid)
+        return out
 
     def _examples(self, act, q):
         names = list(self.examples)
@@ -2083,9 +2218,45 @@ class Agent:
         """Base model files of the examples that make the requested kind of output."""
         return sorted({m for g in self.examples.values() if not self.media or graph_media(g) == self.media for m in main_models(g)})
 
+    def unwired_bases(self):
+        """Installed generator files (any loader: checkpoint, diffusion model, GGUF) that no working example uses yet,
+        for the requested kind of output. Their architecture comes from the file itself; files that are not a known
+        picture or video generator (detectors, segmenters, 3D, audio) are left out. The builder wires these itself."""
+        used = {m for g in self.examples.values() for m in main_models(g)}
+        out = []
+        for cls, field in (("CheckpointLoaderSimple", "ckpt_name"), ("UNETLoader", "unet_name"), ("UnetLoaderGGUF", "unet_name")):
+            for name in comfy_builder.options_of(self.info, cls, field):
+                if name in used or name in out:
+                    continue
+                try:
+                    arch = comfy_models.arch_of(name, self.index.path(name))
+                except Exception:
+                    arch = ""
+                if not arch:
+                    continue
+                media = "video" if comfy_models.is_video_arch(arch) else "image"
+                if not self.media or media == self.media:
+                    out.append(name)
+        return out
+
+    def same_family_example(self, base):
+        """A ComfyUI example workflow for the same model as this file (even one that needs other files): its wiring
+        shows how the model is connected. Returns (name, graph) or (None, None)."""
+        if not self.library:
+            return None, None
+        want = comfy_profile.family_tokens(base)
+        best, score = (None, None), 2
+        for e in self.library.load(self.media):
+            for m in main_models(e["graph"]):
+                s = comfy_profile.same_family(want, comfy_profile.family_tokens(m))
+                if s > score:
+                    best, score = (e["name"], e["graph"]), s
+        return best
+
     def picture_ready(self):
         """True if a known-good workflow for this output already starts from a picture (image-to-video, or an image edit)."""
-        return any(takes_picture(g) and (not self.media or graph_media(g) == self.media) for g in self.examples.values())
+        fits = edits_picture if self.media == "image" else takes_picture
+        return any(fits(g) and (not self.media or graph_media(g) == self.media) for g in self.examples.values())
 
     def get_media_model(self, picture=False):
         """Nothing installed can make the requested kind of output (picture=True: nothing installed can START a video from
@@ -2095,13 +2266,15 @@ class Agent:
             return False
         options = self.library.needing_download(self.media, text_only=not picture)
         if picture:
-            options = [o for o in options if takes_picture(o["graph"]) and not any(
+            fits = edits_picture if self.media == "image" else takes_picture
+            options = [o for o in options if fits(o["graph"]) and not any(
                 re.search(r"^Load(Video|Audio)", n["class_type"]) for n in o["graph"].values())]
         if not options:
             return False
         pick = options[0]
         an = "an" if str(self.media).startswith(("a", "e", "i", "o", "u")) else "a"
-        what = "%s %s that starts from a picture" % (an, self.media) if picture else "%s %s" % (an, self.media)
+        what = ("an edit of your picture (a model made for editing keeps its style and details)" if picture and self.media == "image"
+                else "%s %s that starts from a picture" % (an, self.media) if picture else "%s %s" % (an, self.media))
         self.log("  [agent] nothing installed can make %s. ComfyUI's example %r needs: %s" % (
             what, pick["name"], ", ".join(m["name"] for m in pick["missing"])))
         for m in pick["missing"]:
@@ -2115,7 +2288,7 @@ class Agent:
             if answer.get("decision") != "continue":
                 self.extra = (self.extra + " " if self.extra else "") + "The user declined a download: " + str(answer.get("instructions") or "")
                 return False
-        return bool(self.media_bases())
+        return self.picture_ready() if picture else bool(self.media_bases())
 
     def offer_upgrade(self):
         """Every installed model for this kind of output was already tried and kept missing part of the request: offer the
@@ -2159,16 +2332,23 @@ class Agent:
         if bases and self.media and self.avoid and all(b in self.avoid for b in bases) and self.offer_upgrade():
             ex = "\n".join("- " + example_summary(n, g)[:200] for n, g in self.ordered_examples()[:14])
             bases = self.media_bases()
-        if not bases and self.media:
+        if not bases and self.media and not self.unwired_bases():
             if not self.get_media_model():
                 raise AgentError("the request asks for %s, but no installed model can make one%s" % ("an image" if self.media == "image" else "a " + str(self.media),
                     "" if self.library else " (ComfyUI's example workflows were not found)"))
             ex = "\n".join("- " + example_summary(n, g)[:200] for n, g in self.ordered_examples()[:14])
             bases = self.media_bases()
-        if bases and self.start_image and not self.picture_ready() and self.media == "image":
-            # no installed edit model: any image model can change a picture as image-to-image (no download needed)
-            self.log("  [agent] no installed workflow is made for editing pictures: the picture is changed with "
-                     "image-to-image (it is encoded into the sampler's starting latent)")
+        if (bases and self.start_image and not self.picture_ready() and self.media == "image"
+                and not any(EDIT_NAME.search(comfy_models.base(b)) for b in self.unwired_bases())):
+            # no installed edit model: offer one (it keeps the picture's style); else any image model can change the
+            # picture as image-to-image
+            if self.get_media_model(picture=True):
+                ex = "\n".join("- " + example_summary(n, g)[:200] for n, g in self.ordered_examples()[:14])
+                bases = self.media_bases()
+            else:
+                self.log("  [agent] no installed workflow is made for editing pictures: the picture is changed with "
+                         "image-to-image (it is encoded into the sampler's starting latent), with a model that draws in "
+                         "the picture's style")
         elif bases and self.start_image and not self.picture_ready():
             # installed video models only make video from text: offer one that starts from a picture
             if self.get_media_model(picture=True):
@@ -2177,33 +2357,92 @@ class Agent:
             else:
                 self.log("  [agent] no installed workflow starts a video from a picture: the builder has to connect the "
                          "picture to the video model itself")
-        try:
-            hints = {o["model"]: o["notes"] for o in comfy_builder.discover(self.info)}
-        except Exception:
-            hints = {}
-        known = "\n".join("- %s: %s" % (b, hints[b]) for b in bases if b in hints)
+        known = ""
         schema = copy.deepcopy(PLAN_SCHEMA)
-        schema["properties"]["base_model"]["enum"] = [b for b in bases if b not in self.avoid] or bases or [""]
+        unwired = [b for b in self.unwired_bases() if b not in self.avoid]
+        choices = ([b for b in bases if b not in self.avoid] or bases) + unwired
+        if self.start_image and self.media == "image":
+            # a model made for editing (a working edit example, or a file named as an edit model) beats image-to-image
+            edit_bases = {m for g in self.examples.values() if edits_picture(g) and graph_media(g) == "image" for m in main_models(g)}
+            edit_bases |= {b for b in unwired if EDIT_NAME.search(comfy_models.base(b))}
+            if edit_bases & set(choices):
+                choices = [b for b in choices if b in edit_bases]
+        schema["properties"]["base_model"]["enum"] = choices or [""]
+        task = ("edit a picture" if self.media == "image" else "video from a picture") if self.start_image else (self.media or "image")
+        try:
+            measured = {m: s for m, s in comfy_recipes.timings(task).items() if m in choices}
+        except Exception:
+            measured = {}
+        if measured:
+            known += ("\nMEASURED ON THIS PC (seconds per output for this kind of job): "
+                      + ", ".join("%s: about %d s" % (m, s) for m, s in sorted(measured.items(), key=lambda t: t[1]))
+                      + ". When two models can both do the request well, pick the clearly faster one.")
+        if unwired:
+            known += ("\nINSTALLED BUT NO WORKING EXAMPLE YET (you would build the graph yourself): " + ", ".join(unwired)
+                      + ". A file whose name says edit/kontext/instruct is a model made for editing a picture.")
         r = self.ask(PLAN_TEXT.format(goal=self.goal, media=(self.media or "image or video, whichever the request needs").upper(),
                                       extra=("NOTES: " + self.extra) if self.extra else "",
-                                      models=self.overview + ("\nWHAT THE BASE MODELS ARE GOOD AT:\n" + known if known else ""),
+                                      models=self.overview + known,
                                       examples=ex), schema)
         if not r:
-            if not (self.media and bases):
+            if not (self.media and choices):
                 return
-            r = {"base_model": bases[0], "requirements": [], "extra_stages": [], "negative_prompt_needed": False}
+            r = {"base_model": choices[0], "requirements": [], "extra_stages": [], "negative_prompt_needed": False}
             self.log("  [agent] no plan from the model - starting from a %s example" % self.media)
         base = r.get("base_model", "")
         # start from a working graph that uses this base model (prefer the one with the fewest nodes: it is the cleanest)
         cands = sorted([(len(g), n) for n, g in self.examples.items() if base in main_models(g)
                         and (not self.media or graph_media(g) == self.media)],
                        key=lambda t: (bool(self.start_image) and not takes_picture(self.examples[t[1]]),
-                                      not t[1].startswith("starter"), t[0]))
+                                      bool(self.start_image) and self.media == "image" and not edits_picture(self.examples[t[1]]),
+                                      not t[1].startswith("learned"), t[0]))
+        try:
+            book = comfy_recipes.load()
+            told = comfy_recipes.advice(book, base)
+            if not told and not cands and self.research_wiring:
+                notes = self.research_wiring(base)      # how others wire this model, read online (kept for next time)
+                if notes:
+                    told = comfy_recipes.advice(comfy_recipes.load(), base)
+            if told:
+                self.extra = (self.extra + "\n" if self.extra else "") + told
+                for line in told.splitlines():
+                    self.log("  [agent] " + line[:220])
+        except Exception as e:
+            self.log("  [agent] could not read the learned recipes: %s" % e)
+        if base and self.speed_hint:
+            try:
+                fast = self.speed_hint(base)
+            except Exception as e:
+                fast = ""
+                self.log("  [agent] could not look for speed LoRAs: %s" % e)
+            if fast:
+                self.extra = (self.extra + "\n" if self.extra else "") + fast
+                self.log("  [agent] " + fast[:300])
+        if not cands and base and base in unwired:
+            name, ref = self.same_family_example(base)
+            how = ("No working example uses %s, so build its graph yourself, step by step. Find the loader node that takes "
+                   "this file with nodes_taking / search_nodes (a .gguf file loads with a GGUF loader node, a file in "
+                   "diffusion_models with a diffusion-model loader, a checkpoint with a checkpoint loader). Find the text "
+                   "encoder and VAE files made for this model family with list_models, and the text-encode node made for "
+                   "it with search_nodes (an EDIT model has a text-encode node that also takes the picture; the user's "
+                   "picture comes from a LoadImage node). Use node_info to see each node's inputs, then check_graph."
+                   % base)
+            if ref:
+                how += (" ComfyUI's own example %r uses this model family - peek_example it and copy its wiring, with the "
+                        "installed files." % name)
+                self.examples.setdefault("reference: " + name, ref)
+            self.extra = (self.extra + " " if self.extra else "") + how
+            self.log("  [agent] %s has no working example: the builder wires it itself%s" % (
+                base, (" (reference: ComfyUI's %r)" % name) if ref else ""))
         if cands and not self.g.nodes:
+            def kind(n):            # same job as the best candidate: takes / edits the user's picture or not
+                g = self.examples[n]
+                return (bool(self.start_image) and takes_picture(g), bool(self.start_image) and edits_picture(g))
+            first = self.pick_start([n for _, n in cands if kind(n) == kind(cands[0][1])])
             self._lock_next = True
-            self._examples("load_example", cands[0][1])
+            self._examples("load_example", first)
             self._lock_next = False
-            self.log("  [agent] starting from the working graph %r" % cands[0][1])
+            self.log("  [agent] starting from the working graph %r" % first)
         self.reqs = [str(x) for x in r.get("requirements", [])][:8]
         self.stages = [str(x) for x in r.get("extra_stages", [])][:6]
         self.plan = "needs: %s\nbase model: %s\nextra stages to build: %s\nnegative prompt: %s" % (

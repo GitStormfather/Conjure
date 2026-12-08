@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""
+comfy_recipes.py - the recipes Conjure learns for itself.
+
+Conjure ships with no built-in workflows. The builder (comfy_agent.py) wires every graph from what ComfyUI reports,
+ComfyUI's own example workflows and what it reads online. What works is kept here, in recipes.json, so the next
+request for the same model and job starts from a graph that is known to work:
+
+  - a run that reaches the pass score saves its graph as the recipe for that model and job
+    ("edit a picture with qwen-image-edit-2511", "make an image with prefectPonyXL_v6");
+  - every later run that starts from a recipe adds to its record (wins, losses, scores, what the judge kept missing);
+  - Disagree on a result takes back the win of the recipe that made it;
+  - a recipe that keeps missing is marked weak: the builder is told what it lacked and changes it, and a better graph
+    that passes replaces it (the old version is kept in its history, with the reason it was retired);
+  - how to wire a model nobody has a working graph for yet, as read online, is kept under "wiring" for that model
+    until a run turns it into a real recipe.
+
+Standard library only. The file is yours: delete an entry to forget it, or set "locked": true to keep it unchanged.
+"""
+import copy, json, os, re, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FILE = os.path.join(HERE, "recipes.json")
+EDIT_CLASS = re.compile(r"Edit|Kontext|ReferenceLatent|InstructPix|Omni|TextEncode|Conditioning", re.I)
+
+
+def picture_guides(g):
+    """True when the loaded picture reaches the model's conditioning (a text encoder or reference node that reads the
+    picture: an edit model), not only a VAE encoder (plain image-to-image). Followed through the graph's links, so it
+    works for any node names."""
+    users = {}
+    for nid, n in g.items():
+        for v in _links(n):
+            users.setdefault(str(v[0]), []).append(str(nid))
+    todo = [str(nid) for nid, n in g.items() if re.search(r"^LoadImage", n.get("class_type", ""))]
+    seen = set(todo)
+    while todo:
+        for u in users.get(todo.pop(), []):
+            if u in seen:
+                continue
+            seen.add(u)
+            c = g[u].get("class_type", "")
+            if re.search(r"VAEEncode|Sampler|Save|Preview|Compare", c):
+                continue                    # the image-to-image start, or the end of the graph
+            if EDIT_CLASS.search(c):
+                return True
+            todo.append(u)
+    return False
+LOADER_CLASS = re.compile(r"UNETLoader|UnetLoaderGGUF|CheckpointLoader|ImageOnlyCheckpointLoader", re.I)
+FILE_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|gguf|bin|sft)$", re.I)
+KEEP_SCORES = 12
+KEEP_HISTORY = 3
+
+
+# ----------------------------------------------------------------- the file
+def load(path=None):
+    try:
+        with open(path or FILE, encoding="utf-8") as f:
+            book = json.load(f)
+        if isinstance(book, dict):
+            book.setdefault("recipes", {})
+            book.setdefault("wiring", {})
+            return book
+    except (OSError, ValueError):
+        pass
+    return {"recipes": {}, "wiring": {}}
+
+
+def save(book, path=None):
+    path = path or FILE
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(book, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------- what a graph is
+def _links(n):
+    return [v for v in (n.get("inputs") or {}).values() if isinstance(v, list) and len(v) == 2 and isinstance(v[1], int)]
+
+
+def main_model(g):
+    """The base model file of a graph (its diffusion model / checkpoint), or ""."""
+    for n in g.values():
+        if LOADER_CLASS.search(n.get("class_type", "")):
+            for k, v in (n.get("inputs") or {}).items():
+                if isinstance(v, str) and FILE_RE.search(v) and re.search(r"ckpt|unet|model", k):
+                    return v
+    return ""
+
+
+def task_of(g):
+    """The job a graph does: 'edit a picture', 'image from a picture', 'image', 'video from a picture' or 'video'."""
+    classes = [n.get("class_type", "") for n in g.values()]
+    video = any(re.search(r"Video|VHS_|Animated|WebM|SaveWEBM|CreateVideo", c) for c in classes if re.search(r"Save|Combine|Create", c))
+    used = {str(v[0]) for n in g.values() for v in _links(n)}
+    picture = any(re.search(r"^LoadImage", n.get("class_type", "")) and str(nid) in used for nid, n in g.items())
+    if video:
+        return "video from a picture" if picture else "video"
+    if picture and picture_guides(g):
+        return "edit a picture"
+    return "image from a picture" if picture else "image"
+
+
+def key_of(g):
+    m = main_model(g)
+    return ("%s | %s" % (task_of(g), m)) if m else ""
+
+
+def shape(g):
+    """What the graph is made of, ignoring prompt text, seeds and node ids: two graphs with the same shape are the
+    same recipe."""
+    parts = []
+    for n in in_use(g).values():
+        ins = n.get("inputs") or {}
+        files = sorted(str(v) for v in ins.values() if isinstance(v, str) and FILE_RE.search(v))
+        parts.append(n.get("class_type", "") + ("(" + ",".join(files) + ")" if files else ""))
+    return sorted(parts)
+
+
+def settings_of(g):
+    """The sampler settings of a graph (steps, cfg, sampler, scheduler, denoise, shift)."""
+    out = {}
+    for nid, n in g.items():
+        for k, v in (n.get("inputs") or {}).items():
+            if k in ("steps", "cfg", "sampler_name", "scheduler", "denoise", "shift", "guidance") and not isinstance(v, list):
+                out["%s.%s" % (n.get("class_type"), k)] = v
+    return out
+
+
+OUTPUT_CLASS = re.compile(r"Save|VideoCombine|Output", re.I)
+
+
+def in_use(g):
+    """The graph without nodes that feed no saved output (ComfyUI never runs those, so their files do not matter)."""
+    keep, stack = set(), [k for k, n in g.items() if OUTPUT_CLASS.search(n.get("class_type", ""))]
+    if not stack:
+        return g
+    while stack:
+        k = str(stack.pop())
+        if k in keep or k not in g:
+            continue
+        keep.add(k)
+        stack += [str(v[0]) for v in _links(g[k])]
+    return {k: n for k, n in g.items() if k in keep}
+
+
+def _clean(g):
+    """A copy safe to keep: only the nodes that make the output, and not the user's own picture and prompt (the builder
+    writes new ones each run)."""
+    g = copy.deepcopy(in_use(g))
+    for n in g.values():
+        ins = n.get("inputs") or {}
+        for k, v in list(ins.items()):
+            if re.search(r"^LoadImage", n.get("class_type", "")) and k == "image" and isinstance(v, str):
+                ins[k] = "your_picture.png"
+            elif k in ("text", "prompt", "text_g", "text_l", "positive_prompt") and isinstance(v, str):
+                ins[k] = "(prompt)"
+            elif k in ("seed", "noise_seed") and isinstance(v, int):
+                ins[k] = 0
+    return g
+
+
+# ----------------------------------------------------------------- health
+def status(rec):
+    """'good', 'new' (one win so far) or 'weak' (keeps missing, or the user disagreed with its results)."""
+    wins, losses = rec.get("wins", 0), rec.get("losses", 0)
+    recent = rec.get("results", [])[-4:]
+    if rec.get("disagreed", 0) and rec.get("disagreed", 0) * 2 >= max(wins, 1):
+        return "weak"
+    if losses >= 2 and (wins == 0 or losses > wins * 2 or (len(recent) >= 3 and not any(recent))):
+        return "weak"
+    return "new" if wins <= 1 else "good"
+
+
+def describe(rec):
+    """One line for the builder: what the recipe is, how it has done, what it lacked."""
+    sc = rec.get("scores") or []
+    line = "%s with %s - %s: %d pass(es), %d miss(es)%s%s" % (
+        rec["task"], rec["model"], status(rec).upper(), rec.get("wins", 0), rec.get("losses", 0),
+        (", average score %.1f" % (sum(sc) / len(sc))) if sc else "",
+        (", the user disagreed with %d result(s)" % rec["disagreed"]) if rec.get("disagreed") else "")
+    if rec.get("problems"):
+        line += ". Kept missing: " + "; ".join(rec["problems"][-5:])
+    return line
+
+
+def examples(book=None):
+    """{name: graph} of the recipes, healthy ones first, for the builder to start from."""
+    book = book or load()
+    out = {}
+    order = {"good": 0, "new": 1, "weak": 2}
+    for k, rec in sorted(book["recipes"].items(), key=lambda kv: (order.get(status(kv[1]), 3), -kv[1].get("wins", 0))):
+        if rec.get("graph"):
+            out["learned: %s (%s)" % (k, status(rec))] = copy.deepcopy(in_use(rec["graph"]))
+    return out
+
+
+def recipe_for(g, book=None):
+    """(key, record) of the recipe a graph was started from (same model and job), or (None, None)."""
+    book = book or load()
+    k = key_of(g)
+    return (k, book["recipes"][k]) if k in book["recipes"] else (None, None)
+
+
+def advice(book, model):
+    """What the builder should know about this model's recipes and wiring notes, or ""."""
+    lines = []
+    for k, rec in book["recipes"].items():
+        if rec.get("model") == model:
+            line = "LEARNED RECIPE " + describe(rec)
+            if status(rec) == "weak":
+                line += (". This recipe is NOT good enough: do not copy it unchanged. Change what causes those misses "
+                         "(another sampler setting, an added stage, a LoRA, or a different model) and keep the rest.")
+            lines.append(line)
+    w = book["wiring"].get(model)
+    if w and w.get("notes"):
+        lines.append("HOW THIS MODEL IS WIRED (read online%s; not yet proven here): %s" % (
+            (" from " + ", ".join(w.get("sources", [])[:2])) if w.get("sources") else "", w["notes"]))
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------- learning
+def record_run(graph, best_score, passed, run_dir, problems=(), log=print, path=None):
+    """After a run: credit or debit the recipe of this model and job; save a passing graph as the recipe, or as its
+    new version when the old one was weak or this graph is better. Returns a short note, or ""."""
+    if not graph:
+        return ""
+    k = key_of(graph)
+    if not k:
+        return ""
+    book = load(path)
+    rec = book["recipes"].get(k)
+    run = os.path.basename(os.path.normpath(run_dir or ""))
+    problems = [str(p)[:120] for p in problems or [] if str(p).strip()][:4]
+    if rec and rec.get("locked"):
+        return ""
+    note = ""
+    same = rec is not None and shape(rec.get("graph") or {}) == shape(graph)
+    if rec is not None and not passed and not same:
+        return ""        # a different workflow failed: that says nothing against this recipe
+    if rec is None:
+        if not passed:
+            return ""
+        rec = {"task": task_of(graph), "model": main_model(graph), "version": 1, "source": "run",
+               "graph": _clean(graph), "settings": settings_of(graph), "wins": 0, "losses": 0, "disagreed": 0,
+               "scores": [], "results": [], "problems": [], "runs": [], "history": [], "made": time.strftime("%Y-%m-%d")}
+        book["recipes"][k] = rec
+        note = "saved this workflow as the recipe for %s (it passed)" % k
+    elif passed and (not same or settings_of(graph) != rec.get("settings")):
+        old_avg = (sum(rec["scores"]) / len(rec["scores"])) if rec.get("scores") else 0
+        if status(rec) == "weak" or best_score > old_avg:
+            why = ("it was weak (%s)" % describe(rec)) if status(rec) == "weak" else \
+                  ("a changed workflow scored %.1f, above its average %.1f" % (best_score, old_avg))
+            rec["history"] = (rec.get("history") or [])[-(KEEP_HISTORY - 1):] + [{
+                "version": rec.get("version", 1), "graph": rec.get("graph"), "settings": rec.get("settings"),
+                "wins": rec.get("wins", 0), "losses": rec.get("losses", 0), "retired": time.strftime("%Y-%m-%d"),
+                "because": why}]
+            rec.update(version=rec.get("version", 1) + 1, graph=_clean(graph), settings=settings_of(graph),
+                       wins=0, losses=0, disagreed=0, scores=[], results=[], problems=[])
+            note = "recipe %s revised to version %d: %s" % (k, rec["version"], why)
+    if passed:
+        rec["wins"] = rec.get("wins", 0) + 1
+    else:
+        rec["losses"] = rec.get("losses", 0) + 1
+        rec["problems"] = (rec.get("problems") or []) + [p for p in problems if p not in (rec.get("problems") or [])]
+        rec["problems"] = rec["problems"][-8:]
+    rec["scores"] = ((rec.get("scores") or []) + [round(float(best_score or 0), 1)])[-KEEP_SCORES:]
+    rec["results"] = ((rec.get("results") or []) + [bool(passed)])[-KEEP_SCORES:]
+    rec["runs"] = ((rec.get("runs") or []) + [{"run": run, "passed": bool(passed), "score": best_score}])[-KEEP_SCORES:]
+    rec["used"] = time.strftime("%Y-%m-%d")
+    if not note and not passed and status(rec) == "weak":
+        note = "recipe %s is now marked weak: %s" % (k, describe(rec))
+    if rec.get("model") in book["wiring"] and passed:
+        book["wiring"][rec["model"]]["proven"] = True
+    save(book, path)
+    if note and log:
+        log("  " + note)
+    return note
+
+
+def disagree(run_dir, path=None):
+    """The user disagreed with a result of this run: the recipe credited by it loses that win."""
+    run = os.path.basename(os.path.normpath(run_dir or ""))
+    book = load(path)
+    changed = False
+    for rec in book["recipes"].values():
+        for r in rec.get("runs") or []:
+            if r.get("run") == run and r.get("passed") and not r.get("disagreed"):
+                r["disagreed"] = True
+                rec["disagreed"] = rec.get("disagreed", 0) + 1
+                rec["wins"] = max(0, rec.get("wins", 0) - 1)
+                rec["losses"] = rec.get("losses", 0) + 1
+                changed = True
+    if changed:
+        save(book, path)
+    return changed
+
+
+def undisagree(run_dir, path=None):
+    """The user removed their correction: give the win back."""
+    run = os.path.basename(os.path.normpath(run_dir or ""))
+    book = load(path)
+    changed = False
+    for rec in book["recipes"].values():
+        for r in rec.get("runs") or []:
+            if r.get("run") == run and r.get("disagreed"):
+                r["disagreed"] = False
+                rec["disagreed"] = max(0, rec.get("disagreed", 0) - 1)
+                rec["wins"] = rec.get("wins", 0) + 1
+                rec["losses"] = max(0, rec.get("losses", 0) - 1)
+                changed = True
+    if changed:
+        save(book, path)
+    return changed
+
+
+def remember_wiring(model, notes, sources=(), path=None):
+    book = load(path)
+    book["wiring"][model] = {"notes": str(notes)[:1500], "sources": list(sources)[:4],
+                             "found": time.strftime("%Y-%m-%d"), "proven": False}
+    save(book, path)
+
+
+def wiring(model, path=None):
+    return (load(path)["wiring"].get(model) or {}).get("notes", "")
+
+
+# ----------------------------------------------------------------- how long each model takes on this PC
+KEEP_TIMES = 8
+
+
+def note_time(model, task, seconds, path=None):
+    """Remember how many seconds one output of this model took for this task on this PC (the last few runs)."""
+    if not model or not seconds or seconds <= 0:
+        return
+    book = load(path)
+    t = book.setdefault("timings", {}).setdefault(task, {}).setdefault(model, [])
+    t.append(round(float(seconds), 1))
+    del t[:-KEEP_TIMES]
+    save(book, path)
+
+
+def timings(task, book=None):
+    """{model: typical seconds per output} measured on this PC for a task (median of the last runs)."""
+    book = book or load()
+    out = {}
+    for model, t in ((book.get("timings") or {}).get(task) or {}).items():
+        if t:
+            s = sorted(t)
+            out[model] = s[len(s) // 2]
+    return out
+
+
+def proven(task, book=None):
+    """Models with a recipe for this task that has passed and is not weak (the user did not disagree with it)."""
+    book = book or load()
+    return {r.get("model") for r in book.get("recipes", {}).values()
+            if r.get("task") == task and r.get("wins", 0) >= 1 and status(r) != "weak" and r.get("model")}
+
+
+# ----------------------------------------------------------------- speed LoRAs that cost too much quality
+def bad_speed_lora(model, lora, quality, path=None):
+    """Remember that this speed (turbo / lightning ...) LoRA made this model's pictures clearly worse."""
+    book = load(path)
+    book.setdefault("bad_speed_loras", {}).setdefault(model, {})[lora] = {
+        "quality": round(float(quality), 1), "when": time.strftime("%Y-%m-%d")}
+    save(book, path)
+
+
+def bad_speed_loras(model, path=None):
+    """{lora: {quality, when}} of speed LoRAs that lowered this model's picture quality before."""
+    return dict((load(path).get("bad_speed_loras") or {}).get(model) or {})

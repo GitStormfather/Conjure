@@ -6,7 +6,8 @@ Conjure is a simple, local alternative to online image and video makers such as 
 request ("a lighthouse at dusk, waves crashing", "make the fox yawn"), choose Image or Video, and press Make.
 Conjure does the expert part for you:
 
-- it picks a suitable model from the ones you have in ComfyUI and builds the workflow;
+- it picks a suitable model from the ones you have in ComfyUI and builds the workflow itself - there are no
+  built-in workflows; it learns what works on your computer and reuses it;
 - it turns your words into a proper prompt in the exact style that model needs (tags, sentences, special quality
   tags), learned from real prompts people wrote for that exact model;
 - a local AI checks every result against what you asked for and for flaws, and Conjure improves the prompt and the
@@ -22,11 +23,22 @@ No account, no upload, no credits: everything runs on your own computer, with th
   file on Civitai and learns its format from the prompts of its most-liked images (tags or sentences, the quality
   tags they all start with, the usual negative prompt). For anime models trained on Danbooru tags, your words become
   real Danbooru tags. Models that are not on Civitai fall back to a web guide
-  (checked to be about the right kind of model) and ComfyUI's official examples. It starts from ComfyUI's own example
-  workflows, so you do not need any saved workflows of your own.
+  (checked to be about the right kind of model) and ComfyUI's official examples.
+- **Builds its own workflows, and learns.** Your local AI wires each workflow from the nodes and model files ComfyUI
+  reports (a quantized GGUF file works like any other), using ComfyUI's own example workflows and what it reads online
+  as references. A workflow that makes a passing result is kept as a recipe for that model and job, and the next
+  request starts from it. A recipe that keeps missing (or whose results you Disagree with) is marked weak, and the
+  builder changes it; a better version replaces it. Recipes are kept on your computer in `recipes.json`.
+- **Prefers what is fast on your PC.** It measures how long each model takes per picture or clip, and when two
+  installed models can both do a job well it picks the clearly faster one (and switches mid-run if one has already
+  proven itself at the same job several times faster). Speed LoRAs (turbo / lightning / hyper...) are offered to the
+  builder as an option only; if the checker finds the pictures clearly worse with one, it is taken out and not used
+  with that model again (setting `turbo_min_quality`).
 - **Edit pictures, or bring them to life.** Any picture (one it made, or one of yours) can be edited, or be the first
-  frame of a new video. Editing uses an installed edit model if there is one; otherwise your normal image model
-  redraws the picture (image-to-image), so it works with whatever you have.
+  frame of a new video. Editing uses an installed model that edits (Qwen Image 2.1, Qwen-Image-Edit, Flux Kontext...),
+  found from how its workflow feeds your picture to the model, if there is one, and
+  offers to download one if not; without one, an image model that draws in the picture's style redraws it
+  (image-to-image).
 - **Quality you can see the reasons for.** Every result gets a score, and *Why this score* explains it: how well it
   matches your request, any flaws found, and (for videos with sound) what the sound check heard. Disagree with a score
   and say why, and the checker learns your standards.
@@ -75,7 +87,8 @@ Double-click **`Conjure.bat`** (or the desktop shortcut the setup made).
 - **Edit this picture** / **Make a video from this picture** do the same with the selected result.
 - **Disagree** (next to *Why this score*): give the score you would have given and say why. The judge reads your
   corrections before scoring later results, so it learns what you count as a problem. They are kept on your computer
-  in `judge_feedback.json`; open the dialog again to change or remove one.
+  in `judge_feedback.json`; open the dialog again to change or remove one. Scoring a result lower than the judge
+  did also takes back the win of the recipe that made it.
 - **Stop** ends a run cleanly: ComfyUI and the AI models are shut down, and everything made so far is kept.
 - **Activity** shows the full log. **Settings** has the number of rounds, results per round, pass score and more.
 
@@ -98,7 +111,8 @@ every setting is explained at the top of `comfy_judge_loop.py`.
 Images, videos, prompts and the judge all stay on your computer. The program connects to the internet only to:
 
 - download things you agreed to (Python, ComfyUI, LM Studio, models, ffmpeg, libraries);
-- look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`).
+- look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`);
+- look up how to wire a model that has no working workflow yet (a web search, once per model; kept in `recipes.json`);
 - find each model file you use on Civitai by its fingerprint (SHA-256) and read the prompts of its most-liked
   safe-for-work images, so prompts follow the format people who use that exact model write. Only the fingerprint is
   sent; results are kept in `civitai_cache.json`;
@@ -119,6 +133,7 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
 | `comfy_tags.py` | turns plain words into real Danbooru tags for anime models |
 | `comfy_feedback.py` | your corrections of the judge's scores |
+| `comfy_recipes.py` | the workflows it learned to work (kept in `recipes.json`, which is yours and not shared) |
 | `tk_editing.py` | the usual text-box shortcuts (Ctrl+Backspace, Ctrl+Z, Ctrl+A ...) |
 | `requirements*.txt` | the Python libraries it uses |
 
