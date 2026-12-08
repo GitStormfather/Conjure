@@ -17,7 +17,7 @@ import html, ipaddress, socket
 import urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob
-import comfy_builder, comfy_agent, comfy_models, comfy_profile, comfy_templates
+import comfy_builder, comfy_agent, comfy_feedback, comfy_models, comfy_profile, comfy_templates
 
 # ================== DEFAULTS - do not edit, your settings go in ==================
 # ================== comfy_judge_settings.py (created on first run) ===============
@@ -34,7 +34,7 @@ CFG = {
                                 # "image" or "video" forces it (--video / --image do the same for one run)
     "video_seconds":  None,     # clip length for videos, in seconds (None = what the request text says, else the workflow's own)
     "aspect_ratio":   "auto",   # "auto" = the workflow's own shape; or "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"
-    "start_image":    None,     # a picture the video starts from (its first frame); --start-image FILE does the same for one run
+    "start_image":    None,     # your picture: a video starts from it (first frame), or an image request edits it; --start-image / --edit-image FILE for one run
     "template_cache": "template_cache",  # ComfyUI's example workflows are cached here when they are read from ComfyUI's web server
     "builder_model":  "",       # LM Studio model that builds workflows; "" = use judge_model
     "builder_context": 16384,   # context length (tokens) the builder model is loaded with; keep small for big models on a 16 GB card
@@ -114,6 +114,8 @@ CFG = {
 
     "run_root":       "runs",   # output folders land here
     "judge_reasoning": True,  # let the judge think first (slower); False = forced JSON, no thinking
+    "use_feedback":   True,     # show the judge your corrections of earlier scores (the GUI's Disagree button; judge_feedback.json)
+    "feedback_examples": 6,     # most corrections shown per verdict (same kind of output first, newest first)
     "judge_max_side": 768,      # downscale images to this before judging (Pillow if present)
 }
 # ===========================================================================
@@ -200,14 +202,59 @@ def set_aspect(wf, ratio, info=None):
         ins = n.get("inputs") or {}
         w, h = ins.get("width"), ins.get("height")
         if isinstance(w, int) and isinstance(h, int) and not isinstance(w, bool) and w >= 64 and h >= 64                 and re.search(r"Latent|Empty|Video|ImageToVideo|Resolution", n.get("class_type", "")):
-            area = w * h
-            nw = int(round((area * a / b) ** 0.5 / 32)) * 32
-            nh = int(round(nw * b / a / 32)) * 32
+            nw, nh = shaped_size(w, h, a / b, [size_rules(info, x) for x in wf.values()
+                                               if (x.get("inputs") or {}).get("width") == w and (x.get("inputs") or {}).get("height") == h])
             if (nw, nh) == (w, h):
                 return ""
-            ins["width"], ins["height"] = nw, nh
-            return "picture shape: node %s %dx%d -> %dx%d (%s), as chosen" % (nid, w, h, nw, nh, want)
+            same = [i for i, x in wf.items() if (x.get("inputs") or {}).get("width") == w and (x.get("inputs") or {}).get("height") == h]
+            for i in same:              # every node that held the old size (e.g. the empty latent and a resize of the start picture)
+                wf[i]["inputs"]["width"], wf[i]["inputs"]["height"] = nw, nh
+            return "picture shape: node %s %dx%d -> %dx%d (%s, multiples of %d), as chosen" % (
+                ", ".join(same), w, h, nw, nh, want, _grid(w, h, [size_rules(info, wf[i]) for i in same]))
     return ""
+
+
+def size_rules(info, node):
+    """(step, min, max) ComfyUI lists for a node's width/height inputs, plus any 'multiple of' input it has."""
+    spec = (((info or {}).get(node.get("class_type"), {}) or {}).get("input", {}) or {})
+    step, lo, hi = 1, 16, 16384
+    for field in ("width", "height"):
+        s = (spec.get("required") or {}).get(field) or (spec.get("optional") or {}).get(field)
+        if s and len(s) > 1 and isinstance(s[1], dict):
+            step = math.lcm(step, int(s[1].get("step") or 1))
+            lo, hi = max(lo, int(s[1].get("min") or 16)), min(hi, int(s[1].get("max") or 16384))
+    for k, v in (node.get("inputs") or {}).items():
+        if re.fullmatch(r"multiple(_of)?|divisible_by|div(isor)?", k) and isinstance(v, int) and not isinstance(v, bool) and 1 < v <= 256:
+            step = math.lcm(step, v)
+    return step, lo, hi
+
+
+def _grid(w, h, rules):
+    """Multiple both sides must be: whatever the nodes demand, and at least the grid the workflow's own size already
+    sits on (a template made at 1216x832 is on a 64 grid; Wan's 832x480 on 32). Never finer than 16 (latent patches)."""
+    base = next((m for m in (64, 32, 16) if w % m == 0 and h % m == 0), 16)
+    for step, _, _ in rules:
+        base = math.lcm(base, step)
+    return base
+
+
+def shaped_size(w, h, ratio, rules=()):
+    """Width/height with about the pixels of w x h, the wanted ratio as closely as the grid allows, inside every
+    node's min/max."""
+    rules = list(rules) or [(1, 16, 16384)]
+    g = _grid(w, h, rules)
+    lo, hi = max(r[1] for r in rules), min(r[2] for r in rules)
+    ideal = (w * h * ratio) ** 0.5
+    best = None
+    for k in range(-4, 5):
+        nw = int(round(ideal / g) + k) * g
+        nh = int(round(nw / ratio / g)) * g
+        if not (lo <= nw <= hi and lo <= nh <= hi and nw > 0 and nh > 0):
+            continue
+        cost = abs(math.log(nw / nh / ratio)) + 0.25 * abs(math.log(nw * nh / (w * h)))
+        if best is None or cost < best[0]:
+            best = (cost, nw, nh)
+    return (best[1], best[2]) if best else (w, h)
 
 
 # ----------------------------- start image (image-to-video) ------------------
@@ -285,6 +332,108 @@ START_BUILD = ("IMAGE-TO-VIDEO: the user gave a picture the video must START FRO
 START_GUIDE = (" The video STARTS FROM THE USER'S PICTURE (the model receives it as the first frame, 'image 1'): open on "
                "exactly that picture, keep its subject, scene and style, and describe the motion, camera and sound that follow "
                "from it. Do not describe a different subject or setting.")
+
+# --- the same picture, when the request makes a picture: an edit of it
+EDIT_NOTE = ("\nEDIT: the user asked to CHANGE their own picture, which is the LAST image attached (the original, NOT a "
+             "result). The request describes the change. Judge each result on two things: the asked-for change is really "
+             "made, and everything the request did not ask to change is kept from the original (the same subject and "
+             "identity, pose, scene, framing, colours and style). An asked-for change that is not made, or only half made, "
+             "goes under 'missing'. A result that changes or loses parts of the original the request did not mention, or "
+             "is a different picture altogether, goes under 'wrong'. Do not count the original's own content as missing. When the sampler has a denoise setting: "
+             "raise it if too little changed, lower it if too much of the original was lost.")
+
+EDIT_BUILD = ("IMAGE EDIT: the user gave a picture to CHANGE. It is already in ComfyUI's input folder as %r. The graph "
+              "needs a LoadImage node with that image, and its output is a PICTURE (not a video). Best: an example workflow "
+              "that already takes a picture as a REFERENCE image (an edit / instruct / kontext model, or a text encoder with "
+              "an image input): load it, set its LoadImage to the user's picture, write the change into its prompt, and keep "
+              "its own wiring and sampler settings (do NOT add a VAEEncode or lower its denoise). Leave out extra nodes the "
+              "request does not need, such as before/after compare views. With no such model, any image model can do it "
+              "as image-to-image: LoadImage -> ImageScale to the working width/height -> "
+              "VAEEncode (with the model's VAE) -> the sampler's latent_image, in place of the empty latent, and the "
+              "sampler's denoise about 0.6 (lower keeps more of the original, higher changes more).")
+
+EDIT_GUIDE_INSTRUCT = (" The model EDITS THE USER'S PICTURE from an instruction: write the prompt as the change to make "
+                       "(e.g. 'Change the jacket to red leather. Keep the face, pose, background and lighting the same.'), "
+                       "not as a description of a new picture.")
+EDIT_GUIDE_IMG2IMG = (" The model REDRAWS THE USER'S PICTURE (image-to-image): describe the whole finished picture - the "
+                      "original's subject, scene, framing and style - with the asked-for change already made. A higher "
+                      "denoise lets it change more, a lower one keeps more of the original.")
+EDIT_RE = re.compile(r"Edit|Kontext|ReferenceLatent|InstructPix|Omni", re.I)
+
+
+def editing():
+    """True when the run changes the user's picture (a start picture, and the output is a picture)."""
+    return bool(CFG.get("start_image")) and CFG.get("media") == "image"
+
+
+def start_guide(g):
+    if not editing():
+        return START_GUIDE
+    return EDIT_GUIDE_INSTRUCT if any(EDIT_RE.search(n.get("class_type", "")) for n in g.values()) else EDIT_GUIDE_IMG2IMG
+
+
+def img2img_denoise(g):
+    """A sampler that starts from the encoded picture (VAEEncode -> latent_image) at denoise 1 throws the picture away
+    and draws a new one. Set such a denoise to 0.6. Returns a note, or ""."""
+    fixed = []
+    for nid, n in g.items():
+        ins = n.get("inputs") or {}
+        lat = ins.get("latent_image")
+        if not (isinstance(lat, list) and len(lat) == 2 and str(lat[0]) in g):
+            continue
+        if not g[str(lat[0])].get("class_type", "").startswith("VAEEncode"):
+            continue
+        for tid in [nid] + [str(v[0]) for v in ins.values() if isinstance(v, list) and len(v) == 2 and str(v[0]) in g]:
+            t = g[tid].get("inputs") or {}
+            if isinstance(t.get("denoise"), (int, float)) and t["denoise"] >= 0.99:
+                t["denoise"] = 0.6
+                fixed.append(tid)
+    return ("image-to-image: denoise 1 would redraw the picture from scratch, set to 0.6 (node %s)" % ", ".join(fixed)) if fixed else ""
+
+
+def make_img2img(g, info):
+    """Turn a text-to-image graph into image-to-image on the user's picture: LoadImage -> ImageScale (to the empty
+    latent's size) -> VAEEncode -> the sampler's latent, with denoise 0.6. Works for any model that samples from an
+    empty latent. Returns a note, or "" when the graph has no such shape."""
+    if not START["name"]:
+        return ""
+    need = ("LoadImage", "ImageScale", "VAEEncode")
+    if info and any(c not in info for c in need):
+        return ""
+    links = lambda n: {k: v for k, v in (n.get("inputs") or {}).items() if isinstance(v, list) and len(v) == 2}
+    vae = next((links(n).get("vae") for n in g.values() if n.get("class_type", "").startswith("VAEDecode") and links(n).get("vae")), None)
+    if not vae:
+        return ""
+    out, done = copy.deepcopy(g), []
+    for nid, n in list(out.items()):
+        lat = links(n).get("latent_image")
+        if not lat or str(lat[0]) not in out:
+            continue
+        empty = out[str(lat[0])]
+        if not re.search(r"^Empty.*Latent", empty.get("class_type", "")):
+            continue
+        w, h = (empty.get("inputs") or {}).get("width"), (empty.get("inputs") or {}).get("height")
+        if not (isinstance(w, int) and isinstance(h, int)):
+            continue
+        out["judge_pic"] = {"class_type": "LoadImage", "inputs": {"image": START["name"]}, "_meta": {"title": "Your picture"}}
+        out["judge_fit"] = {"class_type": "ImageScale", "inputs": {"image": ["judge_pic", 0], "upscale_method": "lanczos",
+                                                                 "width": w, "height": h, "crop": "center"}}
+        out["judge_enc"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["judge_fit", 0], "vae": vae}}
+        n["inputs"]["latent_image"] = ["judge_enc", 0]
+        done.append(nid)
+    if not done:
+        return ""
+    set_denoise = []
+    for nid, n in out.items():              # KSampler, or BasicScheduler in a custom-sampler graph
+        if isinstance((n.get("inputs") or {}).get("denoise"), (int, float)):
+            n["inputs"]["denoise"] = 0.6
+            set_denoise.append(nid)
+    if not set_denoise:                     # without a denoise input the picture would be redrawn from scratch
+        return ""
+    g.clear()
+    g.update(out)
+    return "image-to-image on your picture: sampler %s starts from it, denoise 0.6 (node %s)" % (
+        ", ".join(done), ", ".join(set_denoise))
 
 
 def set_duration(wf, goal):
@@ -1061,7 +1210,7 @@ def queue_image(base, wf, prompt_node, seed_node, text, seed, neg_node=None, neg
         start_image_upload(base)
         if not pin_start_image(g) and not START.get("warned"):
             START["warned"] = True
-            print("  WARNING: this workflow has no LoadImage node in use, so the start image is not used")
+            print("  WARNING: this workflow has no LoadImage node in use, so your picture is not used")
     r = http_json(base + "/prompt", {"prompt": g}, timeout=60)
     return r["prompt_id"], g
 
@@ -1478,6 +1627,16 @@ def image_to_b64(path):
         with open(path, "rb") as f:
             return base64.b64encode(f.read()).decode()
 
+def feedback_note(is_video):
+    """The user's own corrections of earlier scores (saved by the GUI's Disagree button), or ""."""
+    if not CFG.get("use_feedback"):
+        return ""
+    try:
+        return comfy_feedback.prompt_block("video" if is_video else "image", editing(), CFG.get("feedback_examples", 6))
+    except Exception:
+        return ""
+
+
 def judge_once(media, goal, used, negative, think=False, audio=None):
     pictures, is_video = media
     text = JUDGE_INSTRUCTIONS.format(goal=goal, used=used, negative=negative or "(none)")
@@ -1486,6 +1645,7 @@ def judge_once(media, goal, used, negative, think=False, audio=None):
         motion = camera_motion(pictures)
         if motion: text += MOTION_NOTE.format(motion=motion)
     text += SYNTAX_NOTE.format(**SYNTAX)
+    text += feedback_note(is_video)
     schema = VERDICT_SCHEMA
     if audio:
         text += AUDIO_NOTE.format(report=audio)
@@ -1493,16 +1653,16 @@ def judge_once(media, goal, used, negative, think=False, audio=None):
                       audio_score={"type": "integer", "minimum": 0, "maximum": 10}),
                       required=schema["required"] + ["audio_score", "audio_problems"])
     extra = []
-    if is_video and CFG.get("start_image"):
+    if CFG.get("start_image"):
         if "b64" not in START:
             try:
                 from PIL import Image
                 with Image.open(CFG["start_image"]) as im:
-                    START["b64"] = jpeg_b64(im, CFG["video_frame_side"])
+                    START["b64"] = jpeg_b64(im, CFG["video_frame_side"] if is_video else CFG["judge_max_side"])
             except Exception:
                 START["b64"] = None
         if START["b64"]:
-            text += START_NOTE
+            text += START_NOTE if is_video else EDIT_NOTE
             extra = [START["b64"]]
     content = [{"type": "text", "text": text}]
     for b64 in list(pictures) + extra:
@@ -1573,6 +1733,7 @@ def inspect_once(media, goal, think=False):
     text = DEFECT_INSTRUCTIONS
     if is_video:
         text += "\nThe pictures are frames from one video in time order: also look for flicker, morphing, identity changes and parts that appear or vanish between frames."
+    text += feedback_note(is_video)
     content = [{"type": "text", "text": text}]
     for b64 in pictures:
         mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
@@ -2728,18 +2889,29 @@ def template_fallback(lib, goal, media, tried=()):
     if lib is None:
         return None
     pool = lib.ready(media)
-    if START["name"]:              # image-to-video: an example that loads a picture (and only pictures) comes first
+    convert = False
+    if START["name"]:              # an example that loads a picture (and only pictures) comes first
         takes = [e for e in lib.ready(media, text_only=False) if start_loaders(e["graph"]) and not any(
             re.search(r"^Load(Video|Audio)", n["class_type"]) for n in e["graph"].values())]
-        if not takes:
+        if takes:
+            pool = sorted(takes, key=lambda e: len(e["graph"]))
+        elif media == "image":     # no edit model installed: a text-to-image example, turned into image-to-image
+            convert = True
+        else:
             print("  no installed example workflow starts a video from a picture, so the picture could not be used")
             return None
-        pool = sorted(takes, key=lambda e: len(e["graph"]))
     ready = [e for e in pool if not set(comfy_agent.main_models(e["graph"])) & set(tried)] or pool
     if not ready:
         return None
     e = ready[0]
     g = copy.deepcopy(e["graph"])
+    comfy_builder.fill_defaults(g, getattr(lib, "info", None) or {})
+    if convert:
+        note = make_img2img(g, lib.info if hasattr(lib, "info") else None)
+        if not note:
+            print("  no installed example workflow can be turned into an edit of your picture")
+            return None
+        print("  " + note)
     pin_start_image(g)
     pos, neg = comfy_profile.prompt_nodes(g)
     for nid, f in pos[:1]:
@@ -2893,7 +3065,9 @@ def main():
     kind = ap.add_mutually_exclusive_group()
     kind.add_argument("--video", action="store_true", help="make a video (build mode), whatever the prompt says")
     kind.add_argument("--image", action="store_true", help="make an image (build mode), whatever the prompt says")
-    ap.add_argument("--start-image", metavar="FILE", help="make a video that starts from this picture (its first frame)")
+    ap.add_argument("--start-image", metavar="FILE", help="start from this picture: with --video it is the video's first "
+                    "frame, with --image the picture is edited (neither: the prompt decides, an edit unless it asks for a video)")
+    ap.add_argument("--edit-image", metavar="FILE", help="edit this picture as the prompt says (same as --start-image FILE --image)")
     ap.add_argument("--setup-audio", action="store_true", help="download the audio models once (needs internet)")
     ap.add_argument("--settings", default=SETTINGS_FILE, help="settings file to use")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -2939,20 +3113,23 @@ def main():
     if a.style: CFG["prompt_style"] = a.style
     if a.video: CFG["media"] = "video"
     if a.image: CFG["media"] = "image"
+    if a.edit_image: CFG["start_image"] = a.edit_image
     if a.start_image: CFG["start_image"] = a.start_image
     if CFG["start_image"]:
         CFG["start_image"] = os.path.abspath(str(CFG["start_image"]))
         if not os.path.isfile(CFG["start_image"]):
             ap.error("start image not found: %s" % CFG["start_image"])
-        if a.image:
-            ap.error("a start image makes a video: use --video (or leave both out)")
-        CFG["media"] = "video"           # a picture to start from only means something for a video
+        if a.edit_image:
+            CFG["media"] = "image"
     PER_MEDIA.update(batch_size=CFG["batch_size"], gen_timeout_s=CFG["gen_timeout_s"])
     goal = (a.prompt or "").strip()
     if not goal and not a.check and sys.stdin.isatty():
         goal = input("What should it make? ").strip()
     if not a.check and not goal:
         ap.error('--prompt "..." is required unless --check')
+    if CFG["start_image"] and CFG.get("media") not in ("image", "video"):
+        # a picture plus "make it move / a 5 second clip" is a video; anything else changes the picture
+        CFG["media"] = "video" if VIDEO_WORDS.search(goal or "") else "image"
     build_mode = CFG["workflow_mode"] == "build"
     if a.build_only and not build_mode:
         ap.error("--build-only needs workflow_mode \"build\"")
@@ -2973,7 +3150,10 @@ def main():
         print("Log: %s" % log_path)
         print("Prompt: %s" % goal)
         if CFG["start_image"]:
-            print("Start image: %s" % CFG["start_image"])
+            print("Your picture: %s (%s)" % (CFG["start_image"], "the video starts from it" if CFG["media"] == "video" else "it will be edited"))
+        if CFG.get("use_feedback") and comfy_feedback.load():
+            print("Your corrections of earlier scores: %d saved; the judge sees up to %d of them" % (
+                len(comfy_feedback.load()), CFG.get("feedback_examples", 6)))
     print("Preflight checks:")
     if not preflight(wf):
         sys.exit("Fix FAILs above, then rerun.")
@@ -3024,7 +3204,7 @@ def main():
         if example and style != "keep" and not CFG["prompt_guide"]:
             SYNTAX["guide"] += " Keep the layout of the EXAMPLE PROMPT (its sections, labels and closing exclusions)."
         if CFG.get("start_image") and start_loaders(wf):
-            SYNTAX["guide"] += START_GUIDE
+            SYNTAX["guide"] += start_guide(wf)
         if fresh:                  # the builder already wrote the request into the graph's prompt nodes
             active_prompt = wf[pn]["inputs"][field_of(wf, pn, "positive")]
         elif active_prompt:
@@ -3048,7 +3228,11 @@ def main():
             out.append("the positive prompt text is empty: write the prompt for the request into it")
         if not s_:
             out.append("no sampler seed found: the sampler needs a literal 'seed' (or 'noise_seed') number")
-        if START["name"] and not start_loaders(g):
+        if START["name"] and not start_loaders(g) and editing():
+            out.append("the user's picture must be edited: add a LoadImage node with image %r and use it - either as the "
+                       "reference image of an edit model, or as image-to-image (LoadImage -> ImageScale -> VAEEncode -> the "
+                       "sampler's latent_image, denoise about 0.6)" % START["name"])
+        elif START["name"] and not start_loaders(g):
             out.append("the video must start from the user's picture: add a LoadImage node with image %r and connect its "
                        "IMAGE output to the video model's first-frame / start-image input (e.g. first_frame, start_image, "
                        "image). Load an example workflow that already has a LoadImage if there is one" % START["name"])
@@ -3155,7 +3339,7 @@ def main():
                         research=(lambda b: (research_guide([b]) or {}).get("guide")) if CFG["research_syntax"] != "never" else None,
                         on_download=on_download if CFG["ask_download"] else None,
                         media=media, library=library.get("lib"), start_image=START["name"],
-                        notes=(notes + (" " if notes else "") + START_BUILD % START["name"]) if START["name"] else notes,
+                        notes=(notes + (" " if notes else "") + (EDIT_BUILD if editing() else START_BUILD) % START["name"]) if START["name"] else notes,
                         **({"problem_title": title} if title else {}))
                     holder["agent"] = agent
                     built = agent.run()
@@ -3192,9 +3376,17 @@ def main():
                     built = comfy_builder.build(goal, info, ask_schema, PROMPT_STYLES, catalog, exclude=skip,
                                                 use_loras=CFG["tune_loras"])
                     built["models"] = comfy_agent.main_models(built["workflow"])
+            if START["name"] and not start_loaders(built["workflow"]) and media == "image":
+                note = make_img2img(built["workflow"], info)       # any image model can edit as image-to-image
+                if note:
+                    print("  " + note)
             if START["name"] and not start_loaders(built["workflow"]):
-                print("  the built workflow does not use your start picture - not using it")
+                print("  the built workflow does not use your picture - not using it")
                 return False
+            if editing():
+                note = img2img_denoise(built["workflow"])
+                if note:
+                    print("  " + note)
             made_media = comfy_templates.media_of(built["workflow"])
             if made_media and made_media != media:
                 print("  the built workflow makes %s, but the request asks for %s - not using it" % (
@@ -3210,7 +3402,7 @@ def main():
         if note: print("  " + note)
         shape = str(CFG.get("aspect_ratio") or "auto")
         if shape.lower() == "auto" and CFG.get("start_image"):
-            shape = start_image_ratio() or "auto"          # the video keeps the start picture's shape
+            shape = start_image_ratio() or "auto"          # the video or edit keeps the picture's shape
         if shape.lower() != "auto":
             note = set_aspect(built["workflow"], shape, info)
             if note: print("  " + note)

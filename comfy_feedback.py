@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""
+comfy_feedback.py - your corrections of the judge's scores.
+
+The GUI's "Disagree" button saves what score you would have given a result and why. The judge reads the most
+relevant of them before every verdict, so it learns what you count as a problem (or as fine). They live in
+judge_feedback.json next to this file, on your computer only; delete an entry there (or the file) to take it back.
+Standard library only.
+"""
+import json, os, time
+
+FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "judge_feedback.json")
+
+
+def load(path=None):
+    path = path or FILE
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return [e for e in data if isinstance(e, dict) and e.get("why")] if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_one(entry, path=None):
+    """Add a correction, replacing an earlier one for the same result file."""
+    path = path or FILE
+    items = [e for e in load(path) if not (entry.get("file") and e.get("file") == entry.get("file"))]
+    entry = dict(entry, when=time.strftime("%Y-%m-%d %H:%M"))
+    items.append(entry)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+    return entry
+
+
+def remove(file, path=None):
+    path = path or FILE
+    items = load(path)
+    keep = [e for e in items if e.get("file") != file]
+    if len(keep) != len(items):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(keep, f, indent=2, ensure_ascii=False)
+    return len(items) - len(keep)
+
+
+def for_file(file, path=None):
+    path = path or FILE
+    return next((e for e in load(path) if file and e.get("file") == file), None)
+
+
+def pick(media, edit, limit=6, path=None):
+    """The corrections most worth showing the judge: same kind of output (image/video, edit or not) first,
+    newest first."""
+    items = load(path)
+    items.sort(key=lambda e: (e.get("media") == media, bool(e.get("edit")) == bool(edit), e.get("when", "")), reverse=True)
+    return items[:max(0, int(limit or 0))]
+
+
+def _short(s, n):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def prompt_block(media, edit, limit=6, path=None):
+    """Text for the judge's instructions, or "" when there are none."""
+    items = pick(media, edit, limit, path)
+    if not items:
+        return ""
+    lines = []
+    for e in items:
+        js, ys = e.get("judge_score"), e.get("your_score")
+        lines.append('- request "%s"%s: the judge gave %s%s; the user says %s, because: "%s"' % (
+            _short(e.get("request"), 120), " (an edit of the user's picture)" if e.get("edit") else "",
+            "%g" % js if isinstance(js, (int, float)) else "?",
+            (' ("%s")' % _short(e.get("judge_reason"), 160)) if e.get("judge_reason") else "",
+            "%g" % ys if isinstance(ys, (int, float)) else "a different score", _short(e.get("why"), 300)))
+    return ("\nTHE USER'S CORRECTIONS OF EARLIER SCORES. They are about OTHER results, not the ones in front of you; they "
+            "show what this user counts as a real problem and what they think is fine. Hold these results to the same "
+            "standard (look for the same kinds of problems), but judge only what you can see here:\n" + "\n".join(lines))

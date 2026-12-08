@@ -17,6 +17,7 @@ comfy_server_cmd.json
 model_profiles.json
 syntax_guides.json
 gui_state.json
+judge_feedback.json
 
 # Leftovers from an earlier version (not used by the program)
 old_script.py

@@ -7,6 +7,8 @@ import json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time, u
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import comfy_feedback                             # your corrections of the judge's scores (standard library only)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "comfy_judge_loop.py")
 RUNS = os.path.join(HERE, "runs")
@@ -369,7 +371,8 @@ class App:
         self.selected = None
         self.view = "create"
         self.download_card = None
-        self.start_image = None          # a picture the next video starts from (its first frame)
+        self.start_image = None          # your picture: the next video starts from it, or the next image edits it
+        self.chip_path = None
         self._verdicts = {}              # results.json path -> (mtime, data)
         self.log_win = None
         self.settings_win = None
@@ -477,11 +480,17 @@ class App:
         self.frame_btn = Pill(row2, "Make a video from this picture", command=self.use_selected_as_start)
         self.frame_btn.pack(side="left", padx=2)
         self.frame_btn.set(enabled=False)
+        self.edit_btn = Pill(row2, "Edit this picture", command=lambda: self.use_selected_as_start("Image"))
+        self.edit_btn.pack(side="left", padx=2)
+        self.edit_btn.set(enabled=False)
         tabs = tk.Frame(self.detail, bg=PANEL)
         tabs.pack(fill="x", padx=12, pady=(12, 4))
         self.d_tab = Segmented(tabs, ["Why this score", "Prompt"], "Why this score", lambda v: self._fill_detail())
         self.d_tab.pack(side="left")
         Pill(tabs, "Expand", command=self.expand_detail).pack(side="right")
+        self.disagree_btn = Pill(tabs, "Disagree", command=self.disagree)
+        self.disagree_btn.pack(side="right", padx=4)
+        self.disagree_btn.set(enabled=False)
         self.d_prompt = dark_text(self.detail, height=12)
         self.d_prompt.configure(bg=PANEL, fg=MUTED, font=(FONT, 9), state="disabled")
         self.d_prompt.pack(fill="both", expand=True, padx=14, pady=(0, 12))
@@ -505,7 +514,7 @@ class App:
         outer.pack(side="bottom", fill="x", padx=18, pady=(0, 16))
         box = tk.Frame(outer, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
         box.pack(fill="x")
-        # the picture the video starts from (shown only when one is chosen)
+        # your picture: a video starts from it, or an image edits it (shown only when one is chosen)
         self.chip = tk.Frame(box, bg=CARD)
         self.chip_img = tk.Label(self.chip, bg=CARD)
         self.chip_img.pack(side="left", padx=(6, 8), pady=6)
@@ -541,7 +550,7 @@ class App:
         self.shape_seg.pack(side="left")
         self.make_btn = Pill(bar, "Make", command=self.make_or_stop, selected=True, big=True, width=110)
         self.make_btn.pack(side="right")
-        self.pic_btn = Pill(bar, "+ Start picture", command=self.pick_start_image)
+        self.pic_btn = Pill(bar, "+ Picture", command=self.pick_start_image)
         self.pic_btn.pack(side="right", padx=10)
         self._media_changed(self.media_seg.value)
 
@@ -550,29 +559,36 @@ class App:
             self.len_box.pack(side="left", before=self.shape_box)
         else:
             self.len_box.pack_forget()
-            if self.start_image:                 # a start picture only means something for a video
-                self.set_start_image(None)
+        if self.start_image:                     # Image: the picture is edited; Video: the video starts from it
+            self.set_start_image(self.start_image)
 
-    def set_start_image(self, path):
-        """Make the next video start from this picture (None = no start picture)."""
+    def set_start_image(self, path, media=None):
+        """Use this picture for the next run (None = no picture). With Image chosen it is edited; with Video the video
+        starts from it. media ("Image"/"Video") switches the choice first."""
         self.start_image = path if path and os.path.isfile(path) else None
+        if media and self.media_seg.value != media:
+            self.media_seg.choose(media)         # comes back here through _media_changed
+            return
         if not self.start_image:
             self.chip.pack_forget()
             self.placeholder = "Describe what you want to make..."
         else:
-            if self.media_seg.value != "Video":
-                self.media_seg.choose("Video")
-            self.chip_lbl.configure(text="The video starts from this picture:\n" + os.path.basename(self.start_image))
-            self.chip.pack(fill="x", padx=10, pady=(10, 0), before=self.prompt)
-            self.chip_img.configure(image="", text="...", fg=MUTED)
-            self._want_thumb(self.start_image, 72, 54, lambda ph: self.chip_img.configure(image=ph, text=""))
-            self.placeholder = "Describe what happens in the video (the motion, camera and sound)..."
+            video = self.media_seg.value == "Video"
+            self.chip_lbl.configure(text=("The video starts from this picture:\n" if video else "This picture will be edited:\n")
+                                    + os.path.basename(self.start_image) + "\n(choose Image or Video to change what happens to it)")
+            if self.chip_path != self.start_image or not self.chip.winfo_ismapped():
+                self.chip_path = self.start_image
+                self.chip.pack(fill="x", padx=10, pady=(10, 0), before=self.prompt)
+                self.chip_img.configure(image="", text="...", fg=MUTED)
+                self._want_thumb(self.start_image, 72, 54, lambda ph: self.chip_img.configure(image=ph, text=""))
+            self.placeholder = ("Describe what happens in the video (the motion, camera and sound)..." if video else
+                                "Describe the change (e.g. make the jacket red leather, keep everything else)...")
         if not self.prompt_text():
             self.prompt.delete("1.0", "end")
             self._show_placeholder()
 
     def pick_start_image(self):
-        path = filedialog.askopenfilename(title="Picture the video starts from",
+        path = filedialog.askopenfilename(title="Picture to edit, or to start a video from",
                                           filetypes=[("Pictures", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All files", "*.*")])
         if path:
             self.set_start_image(path)
@@ -641,6 +657,8 @@ class App:
             self.d_prompt.delete("1.0", "end")
             self.d_prompt.configure(state="disabled")
             self.frame_btn.set(enabled=False)
+            self.edit_btn.set(enabled=False)
+            self.disagree_btn.set(enabled=False)
 
     def _card(self, it):
         card = tk.Frame(self.grid, bg=CARD, highlightthickness=2, highlightbackground=CARD, cursor="hand2")
@@ -708,7 +726,10 @@ class App:
         self._fill_detail()
         self.reuse_btn.set(enabled=(self.view == "library"))
         f = it.get("file")
-        self.frame_btn.set(enabled=bool(f and os.path.isfile(f) and f.lower().endswith(PICTURE_EXT)))
+        pic = bool(f and os.path.isfile(f) and f.lower().endswith(PICTURE_EXT))
+        self.frame_btn.set(enabled=pic)
+        self.edit_btn.set(enabled=pic)
+        self.disagree_btn.set(enabled=bool(f and isinstance(score, float)))
         if f and os.path.exists(f):
             self.big.configure(image="", text="loading...")
             self._want_thumb(f, 376, 300, lambda ph: self.big.configure(image=ph, text="") if self.selected is it else None)
@@ -772,8 +793,93 @@ class App:
                 return c
         return None
 
+    def run_of(self, it):
+        """The run's results.json contents for a result (cached by verdict_for), or {}."""
+        f = it.get("file")
+        d = it.get("dir") or (os.path.dirname(f) if f else self.run_dir)
+        cached = self._verdicts.get(os.path.join(d, "results.json")) if d else None
+        return cached[1] if cached else {}
+
+    def disagree(self):
+        """Tell the judge it scored this result wrongly: your score and why. Saved in judge_feedback.json; the judge
+        reads it before later verdicts."""
+        it = self.selected
+        if not it or not it.get("file"):
+            return
+        v = self.verdict_for(it) or {}
+        run = self.run_of(it)
+        old = comfy_feedback.for_file(it["file"])
+        judge_score = v.get("score", it.get("score"))
+        w = tk.Toplevel(self.root)
+        w.title("Disagree with the judge")
+        w.configure(bg=PANEL)
+        w.transient(self.root)
+        w.resizable(False, False)
+        tk.Label(w, text="The judge gave this %s." % ("%.1f / 10" % judge_score if isinstance(judge_score, (int, float)) else "a score"),
+                 bg=PANEL, fg=TEXT, font=(FONT, 11, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        if v.get("reason"):
+            tk.Label(w, text="Its reason: " + v["reason"], bg=PANEL, fg=MUTED, font=(FONT, 9), wraplength=460,
+                     justify="left").pack(anchor="w", padx=16)
+        row = tk.Frame(w, bg=PANEL)
+        row.pack(fill="x", padx=16, pady=(12, 4))
+        tk.Label(row, text="Your score", bg=PANEL, fg=MUTED, font=(FONT, 10)).pack(side="left")
+        mine = tk.StringVar(value=str((old or {}).get("your_score", judge_score if isinstance(judge_score, (int, float)) else 5)))
+        ttk.Spinbox(row, textvariable=mine, from_=0, to=10, increment=0.5, width=6).pack(side="left", padx=8)
+        tk.Label(row, text="/ 10", bg=PANEL, fg=MUTED, font=(FONT, 10)).pack(side="left")
+        tk.Label(w, text="What did the judge get wrong? (what it missed, or what it complained about that is fine)",
+                 bg=PANEL, fg=MUTED, font=(FONT, 9), wraplength=460, justify="left").pack(anchor="w", padx=16, pady=(8, 2))
+        why = dark_text(w, height=5, width=60)
+        why.pack(fill="x", padx=16)
+        if old:
+            why.insert("1.0", old.get("why", ""))
+        tk.Label(w, text="The judge reads your corrections before scoring later results, so it learns what you count "
+                         "as a problem. They stay on this computer (judge_feedback.json).",
+                 bg=PANEL, fg=FAINT, font=(FONT, 8), wraplength=460, justify="left").pack(anchor="w", padx=16, pady=(6, 0))
+        bar = tk.Frame(w, bg=PANEL)
+        bar.pack(fill="x", padx=16, pady=14)
+
+        def save():
+            text = why.get("1.0", "end").strip()
+            try:
+                score = max(0.0, min(10.0, float(mine.get())))
+            except ValueError:
+                messagebox.showerror("Disagree", "Your score must be a number from 0 to 10.", parent=w)
+                return
+            if not text:
+                messagebox.showerror("Disagree", "Say what the judge got wrong - that is what it learns from.", parent=w)
+                return
+            f = it["file"]
+            comfy_feedback.save_one({
+                "file": f, "request": run.get("prompt") or it.get("request") or "",
+                "media": "video" if f.lower().endswith(VIDEO_EXT) else "image",
+                "edit": bool(run.get("start_image")) and not f.lower().endswith(VIDEO_EXT),
+                "judge_score": judge_score if isinstance(judge_score, (int, float)) else None,
+                "judge_reason": v.get("reason") or "",
+                "judge_missing": v.get("missing") or [], "judge_wrong": v.get("wrong") or [],
+                "your_score": score, "why": text})
+            w.destroy()
+            self._fill_detail()
+
+        def drop():
+            comfy_feedback.remove(it["file"])
+            w.destroy()
+            self._fill_detail()
+        Pill(bar, "Save", command=save, selected=True, bg=PANEL).pack(side="right")
+        Pill(bar, "Cancel", command=w.destroy, bg=PANEL).pack(side="right", padx=6)
+        if old:
+            Pill(bar, "Remove my correction", command=drop, bg=PANEL).pack(side="left")
+        why.focus_set()
+
     def explain(self, it):
-        """Plain-language account of how the score was reached."""
+        """Plain-language account of how the score was reached (and your correction of it, if any)."""
+        text = self._explain(it)
+        mine = comfy_feedback.for_file(it.get("file"))
+        if mine:
+            text = ("YOUR CORRECTION (%s): you scored it %g / 10 - %s\n(The judge reads this before scoring later "
+                    "results. Disagree again to change it.)\n\n" % (mine.get("when", ""), mine.get("your_score", 0), mine.get("why", ""))) + (text or "")
+        return text
+
+    def _explain(self, it):
         v = self.verdict_for(it)
         if not v:
             if it.get("reason") or it.get("notes"):
@@ -839,12 +945,12 @@ class App:
             self.set_start_image(start if start and os.path.isfile(start) else None)
             self.show_view("create")
 
-    def use_selected_as_start(self):
-        """Start a new video from the selected picture: the request box is left for what should happen."""
+    def use_selected_as_start(self, media="Video"):
+        """Start a new video from the selected picture, or edit it (media="Image"): the request box is left for what to do."""
         f = (self.selected or {}).get("file")
         if not (f and os.path.isfile(f) and f.lower().endswith(PICTURE_EXT)):
             return
-        self.set_start_image(f)
+        self.set_start_image(f, media)
         self.set_prompt("")
         self.prompt.delete("1.0", "end")
         self.show_view("create")
@@ -1072,7 +1178,7 @@ class App:
             cmd += ["--set", "video_seconds=%s" % self.len_seg.value.rstrip("s")]
         if self.shape_seg.value != "Auto":
             cmd += ["--set", "aspect_ratio=%s" % self.shape_seg.value]
-        if video and self.start_image:
+        if self.start_image:
             cmd += ["--start-image", self.start_image]
         return cmd
 
@@ -1421,7 +1527,8 @@ class App:
                             "media": "video" if path and path.lower().endswith(VIDEO_EXT) else "image",
                             "start_image": r.get("start_image")})
                 if r.get("start_image"):
-                    out[-1]["notes"] = ("Started from %s. " % os.path.basename(r["start_image"])) + out[-1]["notes"]
+                    out[-1]["notes"] = ("%s %s. " % ("Started from" if out[-1]["media"] == "video" else "Edited from",
+                                                     os.path.basename(r["start_image"]))) + out[-1]["notes"]
         self.history = out
         if self.view == "library":
             self.render()

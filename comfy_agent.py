@@ -2015,6 +2015,8 @@ class Agent:
         self.stale |= {v for n in self.g.nodes.values() for k, v in n["inputs"].items()
                        if isinstance(v, str) and len(v) > 25 and re.search(r"prompt|^text$|positive|negative|caption", k)
                        and not FILE_RE.search(v) and not name.startswith("starter")}
+        filled = comfy_builder.fill_defaults(self.g.nodes, self.info)   # settings the saved example left out
+        if filled: self.log("  [agent] filled %d missing setting(s) with ComfyUI's defaults: %s" % (len(filled), ", ".join(filled[:6])))
         self.baseline_errors = set(comfy_builder.validate(self.g.nodes, self.info))
         if act == "load_example": self.start_nodes = copy.deepcopy(self.g.nodes)
         return "loaded %r into the graph (%d nodes). Read it with show_graph, then change what the request needs (prompt text, models, settings, extra stages).%s" % (
@@ -2080,7 +2082,7 @@ class Agent:
         return sorted({m for g in self.examples.values() if not self.media or graph_media(g) == self.media for m in main_models(g)})
 
     def picture_ready(self):
-        """True if a known-good workflow for this output already starts from a picture (image-to-video)."""
+        """True if a known-good workflow for this output already starts from a picture (image-to-video, or an image edit)."""
         return any(takes_picture(g) and (not self.media or graph_media(g) == self.media) for g in self.examples.values())
 
     def get_media_model(self, picture=False):
@@ -2161,7 +2163,11 @@ class Agent:
                     "" if self.library else " (ComfyUI's example workflows were not found)"))
             ex = "\n".join("- " + example_summary(n, g)[:200] for n, g in self.ordered_examples()[:14])
             bases = self.media_bases()
-        if bases and self.start_image and not self.picture_ready():
+        if bases and self.start_image and not self.picture_ready() and self.media == "image":
+            # no installed edit model: any image model can change a picture as image-to-image (no download needed)
+            self.log("  [agent] no installed workflow is made for editing pictures: the picture is changed with "
+                     "image-to-image (it is encoded into the sampler's starting latent)")
+        elif bases and self.start_image and not self.picture_ready():
             # installed video models only make video from text: offer one that starts from a picture
             if self.get_media_model(picture=True):
                 ex = "\n".join("- " + example_summary(n, g)[:200] for n, g in self.ordered_examples()[:14])

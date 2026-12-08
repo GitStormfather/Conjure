@@ -298,6 +298,34 @@ def lora_candidates(opt, inv_loras):
 
 
 # ----------------------------- validation -----------------------------------
+def fill_defaults(wf, info):
+    """Give every missing required setting (a number, text, switch or list choice - not a link) the default ComfyUI
+    lists for it. Example workflows saved by older or newer ComfyUI versions often lack a setting a node has now, and
+    ComfyUI refuses the whole graph for it. Returns ["node.field", ...] that were filled."""
+    out = []
+    for nid, node in wf.items():
+        spec = (info.get(node.get("class_type")) or {}).get("input", {}).get("required") or {}
+        inputs = node.setdefault("inputs", {})
+        for field, s in spec.items():
+            if field in inputs or any(k.startswith(field + ".") for k in inputs) or not s:
+                continue
+            extra = s[1] if len(s) > 1 and isinstance(s[1], dict) else {}
+            if isinstance(s[0], list):
+                value = extra.get("default", s[0][0] if s[0] else None)
+            elif s[0] == "COMBO":
+                opts = extra.get("options") or []
+                value = extra.get("default", opts[0] if opts else None)
+            elif s[0] in ("INT", "FLOAT", "STRING", "BOOLEAN"):
+                value = extra.get("default", {"INT": 0, "FLOAT": 0.0, "STRING": "", "BOOLEAN": False}[s[0]])
+            else:
+                continue                         # a link (IMAGE, MODEL, ...) cannot be made up
+            if value is None:
+                continue
+            inputs[field] = value
+            out.append("%s.%s" % (nid, field))
+    return out
+
+
 def validate(wf, info):
     """List of problems found by checking the graph against /object_info (empty = ok)."""
     errs = []

@@ -13,7 +13,9 @@ Everything runs on your own computer. Nothing is uploaded anywhere.
   and writes the prompt in the syntax the chosen model expects. You do not need any saved workflows of your own.
 - **A judge that explains itself.** Every result gets a score, and *Why this score* shows how it was worked out:
   how well it matches the request, picture quality flaws, and (for videos with sound) what the sound check heard.
-- **Videos from your pictures.** Any picture (one it made, or one of yours) can be the first frame of a new video.
+- **Edit pictures, or bring them to life.** Any picture (one it made, or one of yours) can be edited, or be the first
+  frame of a new video. Editing uses an installed edit model if there is one; otherwise your normal image model
+  redraws the picture (image-to-image), so it works with whatever you have.
 - **Asks before downloading.** If no installed model can do what you asked, it shows which model to get and a button
   that downloads it into the right ComfyUI folder - only when you press it.
 - **Library.** Earlier results, their scores and prompts, ready to reuse.
@@ -54,7 +56,12 @@ Double-click **`Run_Judge_GUI.bat`** (or the desktop shortcut the setup made).
 
 - Type what you want, choose **Image** or **Video**, and press **Make** (or Ctrl+Enter).
 - Results appear as they are made. Click one to see it, **Why this score**, and the prompt the model got.
-- **Make a video from this picture** starts a new video from the selected picture.
+- **+ Picture** adds a picture of your own. With **Image** chosen it is edited as you describe; with **Video** the
+  video starts from it.
+- **Edit this picture** / **Make a video from this picture** do the same with the selected result.
+- **Disagree** (next to *Why this score*): give the score you would have given and say why. The judge reads your
+  corrections before scoring later results, so it learns what you count as a problem. They are kept on your computer
+  in `judge_feedback.json`; open the dialog again to change or remove one.
 - **Stop** ends a run cleanly: ComfyUI and the AI models are shut down, and everything made so far is kept.
 - **Activity** shows the full log. **Settings** has the number of rounds, results per round, pass score and more.
 
@@ -64,7 +71,8 @@ Results are saved in the `runs` folder.
 
 ```
 Run_Judge.bat --prompt "a lighthouse at dusk, waves crashing" --video --set video_seconds=8 --set aspect_ratio=9:16
-Run_Judge.bat --prompt "the fox yawns, snow falls" --start-image path\to\picture.png
+Run_Judge.bat --prompt "the fox yawns, snow falls" --video --start-image path\to\picture.png
+Run_Judge.bat --prompt "put a green scarf on the fox" --edit-image path\to\picture.png
 Run_Judge.bat --check
 ```
 
