@@ -154,11 +154,11 @@ class Segmented(tk.Frame):
 
 
 class ThinBar(tk.Canvas):
-    """A 4-pixel progress line (0-1000), like the rest of the dark look."""
+    """A thin progress line (0-1000), like the rest of the dark look."""
 
-    def __init__(self, master, bg=BG):
-        super().__init__(master, height=4, bg=CARD, highlightthickness=0)
-        self.value = 0
+    def __init__(self, master, bg=BG, height=4, width=None):
+        super().__init__(master, height=height, bg=CARD, highlightthickness=0, **({"width": width} if width else {}))
+        self.value, self.h = 0, height
         self.bind("<Configure>", lambda e: self.draw())
 
     def __setitem__(self, key, value):
@@ -173,7 +173,7 @@ class ThinBar(tk.Canvas):
         self.delete("all")
         w = self.winfo_width() * self.value / 1000.0
         if w > 0:
-            self.create_rectangle(0, 0, w, 4, fill=WHITE, outline=WHITE)
+            self.create_rectangle(0, 0, w, self.h, fill=WHITE, outline=WHITE)
 
 
 def dark_text(master, **kw):
@@ -457,6 +457,7 @@ class App:
         self.grid.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self._relayout)
         self.empty = tk.Label(self.canvas, text="", bg=BG, fg=MUTED, font=(FONT, 13), justify="center")
+        self.empty_bar = ThinBar(self.canvas, height=8, width=360)      # the same progress, big, while nothing is shown yet
         # detail panel
         self.detail = tk.Frame(self.main, bg=PANEL, width=400)
         self.detail.pack(side="right", fill="y", padx=(14, 0))
@@ -504,11 +505,13 @@ class App:
         row.pack(fill="x")
         self.stage_lbl = tk.Label(row, text="Ready", bg=BG, fg=TEXT, font=(FONT, 10, "bold"))
         self.stage_lbl.pack(side="left")
+        self.step_lbl = tk.Label(row, text="", bg=BG, fg=MUTED, font=(FONT, 10))     # e.g. "sampling step 12 of 25"
+        self.step_lbl.pack(side="left", padx=(10, 0))
         self.time_lbl = tk.Label(row, text="", bg=BG, fg=FAINT, font=(FONT, 9))
         self.time_lbl.pack(side="right")
         self.best_lbl = tk.Label(row, text="", bg=BG, fg=GOOD, font=(FONT, 10, "bold"))
         self.best_lbl.pack(side="right", padx=16)
-        self.progress = ThinBar(self.status)
+        self.progress = ThinBar(self.status, height=8)
         self.progress.pack(fill="x", pady=(5, 8))
 
     def _build_composer(self):
@@ -644,12 +647,18 @@ class App:
         if not data:
             msg = ("What do you want to see?\nDescribe it below, choose Image or Video, and press Make."
                    if self.view == "create" else "Nothing made yet.")
-            if self.view == "create" and self.proc and self.proc.poll() is None:
-                msg = "Working on it...\nResults appear here as soon as they are made."
+            busy = self.view == "create" and self.proc and self.proc.poll() is None
+            if busy:
+                msg = self._status_text()
             self.empty.configure(text=msg)
             self.empty.place(relx=0.5, rely=0.42, anchor="center")
+            if busy:
+                self.empty_bar.place(relx=0.5, rely=0.42, y=60, anchor="n")
+            else:
+                self.empty_bar.place_forget()
         else:
             self.empty.place_forget()
+            self.empty_bar.place_forget()
         self.cards = []
         for it in data:
             self.cards.append(self._card(it))
@@ -686,7 +695,14 @@ class App:
         if isinstance(score, float):
             thr = self._thr()
             col = GOOD if score >= thr else OK if score >= 6 else BAD
-            tk.Label(cap, text=" %.1f " % score, bg=col, fg="#111", font=(FONT, 9, "bold")).pack(side="right")
+            mine = comfy_feedback.for_file(it.get("file"))
+            if mine and isinstance(mine.get("your_score"), (int, float)):     # your Disagree score counts, not the judge's
+                ys = float(mine["your_score"])
+                col = GOOD if ys >= thr else OK if ys >= 6 else BAD
+                tk.Label(cap, text=" you %.1f " % ys, bg=col, fg="#111", font=(FONT, 9, "bold")).pack(side="right")
+                tk.Label(cap, text="judge %.1f " % score, bg=CARD, fg=FAINT, font=(FONT, 8)).pack(side="right")
+            else:
+                tk.Label(cap, text=" %.1f " % score, bg=col, fg="#111", font=(FONT, 9, "bold")).pack(side="right")
         else:
             tk.Label(cap, text=str(score or "..."), bg=CARD_HI, fg=MUTED, font=(FONT, 9)).pack(side="right")
         if it.get("best"):
@@ -843,8 +859,15 @@ class App:
         why.pack(fill="x", padx=16)
         if old:
             why.insert("1.0", old.get("why", ""))
-        tk.Label(w, text="The judge reads your corrections before scoring later results, so it learns what you count "
-                         "as a problem. They stay on this computer (judge_feedback.json).",
+        live = bool(self.proc and self.proc.poll() is None and self.run_dir and
+                    os.path.normcase(os.path.dirname(os.path.abspath(it["file"]))) == os.path.normcase(os.path.abspath(self.run_dir)))
+        tk.Label(w, text=("This run is still going: once the judge finishes the round it is on, your score replaces the "
+                          "judge's (so it decides which result is best and whether the run has passed), and the next "
+                          "round's prompt is planned from what you say here. " if live else
+                          "This run has ended, so its best result stays as it is. If the run passed and you score it "
+                          "lower, the workflow that made it loses that win, so it is less likely to be chosen again. ") +
+                         "The judge also reads your corrections before scoring later results, so it learns what you "
+                         "count as a problem. They stay on this computer (judge_feedback.json).",
                  bg=PANEL, fg=FAINT, font=(FONT, 8), wraplength=460, justify="left").pack(anchor="w", padx=16, pady=(6, 0))
         bar = tk.Frame(w, bg=PANEL)
         bar.pack(fill="x", padx=16, pady=14)
@@ -877,6 +900,9 @@ class App:
                 pass
             w.destroy()
             self._fill_detail()
+            if self.view == "create":
+                sel = self.selected; self._mark_best(); self.selected = sel
+                self.render()
 
         def drop():
             comfy_feedback.remove(it["file"])
@@ -886,6 +912,9 @@ class App:
                 pass
             w.destroy()
             self._fill_detail()
+            if self.view == "create":
+                sel = self.selected; self._mark_best(); self.selected = sel
+                self.render()
         Pill(bar, "Save", command=save, selected=True, bg=PANEL).pack(side="right")
         Pill(bar, "Cancel", command=w.destroy, bg=PANEL).pack(side="right", padx=6)
         if old:
@@ -1298,16 +1327,56 @@ class App:
         self.best_file = None
         self.selected = None
         self.best_lbl.configure(text="")
-        self.progress["value"] = 0
+        self.progress["value"] = self.empty_bar["value"] = 0
+        self.making, self.step_text = None, ""
         self.all_lines = []
         if self.download_card:
             self.download_card.destroy()
             self.download_card = None
         self._redraw_log()
 
-    def set_stage(self, text):
+    def set_stage(self, text, detail=""):
         self.stage = text
         self.stage_lbl.configure(text=text)
+        self._detail(detail)
+
+    def _detail(self, text):
+        """The smaller step text beside the stage (e.g. "sampling step 12 of 25")."""
+        self.step_text = text
+        self.step_lbl.configure(text=text)
+        if self.empty_bar.winfo_ismapped():
+            self.empty.configure(text=self._status_text())
+
+    def _status_text(self):
+        detail = getattr(self, "step_text", "")
+        return (self.stage or "Working on it...") + ("\n" + detail if detail else "") + \
+            "\n\nResults appear here as soon as they are made."
+
+    def _noun(self):
+        return "clip" if self.media_seg.value == "Video" else "picture"
+
+    def _live(self, t):
+        """A live status line from the run: which output is being made or judged, and the sampler's step."""
+        rnd = "Round %d of %d" % (max(self.round, 1), self.max_rounds) if self.round else "Round 1"
+        m = re.match(r"making (\d+) of (\d+)", t)
+        if m:
+            self.making = (int(m.group(1)), int(m.group(2)))
+            self.set_stage("%s: making %s %d of %d" % (rnd, self._noun(), self.making[0], self.making[1]), "starting...")
+            self._progress(0.05 + 0.45 * (self.making[0] - 1) / self.making[1])
+            return
+        m = re.match(r"step (\d+)/(\d+)", t)
+        if m and getattr(self, "making", None):
+            done, total = int(m.group(1)), max(1, int(m.group(2)))
+            self._detail("sampling step %d of %d" % (done, total))
+            k, n = self.making
+            self._progress(0.05 + 0.45 * (k - 1 + done / total) / n)
+            return
+        m = re.match(r"judging (\d+) of (\d+)", t)
+        if m:
+            self.making = None
+            k, n = int(m.group(1)), int(m.group(2))
+            self.set_stage("%s: the judge is looking at %s %d of %d" % (rnd, self._noun(), k, n))
+            self._progress(0.5 + 0.45 * (k - 1) / n)
 
     # ---------------------------------------------------------------- output handling
     def _pump(self):
@@ -1360,8 +1429,14 @@ class App:
 
     def handle(self, line):
         """Read one line of the run's output. Returns True when the results changed (the gallery is redrawn)."""
+        if line.startswith("@progress "):            # live status only: not shown in Activity
+            self._live(line[len("@progress "):].strip())
+            return False
         self.log_line(line)
         s = line.rstrip("\n")
+        m = re.match(r"\s*\[agent\] (\d+) (\w+)", s)
+        if m and not self.items:
+            self._detail("builder step %d: %s" % (int(m.group(1)), m.group(2).replace("_", " ")))
         if self.collecting_prompt is not None:      # the round's prompt runs over several lines
             if s.startswith("  ") or s.startswith("==="):
                 self.collecting_prompt = None
@@ -1408,7 +1483,7 @@ class App:
             it = self._item(self.round, int(m.group(1)))
             it["file"] = os.path.join(self.run_dir or "", m.group(2))
             it["notes"] = "made - waiting for the judge"
-            self._progress(0.15 + 0.35 * (it["cand"] + 1) / max(1, self._per_round()))
+            self._progress(0.05 + 0.45 * (it["cand"] + 1) / max(1, self._per_round()))
             return True
         m = re.match(r"\s*cand (\d+) failed: (.*)", s)
         if m:
@@ -1432,7 +1507,7 @@ class App:
             except ValueError:
                 it["score"] = "?"
             it["notes"] = "; ".join(notes) or "No problems found."
-            self._progress(0.55 + 0.4 * (it["cand"] + 1) / max(1, self._per_round()))
+            self._progress(0.5 + 0.45 * (it["cand"] + 1) / max(1, self._per_round()))
             self._mark_best()
             return True
         m = re.match(r"\s*(visual=[\d.]+ audio=[\d.]+)", s)
@@ -1480,16 +1555,19 @@ class App:
 
     def _progress(self, frac):
         done = (max(self.round, 1) - 1 + min(frac, 1.0)) / max(1, self.max_rounds)
-        self.progress["value"] = 1000 * min(done, 1.0)
+        self.progress["value"] = self.empty_bar["value"] = 1000 * min(done, 1.0)
 
     def _mark_best(self):
         scored = [i for i in self.items if isinstance(i.get("score"), float)]
         for i in self.items:
             i["best"] = False
         if scored:
-            best = max(scored, key=lambda i: i["score"])
+            def eff(i):          # your Disagree score counts instead of the judge's
+                mine = comfy_feedback.for_file(i.get("file"))
+                return float(mine["your_score"]) if mine and isinstance(mine.get("your_score"), (int, float)) else i["score"]
+            best = max(scored, key=eff)
             best["best"] = True
-            self.best_lbl.configure(text="Best so far %.1f/10" % best["score"], fg=GOOD if best["score"] >= self._thr() else TEXT)
+            self.best_lbl.configure(text="Best so far %.1f/10" % eff(best), fg=GOOD if eff(best) >= self._thr() else TEXT)
             self.selected = best
 
     def _finished(self):
@@ -1501,7 +1579,7 @@ class App:
         self.make_btn.set(text="Make", selected=True, enabled=True)
         self.stopping_since = None
         if code == 0:
-            self.progress["value"] = 1000
+            self.progress["value"] = self.empty_bar["value"] = 1000
         if self.stage.startswith("Stopping") or code == 130:
             self.set_stage("Stopped. What was made so far is kept.")
         elif code == 0:

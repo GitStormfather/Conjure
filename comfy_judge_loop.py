@@ -1377,9 +1377,39 @@ def _exec_error(messages):
 class Stalled(RuntimeError):
     """A generation ran far longer than the same workflow normally takes (ComfyUI stuck, e.g. VRAM spilled to RAM)."""
 
+def progress(text):
+    """A live status line for the window ("@progress ..."): goes to the screen only, not into the run's log.txt."""
+    out = getattr(sys.stdout, "stream", sys.stdout)
+    try:
+        out.write("@progress %s\n" % text)
+        out.flush()
+    except Exception:
+        pass
+
+_STEP = re.compile(rb"(\d+)%\|[^|\r\n]*\|\s*(\d+)/(\d+) \[")
+
+def _server_steps(log_path, offset):
+    """The newest sampler step (done, total) that ComfyUI wrote to its log after offset, or None."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(max(offset, os.path.getsize(log_path) - 4096))
+            hits = _STEP.findall(f.read())
+        return (int(hits[-1][1]), int(hits[-1][2])) if hits else None
+    except OSError:
+        return None
+
 def poll_history(base, pid, limit=None):
     t0 = time.time()
+    log_path = os.path.join(CFG["run_root"], "comfyui_server.log")    # written only when this script started ComfyUI
+    try: offset = os.path.getsize(log_path)
+    except OSError: offset = None
+    shown = None
     while time.time() - t0 < CFG["gen_timeout_s"]:
+        if offset is not None:
+            step = _server_steps(log_path, offset)
+            if step and step != shown:
+                shown = step
+                progress("step %d/%d" % step)
         if limit and time.time() - t0 > limit:
             for path, body in (("/interrupt", {}), ("/queue", {"delete": [pid]})):
                 try: http(base + path, body, timeout=10)
@@ -2266,6 +2296,38 @@ def drop_measured_moves(v, goal, motion):
                 keep.append(item)
         v[key] = keep
     return removed
+
+
+def user_corrections(results):
+    """Apply the scores you gave with the window's Disagree button to this run's results (they replace the judge's).
+    Returns the results changed since the last call."""
+    try:
+        mine = {os.path.normcase(os.path.abspath(e["file"])): e for e in comfy_feedback.load()
+                if e.get("file") and isinstance(e.get("your_score"), (int, float))}
+    except Exception:
+        return []
+    changed = []
+    for c in results:
+        e = mine.get(os.path.normcase(os.path.abspath(c.get("file") or "")))
+        if not e or (c.get("user_score"), c.get("user_why")) == (float(e["your_score"]), e.get("why", "")):
+            continue
+        if c.get("judge_score") is None:
+            c["judge_score"] = c.get("score")
+            c["judge_missing"], c["judge_wrong"] = list(c.get("missing") or []), list(c.get("wrong") or [])
+        c["user_score"], c["user_why"] = float(e["your_score"]), e.get("why", "")
+        c["score"] = c["user_score"]
+        if c["user_score"] >= CFG["pass_threshold"]:      # you say it is good: the judge's complaints do not count
+            c["missing"], c["wrong"] = [], []
+        else:
+            c["missing"] = ["the user says: " + c["user_why"]] + list(c.get("judge_missing") or [])
+            c["wrong"] = list(c.get("judge_wrong") or [])
+        c["reason"] = "your score (the judge gave %s): %s" % (
+            "%.1f" % c["judge_score"] if isinstance(c["judge_score"], (int, float)) else "none", c["user_why"])
+        print("  your correction of round %d cand %d: %.1f (the judge gave %s) - %s" % (
+            c["round"], c["cand"], c["user_score"],
+            "%.1f" % c["judge_score"] if isinstance(c["judge_score"], (int, float)) else "none", c["user_why"][:200]))
+        changed.append(c)
+    return changed
 
 
 def judge_image(path, goal, used, negative=""):
@@ -3973,8 +4035,10 @@ def main():
             # a kept seed means one output: repeating it with the same setup would only duplicate it
             if gen_times.get("wf") is not wf:            # how long this workflow takes: a clip far slower than that is stuck
                 gen_times.clear(); gen_times.update(wf=wf, times=[])
-            for i in range(CFG["batch_size"] if kept_seed is None else 1):
+            n_make = CFG["batch_size"] if kept_seed is None else 1
+            for i in range(n_make):
                 seed = random.randint(0, 2**31 - 1) if kept_seed is None else kept_seed
+                progress("making %d of %d" % (i + 1, n_make))
                 try:
                     pid, graph = queue_image(base, wf, pn, sn, active_prompt, seed, nn, active_negative)
                     t_gen = time.time()
@@ -4060,7 +4124,8 @@ def main():
 
             # ---- Phase B: LM Studio only ----
             start_lms()
-            for c in batch:
+            for k, c in enumerate(batch):
+                progress("judging %d of %d" % (k + 1, len(batch)))
                 c.update(judge_image(c["file"], goal, c["prompt"], c["negative"]))
                 if c["score"] is not None:
                     print("  judge cand %d: score=%.1f missing=%s wrong=%s" % (c["cand"], c["score"], c["missing"], c["wrong"]))
@@ -4091,6 +4156,19 @@ def main():
                     rnd_best = max(scored, key=lambda c: c["score"])
                 else:
                     print("  second look at cand %d agrees: %.1f" % (rnd_best["cand"], again.get("score") or rnd_best["score"]))
+            fixed = user_corrections(results)       # your Disagree scores (this round's or earlier ones) beat the judge's
+            if fixed:
+                rnd_best = max(scored, key=lambda c: c["score"])
+                ranked = [c for c in results if isinstance(c.get("score"), (int, float)) and c.get("file") in graphs]
+                if ranked:
+                    best = max(ranked, key=lambda c: c["score"])
+                    best_wf = graphs[best["file"]]
+                if stage_best is not None and stage_best.get("user_score") is not None:
+                    pool = [c for c in ranked if graphs.get(c["file"]) is stage_wf] or [rnd_best]
+                    stage_best = max(pool, key=lambda c: c["score"])
+                history.append({"round": rnd, "user_corrections": [
+                    {"result": "round %d output %d" % (c["round"], c["cand"]), "judge_score": c.get("judge_score"),
+                     "user_score": c["user_score"], "user_says": c["user_why"]} for c in fixed]})
             if best is None or rnd_best["score"] > best["score"]:
                 best, best_wf = rnd_best, graphs[rnd_best["file"]]
             if stage_best is None or cleared_stall(stage_best, rnd_best, CFG["pass_threshold"]):
