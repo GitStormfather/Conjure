@@ -1,0 +1,25 @@
+# Made on each computer by Setup.bat or while running - never part of the repo
+venv/
+Python312/
+tools/
+audio_models/
+runs/
+tmp/
+template_cache/
+__pycache__/
+*.pyc
+*.part
+
+# Personal settings and what the program learned on your computer
+comfy_judge_settings.py
+comfy_judge_settings.py.bak
+comfy_server_cmd.json
+model_profiles.json
+syntax_guides.json
+gui_state.json
+
+# Leftovers from an earlier version (not used by the program)
+old_script.py
+node_modules/
+package.json
+package-lock.json

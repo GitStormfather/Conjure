@@ -1,0 +1,5 @@
+# Optional: lets the judge listen to the sound of videos (speech and sound recognition).
+# PyTorch is installed separately by the setup, matched to your graphics card.
+transformers
+faster-whisper
+av

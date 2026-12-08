@@ -1,0 +1,1455 @@
+"""Window for the Automated Judge: describe what you want, choose image or video (and how long), press Make.
+
+Runs comfy_judge_loop.py as a separate process (a crash or a stop never takes the window down) and reads its
+output line by line. Start it with Run_Judge_GUI.bat, or: venv\\Scripts\\pythonw.exe comfy_judge_gui.py
+"""
+import json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "comfy_judge_loop.py")
+RUNS = os.path.join(HERE, "runs")
+STATE_FILE = os.path.join(HERE, "gui_state.json")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+VIDEO_EXT = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".gif")
+PICTURE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+MODEL_EXT = (".safetensors", ".pt", ".pth", ".ckpt", ".bin", ".gguf", ".onnx", ".sft")
+
+# colours (dark, like Grok Imagine)
+BG, PANEL, CARD, CARD_HI, LINE = "#0b0b0c", "#141416", "#1c1c1f", "#26262a", "#2c2c31"
+TEXT, MUTED, FAINT = "#ececef", "#9a9aa2", "#606068"
+WHITE, GOOD, OK, BAD, WARN = "#ffffff", "#3fb950", "#d29922", "#f85149", "#e3b341"
+FONT = "Segoe UI"
+
+sys.path.insert(0, HERE)
+try:
+    import comfy_judge_loop as judge          # only for its defaults and style names; the run itself is a separate process
+except Exception:
+    judge = None
+try:
+    from PIL import Image, ImageTk
+except Exception:
+    Image = ImageTk = None
+
+
+def python_exe():
+    """The console Python next to the window's own (pythonw -> python for the run, so its output can be read)."""
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        exe = os.path.join(os.path.dirname(exe), "python.exe")
+    return exe
+
+
+def open_path(path):
+    if path and os.path.exists(path):
+        os.startfile(path)
+
+
+def read_settings(path):
+    """The settings the run will use: the script's defaults with the settings file on top."""
+    cfg = dict(judge.CFG) if judge else {}
+    try:
+        cfg.update(runpy.run_path(path).get("SETTINGS", {}))
+    except Exception:
+        pass
+    return cfg
+
+
+def direct_link(url, filename=""):
+    """The address of the file itself, if `url` is one (a Hugging Face 'blob' page is turned into its download address);
+    None for a web page or a description, which cannot be downloaded automatically."""
+    m = re.search(r"https?://\S+", url or "")
+    if not m:
+        return None
+    link = m.group(0).rstrip(").,;")
+    parts = urllib.parse.urlparse(link)
+    if "huggingface.co" in parts.netloc and "/blob/" in parts.path:
+        link = link.replace("/blob/", "/resolve/", 1)
+        parts = urllib.parse.urlparse(link)
+    last = urllib.parse.unquote(parts.path.rsplit("/", 1)[-1])
+    if (filename and last == filename) or last.lower().endswith(MODEL_EXT):
+        return link
+    return None
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%.0f %s" if unit in ("B", "KB") else "%.1f %s") % (n, unit)
+        n /= 1024.0
+
+
+# ---------------------------------------------------------------------------------------------- small widgets
+class Pill(tk.Canvas):
+    """A rounded button. Selected pills are white with dark text, like Grok's toggles."""
+
+    def __init__(self, master, text, command=None, selected=False, big=False, bg=PANEL, width=None):
+        self.font = (FONT, 11 if big else 10, "bold" if big else "normal")
+        tmp = tk.Label(master, text=text, font=self.font)
+        w = width or tmp.winfo_reqwidth() + (34 if big else 22)
+        tmp.destroy()
+        h = 38 if big else 30
+        super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, cursor="hand2")
+        self.text, self.command, self.selected, self.enabled, self.hover = text, command, selected, True, False
+        self.w, self.h = w, h
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<Button-1>", self._click)
+        self.draw()
+
+    def _set_hover(self, on):
+        self.hover = on
+        self.draw()
+
+    def _click(self, _):
+        if self.enabled and self.command:
+            self.command()
+
+    def set(self, selected=None, enabled=None, text=None):
+        if selected is not None: self.selected = selected
+        if enabled is not None: self.enabled = enabled
+        if text is not None: self.text = text
+        self.draw()
+
+    def draw(self):
+        self.delete("all")
+        r = self.h // 2
+        base, hi = (CARD, CARD_HI) if self.cget("bg") != CARD else (CARD_HI, "#34343a")   # stay visible on a card
+        if not self.enabled:
+            fill, fg = base, FAINT
+        elif self.selected:
+            fill, fg = WHITE, "#111"
+        else:
+            fill, fg = (hi if self.hover else base), TEXT
+        w, h = self.w, self.h
+        self.create_oval(0, 0, 2 * r, h - 1, fill=fill, outline=fill)
+        self.create_oval(w - 2 * r - 1, 0, w - 1, h - 1, fill=fill, outline=fill)
+        self.create_rectangle(r, 0, w - r, h - 1, fill=fill, outline=fill)
+        self.create_text(w // 2, h // 2, text=self.text, fill=fg, font=self.font)
+
+
+class Segmented(tk.Frame):
+    """A row of pills where one is chosen."""
+
+    def __init__(self, master, options, value, on_change=None, bg=PANEL):
+        super().__init__(master, bg=bg)
+        self.value, self.on_change, self.pills = value, on_change, {}
+        for opt in options:
+            p = Pill(self, opt, command=lambda o=opt: self.choose(o), selected=(opt == value), bg=bg)
+            p.pack(side="left", padx=2)
+            self.pills[opt] = p
+
+    def choose(self, opt):
+        self.value = opt
+        for o, p in self.pills.items():
+            p.set(selected=(o == opt))
+        if self.on_change:
+            self.on_change(opt)
+
+
+class ThinBar(tk.Canvas):
+    """A 4-pixel progress line (0-1000), like the rest of the dark look."""
+
+    def __init__(self, master, bg=BG):
+        super().__init__(master, height=4, bg=CARD, highlightthickness=0)
+        self.value = 0
+        self.bind("<Configure>", lambda e: self.draw())
+
+    def __setitem__(self, key, value):
+        if key == "value":
+            self.value = max(0, min(1000, float(value)))
+            self.draw()
+
+    def __getitem__(self, key):
+        return self.value
+
+    def draw(self):
+        self.delete("all")
+        w = self.winfo_width() * self.value / 1000.0
+        if w > 0:
+            self.create_rectangle(0, 0, w, 4, fill=WHITE, outline=WHITE)
+
+
+def dark_text(master, **kw):
+    t = tk.Text(master, bg=CARD, fg=TEXT, insertbackground=TEXT, relief="flat", highlightthickness=0,
+                selectbackground="#3a3a44", wrap="word", font=(FONT, 10), **kw)
+    return t
+
+
+# ---------------------------------------------------------------------------------------------- downloads
+class Download(threading.Thread):
+    """Fetch one model file into its ComfyUI folder: written as name.part, renamed when complete."""
+
+    def __init__(self, url, dest, report):
+        super().__init__(daemon=True)
+        self.url, self.dest, self.report = url, dest, report
+        self.cancelled = False
+
+    def run(self):
+        part = self.dest + ".part"
+        try:
+            os.makedirs(os.path.dirname(self.dest), exist_ok=True)
+            headers = {"User-Agent": "ComfyJudge/1.0"}
+            token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            if token and "huggingface.co" in urllib.parse.urlparse(self.url).netloc:
+                headers["Authorization"] = "Bearer " + token      # only sent to Hugging Face, for gated models
+            req = urllib.request.Request(self.url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                got, t0, last = 0, time.time(), 0.0
+                while True:
+                    if self.cancelled:
+                        raise InterruptedError("cancelled")
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    got += len(chunk)
+                    if time.time() - last > 0.25:
+                        last = time.time()
+                        self.report("progress", got, total, got / max(time.time() - t0, 0.001))
+            if total and got < total:
+                raise IOError("the download stopped early (%s of %s)" % (human(got), human(total)))
+            os.replace(part, self.dest)
+            self.report("done", got, total, 0)
+        except Exception as e:
+            try:
+                if os.path.exists(part): os.remove(part)
+            except OSError:
+                pass
+            msg = str(e)
+            if "401" in msg or "403" in msg:
+                msg += " - this model may need you to sign in and accept its licence on the website first " \
+                       "(or set an HF_TOKEN environment variable)"
+            self.report("cancelled" if self.cancelled else "error", 0, 0, msg)
+
+
+class DownloadCard(tk.Frame):
+    """Shown in the window when the builder needs a model that is not installed."""
+
+    def __init__(self, app, run_dir, req):
+        super().__init__(app.body, bg=CARD, highlightthickness=1, highlightbackground=WARN)
+        self.app, self.run_dir, self.req = app, run_dir, req
+        self.dl = None
+        name = req.get("filename") or ""
+        folder = req.get("folder") or ""
+        self.dest = os.path.join(folder, name) if folder and name else ""
+        self.link = direct_link(req.get("url") or "", name) if self.dest else None
+
+        top = tk.Frame(self, bg=CARD)
+        top.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(top, text="A model needs to be downloaded", bg=CARD, fg=WARN, font=(FONT, 11, "bold")).pack(side="left")
+        tk.Label(self, text=name or req.get("file_kind") or "a model file", bg=CARD, fg=TEXT, font=(FONT, 10, "bold"),
+                 anchor="w").pack(fill="x", padx=14)
+        info = []
+        if req.get("why"): info.append("Why: " + req["why"])
+        if folder: info.append("Goes in: " + folder)
+        if req.get("url"): info.append("From: " + req["url"])
+        if req.get("installed"): info.append("Already installed of this kind: " + ", ".join(req["installed"]))
+        tk.Label(self, text="\n".join(info), bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
+                 wraplength=900).pack(fill="x", padx=14, pady=(2, 6))
+
+        self.bar_row = tk.Frame(self, bg=CARD)
+        self.bar = ttk.Progressbar(self.bar_row, mode="determinate", maximum=1000, style="Dark.Horizontal.TProgressbar")
+        self.bar.pack(side="left", fill="x", expand=True)
+        self.bar_lbl = tk.Label(self.bar_row, text="", bg=CARD, fg=MUTED, font=(FONT, 9), width=34, anchor="e")
+        self.bar_lbl.pack(side="left", padx=(8, 0))
+
+        btns = self.btns = tk.Frame(self, bg=CARD)
+        btns.pack(fill="x", padx=12, pady=(0, 10))
+        self.auto_btn = Pill(btns, "Download automatically", command=self.start_download, selected=bool(self.link), bg=CARD)
+        self.auto_btn.pack(side="left", padx=2)
+        if not self.link:
+            self.auto_btn.set(enabled=False)
+            tk.Label(btns, text="(no direct file link - use the page)", bg=CARD, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=4)
+        url = (re.search(r"https?://\S+", req.get("url") or "") or [None])[0]
+        if url:
+            Pill(btns, "Open download page", command=lambda: webbrowser.open(url.rstrip(").,;")), bg=CARD).pack(side="left", padx=2)
+        if folder:
+            Pill(btns, "Open folder", command=self.open_folder, bg=CARD).pack(side="left", padx=2)
+        Pill(btns, "I downloaded it - continue", command=self.cont, bg=CARD).pack(side="left", padx=2)
+        Pill(btns, "Don't download...", command=self.show_deny, bg=CARD).pack(side="left", padx=2)
+
+        self.deny_row = tk.Frame(self, bg=CARD)
+        tk.Label(self.deny_row, text="What should it do instead?", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
+        self.deny_text = dark_text(self.deny_row, height=2)
+        self.deny_text.configure(bg=CARD_HI)
+        self.deny_text.pack(fill="x", pady=(2, 4))
+        Pill(self.deny_row, "Send", command=self.deny, bg=CARD).pack(anchor="e")
+
+    def open_folder(self):
+        os.makedirs(self.req["folder"], exist_ok=True)
+        open_path(self.req["folder"])
+
+    def start_download(self):
+        if self.dl or not self.link:
+            if self.dl:                                   # second press = cancel
+                self.dl.cancelled = True
+            return
+        if os.path.exists(self.dest):
+            self.bar_lbl.configure(text="already there")
+            self.cont()
+            return
+        self.bar_row.pack(fill="x", padx=14, pady=(0, 8), before=self.btns)
+        self.auto_btn.set(text="Cancel download", selected=False)
+        self.dl = Download(self.link, self.dest, lambda *a: self.app.ui.put(lambda: self.progress(*a)))
+        self.dl.start()
+        self.app.log_line("[window] downloading %s -> %s\n" % (self.link, self.dest))
+
+    def progress(self, kind, got, total, extra):
+        if not self.winfo_exists():
+            return
+        if kind == "progress":
+            if total:
+                self.bar.configure(mode="determinate")
+                self.bar["value"] = 1000 * got / total
+                self.bar_lbl.configure(text="%s of %s  -  %s/s" % (human(got), human(total), human(extra)))
+            else:
+                self.bar_lbl.configure(text="%s  -  %s/s" % (human(got), human(extra)))
+        elif kind == "done":
+            self.bar["value"] = 1000
+            self.bar_lbl.configure(text="downloaded %s" % human(got))
+            self.app.log_line("[window] download finished: %s\n" % self.dest)
+            self.cont()
+        else:
+            self.dl = None
+            self.auto_btn.set(text="Download automatically", selected=True)
+            self.bar_lbl.configure(text="cancelled" if kind == "cancelled" else "failed")
+            if kind == "error":
+                self.app.log_line("[window] download failed: %s\n" % extra)
+                messagebox.showerror("Download failed", "%s\n\nYou can download it yourself with Open download page, "
+                                     "save it in the folder, then press I downloaded it." % extra)
+
+    def _answer(self, data):
+        if self.dl:
+            self.dl.cancelled = True
+        with open(os.path.join(self.run_dir, "download_response.json"), "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        self.app.log_line("[window] answered the download question: %s\n" % data["decision"])
+        self.app.download_card = None
+        self.destroy()
+
+    def cont(self):
+        self._answer({"decision": "continue"})
+
+    def show_deny(self):
+        self.deny_row.pack(fill="x", padx=14, pady=(0, 10))
+        self.deny_text.focus_set()
+
+    def deny(self):
+        text = self.deny_text.get("1.0", "end").strip() or "Do not use that model. Continue with what is installed."
+        self._answer({"decision": "deny", "instructions": text})
+
+
+# ---------------------------------------------------------------------------------------------- main window
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.proc = None
+        self.q = queue.Queue()
+        self.ui = queue.Queue()          # work from helper threads that must run on the window's own thread
+        self.thumbs = queue.Queue()
+        self.all_lines = []
+        self.run_dir = None
+        self.round, self.max_rounds = 0, 1
+        self.items = []                  # results of this run: dicts (round, cand, file, score, notes)
+        self.by_key = {}
+        self.round_prompts = {}
+        self.collecting_prompt = None
+        self.started = None
+        self.stage = "Ready"
+        self.asked = set()
+        self.stopping_since = None
+        self.stop_file = None
+        self.best_file = None
+        self.thumb_cache = {}
+        self.photo_refs = {}
+        self.selected = None
+        self.view = "create"
+        self.download_card = None
+        self.start_image = None          # a picture the next video starts from (its first frame)
+        self._verdicts = {}              # results.json path -> (mtime, data)
+        self.log_win = None
+        self.settings_win = None
+        self.history = []
+        self.state = self._load_state()
+        self.cfg = {}
+
+        root.title("Automated Judge")
+        root.geometry(self.state.get("geometry", "1280x860"))
+        root.minsize(980, 680)
+        root.configure(bg=BG)
+        self._styles()
+        default_settings = judge.SETTINGS_FILE if judge else os.path.join(HERE, "comfy_judge_settings.py")
+        self.settings_path = tk.StringVar(value=self.state.get("settings", default_settings))
+        self.workflow_path = tk.StringVar(value=self.state.get("workflow", ""))
+        self.style_var = tk.StringVar(value=self.state.get("style", "auto"))
+        self.rounds, self.per_image = tk.StringVar(), tk.StringVar()
+        self.per_video, self.threshold = tk.StringVar(), tk.StringVar()
+        self.build_only = tk.BooleanVar(value=False)
+        self.allow_dl = tk.BooleanVar(value=True)
+        self.details = tk.BooleanVar(value=False)
+        self._apply_settings_defaults()
+
+        self._build_top()
+        self.body = tk.Frame(root, bg=BG)
+        self.body.pack(fill="both", expand=True)
+        self._build_composer()
+        self._build_status()
+        self._build_main()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind_all("<MouseWheel>", self._wheel)
+        threading.Thread(target=self._thumb_worker, daemon=True).start()
+        self.root.after(100, self._pump)
+        self.root.after(1000, self._tick)
+        self.refresh_history()
+        self.show_view("create")
+
+    # ---------------------------------------------------------------- layout
+    def _styles(self):
+        st = ttk.Style()
+        st.theme_use("clam")
+        st.configure("Dark.Horizontal.TProgressbar", troughcolor=CARD, background=WHITE, bordercolor=BG,
+                     lightcolor=WHITE, darkcolor=WHITE, thickness=4)
+        st.configure("Dark.Vertical.TScrollbar", troughcolor=BG, background=CARD_HI, bordercolor=BG, arrowcolor=MUTED,
+                     lightcolor=CARD_HI, darkcolor=CARD_HI)
+        st.configure("TSpinbox", fieldbackground=CARD, background=CARD_HI, foreground=TEXT, arrowcolor=TEXT, bordercolor=LINE)
+        st.configure("TCombobox", fieldbackground=CARD, background=CARD_HI, foreground=TEXT, arrowcolor=TEXT, bordercolor=LINE)
+        st.map("TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", TEXT)])
+        st.configure("TEntry", fieldbackground=CARD, foreground=TEXT, bordercolor=LINE, insertcolor=TEXT)
+        st.configure("TCheckbutton", background=PANEL, foreground=TEXT, indicatorbackground=CARD, indicatorforeground=TEXT)
+        st.map("TCheckbutton", background=[("active", PANEL)])
+        self.root.option_add("*TCombobox*Listbox.background", CARD)
+        self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
+
+    def _build_top(self):
+        top = tk.Frame(self.root, bg=BG)
+        top.pack(fill="x", padx=18, pady=(12, 6))
+        tk.Label(top, text="Automated Judge", bg=BG, fg=TEXT, font=(FONT, 15, "bold")).pack(side="left")
+        tk.Label(top, text="  ComfyUI + LM Studio", bg=BG, fg=FAINT, font=(FONT, 10)).pack(side="left", pady=(4, 0))
+        right = tk.Frame(top, bg=BG)
+        right.pack(side="right")
+        self.view_seg = Segmented(right, ["Create", "Library"], "Create", lambda v: self.show_view(v.lower()), bg=BG)
+        self.view_seg.pack(side="left", padx=(0, 16))
+        Pill(right, "Activity", command=self.open_log, bg=BG).pack(side="left", padx=2)
+        Pill(right, "Settings", command=self.open_settings, bg=BG).pack(side="left", padx=2)
+
+    def _build_main(self):
+        self.main = tk.Frame(self.body, bg=BG)
+        self.main.pack(fill="both", expand=True, padx=18, pady=(4, 6))
+        # gallery (scrollable grid of cards)
+        left = tk.Frame(self.main, bg=BG)
+        left.pack(side="left", fill="both", expand=True)
+        self.canvas = tk.Canvas(left, bg=BG, highlightthickness=0)
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.canvas.yview, style="Dark.Vertical.TScrollbar")
+        self.canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.grid = tk.Frame(self.canvas, bg=BG)
+        self.grid_win = self.canvas.create_window(0, 0, window=self.grid, anchor="nw")
+        self.grid.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self._relayout)
+        self.empty = tk.Label(self.canvas, text="", bg=BG, fg=MUTED, font=(FONT, 13), justify="center")
+        # detail panel
+        self.detail = tk.Frame(self.main, bg=PANEL, width=400)
+        self.detail.pack(side="right", fill="y", padx=(14, 0))
+        self.detail.pack_propagate(False)
+        bigbox = tk.Frame(self.detail, bg="#000", width=376, height=300)
+        bigbox.pack(padx=12, pady=(12, 8))
+        bigbox.pack_propagate(False)
+        self.big = tk.Label(bigbox, bg="#000", fg=MUTED, text="Select a result", font=(FONT, 10))
+        self.big.pack(fill="both", expand=True)
+        self.big.bind("<Double-1>", lambda e: self.open_selected())
+        self.d_title = tk.Label(self.detail, bg=PANEL, fg=TEXT, font=(FONT, 11, "bold"), anchor="w", justify="left", wraplength=370)
+        self.d_title.pack(fill="x", padx=14)
+        self.d_notes = tk.Label(self.detail, bg=PANEL, fg=MUTED, font=(FONT, 9), anchor="w", justify="left", wraplength=370)
+        self.d_notes.pack(fill="x", padx=14, pady=(4, 8))
+        row = tk.Frame(self.detail, bg=PANEL)
+        row.pack(fill="x", padx=10)
+        Pill(row, "Open", command=self.open_selected).pack(side="left", padx=2)
+        Pill(row, "Folder", command=self.open_selected_folder).pack(side="left", padx=2)
+        self.reuse_btn = Pill(row, "Use this prompt", command=self.reuse_selected)
+        self.reuse_btn.pack(side="left", padx=2)
+        row2 = tk.Frame(self.detail, bg=PANEL)
+        row2.pack(fill="x", padx=10, pady=(6, 0))
+        self.frame_btn = Pill(row2, "Make a video from this picture", command=self.use_selected_as_start)
+        self.frame_btn.pack(side="left", padx=2)
+        self.frame_btn.set(enabled=False)
+        tabs = tk.Frame(self.detail, bg=PANEL)
+        tabs.pack(fill="x", padx=12, pady=(12, 4))
+        self.d_tab = Segmented(tabs, ["Why this score", "Prompt"], "Why this score", lambda v: self._fill_detail())
+        self.d_tab.pack(side="left")
+        Pill(tabs, "Expand", command=self.expand_detail).pack(side="right")
+        self.d_prompt = dark_text(self.detail, height=12)
+        self.d_prompt.configure(bg=PANEL, fg=MUTED, font=(FONT, 9), state="disabled")
+        self.d_prompt.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+
+    def _build_status(self):
+        self.status = tk.Frame(self.body, bg=BG)
+        self.status.pack(side="bottom", fill="x", padx=18)
+        row = tk.Frame(self.status, bg=BG)
+        row.pack(fill="x")
+        self.stage_lbl = tk.Label(row, text="Ready", bg=BG, fg=TEXT, font=(FONT, 10, "bold"))
+        self.stage_lbl.pack(side="left")
+        self.time_lbl = tk.Label(row, text="", bg=BG, fg=FAINT, font=(FONT, 9))
+        self.time_lbl.pack(side="right")
+        self.best_lbl = tk.Label(row, text="", bg=BG, fg=GOOD, font=(FONT, 10, "bold"))
+        self.best_lbl.pack(side="right", padx=16)
+        self.progress = ThinBar(self.status)
+        self.progress.pack(fill="x", pady=(5, 8))
+
+    def _build_composer(self):
+        outer = tk.Frame(self.body, bg=BG)
+        outer.pack(side="bottom", fill="x", padx=18, pady=(0, 16))
+        box = tk.Frame(outer, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+        box.pack(fill="x")
+        # the picture the video starts from (shown only when one is chosen)
+        self.chip = tk.Frame(box, bg=CARD)
+        self.chip_img = tk.Label(self.chip, bg=CARD)
+        self.chip_img.pack(side="left", padx=(6, 8), pady=6)
+        self.chip_lbl = tk.Label(self.chip, bg=CARD, fg=TEXT, font=(FONT, 9), anchor="w", justify="left")
+        self.chip_lbl.pack(side="left")
+        Pill(self.chip, "Remove", command=lambda: self.set_start_image(None), bg=CARD).pack(side="left", padx=10)
+        self.prompt = dark_text(box, height=3)
+        self.prompt.configure(bg=PANEL, font=(FONT, 12), padx=6, pady=6)
+        self.prompt.pack(fill="x", padx=10, pady=(10, 4))
+        self.placeholder = "Describe what you want to make..."
+        text = self.state.get("prompt", "")
+        if text:
+            self.prompt.insert("1.0", text)
+        else:
+            self._show_placeholder()
+        self.prompt.bind("<FocusIn>", self._hide_placeholder)
+        self.prompt.bind("<FocusOut>", lambda e: self._show_placeholder() if not self.prompt_text() else None)
+        self.prompt.bind("<Control-Return>", lambda e: (self.make_or_stop(), "break")[1])
+
+        bar = tk.Frame(box, bg=PANEL)
+        bar.pack(fill="x", padx=10, pady=(0, 10))
+        media = self.state.get("media", "image")
+        self.media_seg = Segmented(bar, ["Image", "Video"], "Video" if media == "video" else "Image", self._media_changed)
+        self.media_seg.pack(side="left")
+        self.len_box = tk.Frame(bar, bg=PANEL)
+        tk.Label(self.len_box, text="Length", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
+        self.len_seg = Segmented(self.len_box, ["Auto", "5s", "6s", "8s", "10s"], self.state.get("length", "Auto"))
+        self.len_seg.pack(side="left")
+        self.shape_box = tk.Frame(bar, bg=PANEL)
+        self.shape_box.pack(side="left")
+        tk.Label(self.shape_box, text="Shape", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
+        self.shape_seg = Segmented(self.shape_box, ["Auto", "1:1", "16:9", "9:16", "4:3", "3:4"], self.state.get("shape", "Auto"))
+        self.shape_seg.pack(side="left")
+        self.make_btn = Pill(bar, "Make", command=self.make_or_stop, selected=True, big=True, width=110)
+        self.make_btn.pack(side="right")
+        self.pic_btn = Pill(bar, "+ Start picture", command=self.pick_start_image)
+        self.pic_btn.pack(side="right", padx=10)
+        self._media_changed(self.media_seg.value)
+
+    def _media_changed(self, value):
+        if value == "Video":
+            self.len_box.pack(side="left", before=self.shape_box)
+        else:
+            self.len_box.pack_forget()
+            if self.start_image:                 # a start picture only means something for a video
+                self.set_start_image(None)
+
+    def set_start_image(self, path):
+        """Make the next video start from this picture (None = no start picture)."""
+        self.start_image = path if path and os.path.isfile(path) else None
+        if not self.start_image:
+            self.chip.pack_forget()
+            self.placeholder = "Describe what you want to make..."
+        else:
+            if self.media_seg.value != "Video":
+                self.media_seg.choose("Video")
+            self.chip_lbl.configure(text="The video starts from this picture:\n" + os.path.basename(self.start_image))
+            self.chip.pack(fill="x", padx=10, pady=(10, 0), before=self.prompt)
+            self.chip_img.configure(image="", text="...", fg=MUTED)
+            self._want_thumb(self.start_image, 72, 54, lambda ph: self.chip_img.configure(image=ph, text=""))
+            self.placeholder = "Describe what happens in the video (the motion, camera and sound)..."
+        if not self.prompt_text():
+            self.prompt.delete("1.0", "end")
+            self._show_placeholder()
+
+    def pick_start_image(self):
+        path = filedialog.askopenfilename(title="Picture the video starts from",
+                                          filetypes=[("Pictures", "*.png *.jpg *.jpeg *.webp *.bmp"), ("All files", "*.*")])
+        if path:
+            self.set_start_image(path)
+
+    def _show_placeholder(self):
+        if not self.prompt.get("1.0", "end").strip():
+            self.prompt.insert("1.0", self.placeholder)
+            self.prompt.configure(fg=FAINT)
+
+    def _hide_placeholder(self, _=None):
+        if self.prompt.cget("fg") == FAINT:
+            self.prompt.delete("1.0", "end")
+            self.prompt.configure(fg=TEXT)
+
+    def prompt_text(self):
+        t = self.prompt.get("1.0", "end").strip()
+        return "" if self.prompt.cget("fg") == FAINT else t
+
+    def set_prompt(self, text):
+        self._hide_placeholder()
+        self.prompt.delete("1.0", "end")
+        self.prompt.insert("1.0", text)
+        self.prompt.configure(fg=TEXT)
+
+    # ---------------------------------------------------------------- gallery
+    def show_view(self, view):
+        self.view = view
+        self.view_seg.value = "Create" if view == "create" else "Library"
+        for o, p in self.view_seg.pills.items():
+            p.set(selected=(o.lower() == view))
+        self.render()
+
+    def cards_data(self):
+        if self.view == "create":
+            return self.items
+        return self.history
+
+    def render(self):
+        for w in self.grid.winfo_children():
+            w.destroy()
+        data = self.cards_data()
+        if not data:
+            msg = ("What do you want to see?\nDescribe it below, choose Image or Video, and press Make."
+                   if self.view == "create" else "Nothing made yet.")
+            if self.view == "create" and self.proc and self.proc.poll() is None:
+                msg = "Working on it...\nResults appear here as soon as they are made."
+            self.empty.configure(text=msg)
+            self.empty.place(relx=0.5, rely=0.42, anchor="center")
+        else:
+            self.empty.place_forget()
+        self.cards = []
+        for it in data:
+            self.cards.append(self._card(it))
+        self._relayout()
+        if data and (self.selected not in data):
+            best = max((d for d in data if isinstance(d.get("score"), float)), key=lambda d: d["score"], default=data[0])
+            self.select(best if self.view == "create" else data[0])
+        elif self.selected in data:
+            self.select(self.selected)
+        elif not data:                       # nothing in this view: clear the panel (the old pick belongs to the other view)
+            self.selected = None
+            self.big.configure(image="", text="Select a result")
+            self.d_title.configure(text="")
+            self.d_notes.configure(text="")
+            self.d_prompt.configure(state="normal")
+            self.d_prompt.delete("1.0", "end")
+            self.d_prompt.configure(state="disabled")
+            self.frame_btn.set(enabled=False)
+
+    def _card(self, it):
+        card = tk.Frame(self.grid, bg=CARD, highlightthickness=2, highlightbackground=CARD, cursor="hand2")
+        box = tk.Frame(card, bg="#000", width=240, height=180)
+        box.pack()
+        box.pack_propagate(False)
+        img = tk.Label(box, bg="#000", text="...", fg=FAINT, font=(FONT, 9))
+        img.pack(fill="both", expand=True)
+        cap = tk.Frame(card, bg=CARD)
+        cap.pack(fill="x", padx=8, pady=6)
+        title = it.get("title") or "Round %d  #%d" % (it["round"], it["cand"] + 1)
+        tk.Label(cap, text=title, bg=CARD, fg=MUTED, font=(FONT, 9), anchor="w", width=24).pack(side="left")
+        score = it.get("score")
+        if isinstance(score, float):
+            thr = self._thr()
+            col = GOOD if score >= thr else OK if score >= 6 else BAD
+            tk.Label(cap, text=" %.1f " % score, bg=col, fg="#111", font=(FONT, 9, "bold")).pack(side="right")
+        else:
+            tk.Label(cap, text=str(score or "..."), bg=CARD_HI, fg=MUTED, font=(FONT, 9)).pack(side="right")
+        if it.get("best"):
+            tk.Label(cap, text="BEST ", bg=CARD, fg=GOOD, font=(FONT, 8, "bold")).pack(side="right")
+        for w in (card, box, img, cap) + tuple(cap.winfo_children()):
+            w.bind("<Button-1>", lambda e, d=it: self.select(d))
+            w.bind("<Double-1>", lambda e, d=it: open_path(d.get("file")))
+        card.item, card.img = it, img
+        f = it.get("file")
+        if f and os.path.exists(f):
+            self._want_thumb(f, 240, 180, lambda ph, l=img: l.configure(image=ph, text=""))
+        elif f:
+            img.configure(text="(file missing)")
+        else:
+            img.configure(text="being made..." if it.get("score") is None else "")
+        return card
+
+    def _relayout(self, _=None):
+        width = self.canvas.winfo_width()
+        cols = max(1, (width - 10) // 256)
+        for i, c in enumerate(getattr(self, "cards", [])):
+            c.grid(row=i // cols, column=i % cols, padx=6, pady=6, sticky="n")
+        self.canvas.itemconfigure(self.grid_win, width=max(width, 1))
+
+    def _wheel(self, e):
+        w = self.root.winfo_containing(e.x_root, e.y_root)
+        while w is not None:
+            if w is self.canvas:
+                self.canvas.yview_scroll(int(-e.delta / 120), "units")
+                return
+            if w is self.d_prompt:
+                return
+            w = w.master
+
+    def select(self, it):
+        self.selected = it
+        for c in getattr(self, "cards", []):
+            c.configure(highlightbackground=WHITE if c.item is it else CARD)
+        score = it.get("score")
+        if self.view == "create":
+            title = "Round %s, result %d" % (it.get("round", "?"), it.get("cand", 0) + 1)
+        else:
+            title = it.get("when", "")
+        if isinstance(score, float):
+            title += "   -   %.1f / 10" % score
+        self.d_title.configure(text=title)
+        self.d_notes.configure(text=it.get("notes") or "")
+        self._fill_detail()
+        self.reuse_btn.set(enabled=(self.view == "library"))
+        f = it.get("file")
+        self.frame_btn.set(enabled=bool(f and os.path.isfile(f) and f.lower().endswith(PICTURE_EXT)))
+        if f and os.path.exists(f):
+            self.big.configure(image="", text="loading...")
+            self._want_thumb(f, 376, 300, lambda ph: self.big.configure(image=ph, text="") if self.selected is it else None)
+        else:
+            self.big.configure(image="", text="(no file yet)")
+
+    def _fill_detail(self):
+        it = self.selected
+        if not it:
+            return
+        if self.d_tab.value == "Prompt":
+            text = it.get("request") if self.view == "library" else self.round_prompts.get(it.get("round"), "")
+            if self.view == "library" and it.get("used"):
+                text = "REQUEST: %s\n\nPROMPT THE MODEL GOT:\n%s" % (it.get("request", ""), it["used"])
+        else:
+            text = self.explain(it)
+        self.d_prompt.configure(state="normal")
+        self.d_prompt.delete("1.0", "end")
+        self.d_prompt.insert("1.0", text or "")
+        self.d_prompt.configure(state="disabled")
+
+    def expand_detail(self):
+        """The explanation (or prompt) in a window of its own, big enough to read in full."""
+        if not self.selected:
+            return
+        win = tk.Toplevel(self.root)
+        win.title(self.d_title.cget("text") or "Details")
+        win.configure(bg=BG)
+        win.geometry("760x640")
+        txt = dark_text(win)
+        txt.configure(font=(FONT, 10), padx=12, pady=10)
+        sb = ttk.Scrollbar(win, orient="vertical", command=txt.yview, style="Dark.Vertical.TScrollbar")
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", self.d_prompt.get("1.0", "end").rstrip())
+        txt.configure(state="disabled")
+
+    def verdict_for(self, it):
+        """The judge's full verdict for a result, from the run's results.json (written after every round)."""
+        f = it.get("file")
+        d = it.get("dir") or (os.path.dirname(f) if f else self.run_dir)
+        if not d:
+            return None
+        res = os.path.join(d, "results.json")
+        try:
+            stamp = os.path.getmtime(res)
+            cached = self._verdicts.get(res)
+            if not cached or cached[0] != stamp:
+                with open(res, encoding="utf-8") as fh:
+                    cached = (stamp, json.load(fh))
+                self._verdicts[res] = cached
+        except (OSError, ValueError):
+            return None
+        data = cached[1]
+        name = os.path.basename(f or "").lower()
+        for c in data.get("candidates") or []:
+            if name and os.path.basename(str(c.get("file") or "")).lower() == name:
+                return c
+            if not name and c.get("round") == it.get("round") and c.get("cand") == it.get("cand"):
+                return c
+        return None
+
+    def explain(self, it):
+        """Plain-language account of how the score was reached."""
+        v = self.verdict_for(it)
+        if not v:
+            if it.get("reason") or it.get("notes"):
+                return "\n\n".join(x for x in (it.get("reason"), it.get("notes")) if x)
+            return "The judge has not looked at this one yet." if it.get("score") in (None, "...") else ""
+        thr = self._thr()
+        score = v.get("score")
+        if score is None:
+            return "The judge could not score this one: %s" % (v.get("error") or "unknown problem")
+        out = ["Score %.1f / 10 - %s (pass mark %.1f)" % (score, "passed" if score >= thr else "below the pass mark", thr), ""]
+        if v.get("reason"):
+            out += ["The judge says: " + v["reason"], ""]
+        out.append("HOW THE SCORE WAS WORKED OUT")
+        parts = []
+        if "visual_score" in v:
+            parts.append("Picture matches the request: %.0f/10" % v["visual_score"])
+            parts.append("Sound matches the request: %.0f/10" % v["audio_score"])
+        if "quality_score" in v:
+            if "visual_score" not in v:
+                parts.append("Matches the request: %.0f/10" % v.get("match_score", score))
+            parts.append("Picture quality (separate check for flaws): %.0f/10" % v["quality_score"])
+        for p_ in parts:
+            out.append("  - " + p_)
+        out.append("  - The final score is the LOWEST of these, so one weak part pulls the whole result down.")
+        if v.get("missing") or v.get("wrong"):
+            out.append("  - Part of the request is missing or wrong, so the score cannot go above 7.")
+        cap = float(self.cfg.get("major_cap", 5.0) or 5.0)
+        if any(d.get("severity") == "major" for d in v.get("defects") or []):
+            out.append("  - A major flaw was found, so the score cannot go above %.0f." % cap)
+        def block(title, items):
+            items = [str(x) for x in items or [] if str(x).strip()]
+            if items:
+                out.extend(["", title] + ["  - " + x for x in items])
+        block("MISSING FROM THE REQUEST", v.get("missing"))
+        block("PRESENT BUT WRONG", v.get("wrong"))
+        block("SOUND PROBLEMS", v.get("audio_problems"))
+        flaws = []
+        for d in v.get("defects") or []:
+            flaws.append("%s%s: %s%s" % (d.get("severity", ""), (" (" + d["where"] + ")") if d.get("where") else "",
+                                         d.get("what", ""), "  [not certain]" if d.get("unconfirmed") else ""))
+        block("PICTURE FLAWS FOUND", flaws)
+        if not (v.get("missing") or v.get("wrong") or v.get("audio_problems") or flaws):
+            out += ["", "No problems were found."]
+        if v.get("audio_analysis"):
+            a = re.sub(r"\s*\([^)]*\)", "", str(v["audio_analysis"]))   # the measuring notes meant for the judge
+            out += ["", "WHAT THE SOUND CHECK MEASURED", a.strip()]
+        return "\n".join(out)
+
+    def open_selected(self):
+        if self.selected: open_path(self.selected.get("file"))
+
+    def open_selected_folder(self):
+        if self.selected:
+            f = self.selected.get("file") or ""
+            open_path(self.selected.get("dir") or (os.path.dirname(f) if f else self.run_dir))
+
+    def reuse_selected(self):
+        if self.selected and self.view == "library":
+            self.set_prompt(self.selected.get("request") or "")
+            if self.selected.get("media"):
+                self.media_seg.choose("Video" if self.selected["media"] == "video" else "Image")
+            start = self.selected.get("start_image")
+            self.set_start_image(start if start and os.path.isfile(start) else None)
+            self.show_view("create")
+
+    def use_selected_as_start(self):
+        """Start a new video from the selected picture: the request box is left for what should happen."""
+        f = (self.selected or {}).get("file")
+        if not (f and os.path.isfile(f) and f.lower().endswith(PICTURE_EXT)):
+            return
+        self.set_start_image(f)
+        self.set_prompt("")
+        self.prompt.delete("1.0", "end")
+        self.show_view("create")
+        self.prompt.focus_set()
+
+    # ---------------------------------------------------------------- thumbnails (one worker thread)
+    def _want_thumb(self, path, w, h, apply):
+        key = (path, w, h)
+        if key in self.photo_refs:
+            apply(self.photo_refs[key])
+            return
+        self.thumbs.put((path, w, h, apply))
+
+    def _thumb_worker(self):
+        while True:
+            path, w, h, apply = self.thumbs.get()
+            try:
+                img = self.thumb_cache.get(path)
+                if img is None:
+                    src = path
+                    if path.lower().endswith(VIDEO_EXT):
+                        fd, src = tempfile.mkstemp(suffix=".jpg")
+                        os.close(fd)
+                        ff = self.cfg.get("ffmpeg_bin") or "ffmpeg"
+                        subprocess.run([ff, "-y", "-loglevel", "error", "-ss", "1.5", "-i", path, "-frames:v", "1",
+                                        "-vf", "scale=640:-2", src], capture_output=True, timeout=60, creationflags=NO_WINDOW)
+                    img = Image.open(src)
+                    img.load()
+                    img.thumbnail((640, 640))
+                    if src != path:
+                        try: os.remove(src)
+                        except OSError: pass
+                    self.thumb_cache[path] = img
+                im = img.copy()
+                im.thumbnail((w, h))
+                if path.lower().endswith(VIDEO_EXT):        # a small play mark on video frames
+                    from PIL import ImageDraw
+                    d = ImageDraw.Draw(im)
+                    cx, cy, r = im.width // 2, im.height // 2, max(10, min(im.width, im.height) // 9)
+                    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(0, 0, 0))
+                    d.polygon([(cx - r // 3, cy - r // 2), (cx - r // 3, cy + r // 2), (cx + r // 2, cy)], fill=(255, 255, 255))
+                self.ui.put(lambda im=im, key=(path, w, h), apply=apply: self._apply_thumb(key, im, apply))
+            except Exception:
+                pass
+
+    def _apply_thumb(self, key, im, apply):
+        ph = ImageTk.PhotoImage(im)
+        self.photo_refs[key] = ph
+        try:
+            apply(ph)
+        except tk.TclError:
+            pass                                          # the card was redrawn meanwhile
+
+    # ---------------------------------------------------------------- settings and log windows
+    def _apply_settings_defaults(self):
+        cfg = read_settings(self.settings_path.get())
+        saved = self.state.get("numbers", {})
+        self.rounds.set(saved.get("rounds", cfg.get("max_rounds", 3)))
+        self.per_image.set(saved.get("per_image", cfg.get("batch_size", 4)))
+        self.per_video.set(saved.get("per_video", cfg.get("video_batch_size", 2)))
+        self.threshold.set(saved.get("threshold", cfg.get("pass_threshold", 8.0)))
+        self.allow_dl.set(bool(cfg.get("ask_download", True)))
+        self.cfg = cfg
+
+    def _thr(self):
+        try:
+            return float(self.threshold.get())
+        except ValueError:
+            return 8.0
+
+    def open_settings(self):
+        if self.settings_win and self.settings_win.winfo_exists():
+            self.settings_win.lift()
+            return
+        w = self.settings_win = tk.Toplevel(self.root, bg=PANEL)
+        w.title("Settings")
+        w.transient(self.root)
+        w.resizable(False, False)
+
+        def row(label):
+            f = tk.Frame(w, bg=PANEL)
+            f.pack(fill="x", padx=16, pady=5)
+            tk.Label(f, text=label, bg=PANEL, fg=MUTED, font=(FONT, 10), width=22, anchor="w").pack(side="left")
+            return f
+        for label, var, lo, hi, inc in (("Rounds (most tries)", self.rounds, 1, 20, 1),
+                                        ("Images per round", self.per_image, 1, 16, 1),
+                                        ("Video clips per round", self.per_video, 1, 8, 1),
+                                        ("Pass score (out of 10)", self.threshold, 1, 10, 0.5)):
+            ttk.Spinbox(row(label), textvariable=var, from_=lo, to=hi, increment=inc, width=7).pack(side="left")
+        styles = ["auto"] + (list(judge.PROMPT_STYLES) if judge else [])
+        ttk.Combobox(row("Prompt style"), textvariable=self.style_var, values=styles, width=12, state="readonly").pack(side="left")
+        f = row("Settings file")
+        ttk.Entry(f, textvariable=self.settings_path, width=46).pack(side="left")
+        Pill(f, "Browse", command=self.pick_settings).pack(side="left", padx=4)
+        Pill(f, "Edit", command=lambda: subprocess.Popen(["notepad.exe", self.settings_path.get()])).pack(side="left")
+        f = row("Use my own workflow")
+        ttk.Entry(f, textvariable=self.workflow_path, width=46).pack(side="left")
+        Pill(f, "Browse", command=self.pick_workflow).pack(side="left", padx=4)
+        Pill(f, "Clear", command=lambda: self.workflow_path.set("")).pack(side="left")
+        tk.Label(w, text="   (empty = build a new workflow from the models you have installed)", bg=PANEL, fg=FAINT,
+                 font=(FONT, 9)).pack(anchor="w", padx=16)
+        f = tk.Frame(w, bg=PANEL)
+        f.pack(fill="x", padx=16, pady=(10, 4))
+        ttk.Checkbutton(f, text="May ask me to download missing models", variable=self.allow_dl).pack(anchor="w")
+        ttk.Checkbutton(f, text="Only build the workflow (do not generate)", variable=self.build_only).pack(anchor="w")
+        f = tk.Frame(w, bg=PANEL)
+        f.pack(fill="x", padx=16, pady=(8, 16))
+        Pill(f, "Check setup", command=self.check_setup).pack(side="left")
+        tk.Label(f, text="  tests that ComfyUI and the LM Studio models can be found (makes nothing)", bg=PANEL, fg=FAINT,
+                 font=(FONT, 9)).pack(side="left")
+        Pill(f, "Done", command=w.destroy, selected=True).pack(side="right")
+        Pill(f, "Run setup again", command=self.run_setup).pack(side="right", padx=8)
+
+    def run_setup(self):
+        """Open the setup window (find or install ComfyUI and LM Studio, pick the models)."""
+        wiz = os.path.join(HERE, "setup_wizard.py")
+        if os.path.isfile(wiz):
+            subprocess.Popen([sys.executable, wiz], cwd=HERE)
+
+    def pick_settings(self):
+        p = filedialog.askopenfilename(initialdir=HERE, filetypes=[("Settings", "*.py")])
+        if p:
+            self.settings_path.set(p)
+            self.state.pop("numbers", None)
+            self._apply_settings_defaults()
+
+    def pick_workflow(self):
+        p = filedialog.askopenfilename(initialdir=HERE, filetypes=[("ComfyUI API workflow", "*.json")])
+        if p:
+            self.workflow_path.set(p)
+
+    def open_log(self):
+        if self.log_win and self.log_win.winfo_exists():
+            self.log_win.lift()
+            return
+        w = self.log_win = tk.Toplevel(self.root, bg=PANEL)
+        w.title("Activity")
+        w.geometry("980x640")
+        tools = tk.Frame(w, bg=PANEL)
+        tools.pack(fill="x", padx=10, pady=8)
+        ttk.Checkbutton(tools, text="Show builder steps and memory checks", variable=self.details,
+                        command=self._redraw_log).pack(side="left")
+        Pill(tools, "Copy all", command=self.copy_log).pack(side="right")
+        Pill(tools, "Open run folder", command=lambda: open_path(self.run_dir)).pack(side="right", padx=4)
+        self.log = tk.Text(w, wrap="word", font=("Consolas", 9), bg=BG, fg=TEXT, relief="flat", highlightthickness=0,
+                           insertbackground=TEXT)
+        sb = ttk.Scrollbar(w, orient="vertical", command=self.log.yview, style="Dark.Vertical.TScrollbar")
+        self.log.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.log.pack(fill="both", expand=True, padx=(10, 0), pady=(0, 10))
+        for tag, col in (("round", "#7cb7ff"), ("score", GOOD), ("warn", WARN), ("err", BAD), ("dim", FAINT)):
+            self.log.tag_configure(tag, foreground=col)
+        self._redraw_log()
+
+    def _redraw_log(self):
+        if not (self.log_win and self.log_win.winfo_exists()):
+            return
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        for line in self.all_lines:
+            self._log_insert(line)
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _log_insert(self, line):
+        important = not re.match(r"\s*(\[agent\]|\[gate\]|searching:|search failed|Loading weights|warnings\.warn|.*UserWarning)", line)
+        if not important and not self.details.get():
+            return
+        tag = ("round" if line.startswith("===") else "score" if "judge cand" in line or "PASS" in line
+               else "err" if re.search(r"Traceback|Error|failed|FAIL", line) else "warn" if re.search(r"WARN|!!|stuck", line)
+               else "dim" if not important else "")
+        self.log.insert("end", line, tag)
+
+    def log_line(self, line):
+        self.all_lines.append(line)
+        if self.log_win and self.log_win.winfo_exists():
+            at_end = self.log.yview()[1] > 0.98
+            self.log.configure(state="normal")
+            self._log_insert(line)
+            self.log.configure(state="disabled")
+            if at_end:
+                self.log.see("end")
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append("".join(self.all_lines))
+
+    def _load_state(self):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {}
+
+    def _save_state(self):
+        self.state.update(prompt=self.prompt_text(), media=self.media_seg.value.lower(), length=self.len_seg.value,
+                          shape=self.shape_seg.value, style=self.style_var.get(), settings=self.settings_path.get(),
+                          workflow=self.workflow_path.get(), geometry=self.root.geometry(),
+                          numbers={"rounds": self.rounds.get(), "per_image": self.per_image.get(),
+                                   "per_video": self.per_video.get(), "threshold": self.threshold.get()})
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(self.state, fh, indent=1)
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------------- running
+    def _command(self, check=False):
+        cmd = [python_exe(), "-u", SCRIPT, "--settings", self.settings_path.get()]
+        if check:
+            return cmd + ["--check"]
+        video = self.media_seg.value == "Video"
+        cmd += ["--prompt", self.prompt_text(), "--video" if video else "--image"]
+        if self.style_var.get() != "auto": cmd += ["--style", self.style_var.get()]
+        if self.workflow_path.get().strip(): cmd += ["--workflow", self.workflow_path.get().strip()]
+        if self.build_only.get(): cmd.append("--build-only")
+        for key, var, conv in (("max_rounds", self.rounds, int), ("batch_size", self.per_image, int),
+                               ("video_batch_size", self.per_video, int), ("pass_threshold", self.threshold, float)):
+            try:
+                cmd += ["--set", "%s=%r" % (key, conv(var.get()))]
+            except ValueError:
+                pass
+        cmd += ["--set", "ask_download=%r" % bool(self.allow_dl.get())]
+        if video and self.len_seg.value != "Auto":
+            cmd += ["--set", "video_seconds=%s" % self.len_seg.value.rstrip("s")]
+        if self.shape_seg.value != "Auto":
+            cmd += ["--set", "aspect_ratio=%s" % self.shape_seg.value]
+        if video and self.start_image:
+            cmd += ["--start-image", self.start_image]
+        return cmd
+
+    def make_or_stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.stop()
+        else:
+            self.start()
+
+    def start(self, check=False):
+        if self.proc and self.proc.poll() is None:
+            return
+        if not check and not self.prompt_text():
+            self.prompt.focus_set()
+            self.set_stage("Describe what you want to make first")
+            return
+        if not os.path.isfile(self.settings_path.get()):
+            if not messagebox.askyesno("Automated Judge", "The settings file does not exist yet. Create it now? "
+                                       "(It opens so you can fill in the first settings; then press Make again.)"):
+                return
+        self._save_state()
+        self._reset()
+        self.stop_file = os.path.join(tempfile.gettempdir(), "comfy_judge_stop_%d_%d" % (os.getpid(), int(time.time())))
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", JUDGE_STOP_FILE=self.stop_file)
+        try:
+            self.proc = subprocess.Popen(self._command(check), cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, env=env, creationflags=NO_WINDOW | NEW_GROUP)
+        except OSError as e:
+            messagebox.showerror("Automated Judge", "Could not start the run: %s" % e)
+            return
+        self.started = time.time()
+        self.set_stage("Checking the setup" if check else "Starting")
+        self.make_btn.set(text="Stop", selected=False)
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        self.show_view("create")
+
+    def check_setup(self):
+        self.open_log()
+        self.start(check=True)
+
+    def _reader(self, proc):
+        buf = b""
+        while True:
+            chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                m = re.search(rb"\r\n|\n|\r", buf)
+                if not m:
+                    break
+                line, buf = buf[:m.start()], buf[m.end():]
+                if m.group(0) == b"\r" and re.search(rb"\d+%\|", line):
+                    continue                          # progress bars redraw with \r: keep only finished lines
+                self.q.put(line.decode("utf-8", "replace") + "\n")
+        if buf:
+            self.q.put(buf.decode("utf-8", "replace") + "\n")
+        proc.wait()
+        self.q.put(None)
+
+    def stop(self):
+        if not (self.proc and self.proc.poll() is None):
+            return
+        if not messagebox.askyesno("Stop", "Stop this run? ComfyUI and the judge model are shut down; what was made so far is kept."):
+            return
+        self.set_stage("Stopping (shutting ComfyUI and LM Studio down)...")
+        self.stopping_since = time.time()
+        self.make_btn.set(text="Stopping", enabled=False)
+        self._request_stop()
+
+    def _request_stop(self):
+        """Ask the run to end through its own clean-up (it watches for this file); _tick forces it after 90 s."""
+        try:
+            with open(self.stop_file, "w") as fh:
+                fh.write("stop")
+        except (OSError, TypeError):
+            self._force_stop()
+
+    def _force_stop(self):
+        """The run did not end on its own: end its whole process tree (ComfyUI started by it included)."""
+        if self.proc and self.proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True, creationflags=NO_WINDOW)
+            lms = list(self.cfg.get("lms_bin") or ["lms"])
+            try:
+                subprocess.run(lms + ["unload", "--all"], capture_output=True, timeout=60, creationflags=NO_WINDOW)
+            except Exception:
+                pass
+            self.log_line("[window] the run did not stop by itself, so it was ended.\n")
+
+    def _reset(self):
+        self.items, self.by_key, self.round_prompts = [], {}, {}
+        self.round, self.max_rounds, self.run_dir = 0, 1, None
+        self.collecting_prompt = None
+        self.asked = set()
+        self.best_file = None
+        self.selected = None
+        self.best_lbl.configure(text="")
+        self.progress["value"] = 0
+        self.all_lines = []
+        if self.download_card:
+            self.download_card.destroy()
+            self.download_card = None
+        self._redraw_log()
+
+    def set_stage(self, text):
+        self.stage = text
+        self.stage_lbl.configure(text=text)
+
+    # ---------------------------------------------------------------- output handling
+    def _pump(self):
+        try:
+            while True:
+                self.ui.get_nowait()()
+        except queue.Empty:
+            pass
+        changed = False
+        try:
+            for _ in range(400):
+                item = self.q.get_nowait()
+                if item is None:
+                    self._finished()
+                    changed = True
+                    break
+                changed = self.handle(item) or changed
+        except queue.Empty:
+            pass
+        if changed and self.view == "create":
+            self.render()
+        self.root.after(100, self._pump)
+
+    def _tick(self):
+        if self.started and self.proc and self.proc.poll() is None:
+            s = int(time.time() - self.started)
+            self.time_lbl.configure(text="%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60))
+            if self.stopping_since and time.time() - self.stopping_since > 90:
+                self.stopping_since = None
+                self._force_stop()
+        if self.run_dir and not self.download_card:
+            req = os.path.join(self.run_dir, "download_request.json")
+            resp = os.path.join(self.run_dir, "download_response.json")
+            try:
+                stamp = os.path.getmtime(req)
+            except OSError:
+                stamp = None
+            if stamp and stamp not in self.asked and not os.path.exists(resp) and self.proc and self.proc.poll() is None:
+                self.asked.add(stamp)
+                try:
+                    with open(req, encoding="utf-8") as fh:
+                        self.download_card = DownloadCard(self, self.run_dir, json.load(fh))
+                    self.download_card.pack(side="bottom", fill="x", padx=18, pady=(0, 10), before=self.status)
+                    self.root.deiconify()
+                    self.root.lift()
+                    self.root.bell()
+                except Exception as e:
+                    self.log_line("[window] could not read the download question: %s\n" % e)
+        self.root.after(1000, self._tick)
+
+    def handle(self, line):
+        """Read one line of the run's output. Returns True when the results changed (the gallery is redrawn)."""
+        self.log_line(line)
+        s = line.rstrip("\n")
+        if self.collecting_prompt is not None:      # the round's prompt runs over several lines
+            if s.startswith("  ") or s.startswith("==="):
+                self.collecting_prompt = None
+            else:
+                self.round_prompts[self.collecting_prompt] += "\n" + s
+                return False
+        m = re.match(r"Log: (.+)[\\/]log\.txt", s)
+        if m:
+            self.run_dir = m.group(1).strip()
+            return False
+        m = re.match(r"Created (.+\.py)$", s)
+        if m and os.path.isfile(m.group(1).strip()):     # a first run made the settings file: open it to be filled in
+            self.set_stage("A settings file was created: fill in its first settings, save it, then press Make again")
+            subprocess.Popen(["notepad.exe", m.group(1).strip()])
+            return False
+        if s.startswith("Run started"):
+            self.set_stage("Starting")
+        elif s.startswith("Preflight"):
+            self.set_stage("Checking the setup")
+        elif "starting ComfyUI" in s:
+            self.set_stage("Starting ComfyUI")
+        elif "ComfyUI up" in s:
+            self.set_stage("ComfyUI is running")
+        elif "Building a workflow" in s:
+            self.set_stage("Building a workflow from your installed models")
+        elif "Repairing a workflow" in s:
+            self.set_stage("The builder is changing the workflow")
+        elif re.match(r"\s*built: ", s):
+            self.set_stage("Workflow built: " + s.split("built:", 1)[1].strip())
+        elif "WAITING for an answer" in s:
+            self.set_stage("Waiting for your answer about a model download")
+        elif s.startswith("Stop requested"):
+            self.set_stage("Stopping (shutting ComfyUI and LM Studio down)...")
+        m = re.match(r"=== ROUND (\d+)/(\d+) \| prompt: (.*)", s)
+        if m:
+            self.round, self.max_rounds = int(m.group(1)), int(m.group(2))
+            self.round_prompts[self.round] = m.group(3)
+            self.collecting_prompt = self.round
+            self.set_stage("Round %d of %d: generating" % (self.round, self.max_rounds))
+            self._progress(0.05)
+            return False
+        m = re.match(r"\s*cand (\d+): seed=\S+ -> (\S+)", s)
+        if m:
+            it = self._item(self.round, int(m.group(1)))
+            it["file"] = os.path.join(self.run_dir or "", m.group(2))
+            it["notes"] = "made - waiting for the judge"
+            self._progress(0.15 + 0.35 * (it["cand"] + 1) / max(1, self._per_round()))
+            return True
+        m = re.match(r"\s*cand (\d+) failed: (.*)", s)
+        if m:
+            it = self._item(self.round, int(m.group(1)))
+            it["score"], it["notes"] = "failed", m.group(2)[:400]
+            return True
+        if "Judge model loaded" in s and self.round:
+            self.set_stage("Round %d of %d: the judge is looking at the results" % (self.round, self.max_rounds))
+        m = re.match(r"\s*judge cand (\d+): score=([\d.]+|None) missing=(\[.*?\]) wrong=(.*)", s)
+        if m:
+            it = self._item(self.round, int(m.group(1)))
+            notes = []
+            for part in (m.group(3), m.group(4)):
+                try:
+                    import ast
+                    notes += [str(x) for x in ast.literal_eval(part)]
+                except Exception:
+                    if part.strip("[] "): notes.append(part.strip("[] "))
+            try:
+                it["score"] = float(m.group(2))
+            except ValueError:
+                it["score"] = "?"
+            it["notes"] = "; ".join(notes) or "No problems found."
+            self._progress(0.55 + 0.4 * (it["cand"] + 1) / max(1, self._per_round()))
+            self._mark_best()
+            return True
+        m = re.match(r"\s*(visual=[\d.]+ audio=[\d.]+)", s)
+        if m and self.items:
+            last = [i for i in self.items if i["round"] == self.round and isinstance(i.get("score"), float)]
+            if last:
+                last[-1]["notes"] = (last[-1].get("notes") or "") + "  (" + m.group(1).replace("=", " ") + ")"
+        m = re.match(r"\s*why: (.+)", s)
+        if m and self.items:
+            last = [i for i in self.items if i["round"] == self.round and isinstance(i.get("score"), float)]
+            if last:
+                last[-1]["reason"] = m.group(1).strip()
+                if self.selected is last[-1]:
+                    self._fill_detail()
+        if re.match(r"\s*scores are stuck", s):
+            self.set_stage("Scores stopped improving: trying a different approach")
+        m = re.match(r"\s*change (\S+): (.*)", s)
+        if m:
+            self.set_stage("Round %d done: the judge changed %s" % (self.round, m.group(1)))
+        if s.startswith("=== SUMMARY"):
+            self.set_stage("Finishing")
+        m = re.match(r"Best file\s*: (.+)", s)
+        if m:
+            f = m.group(1).strip()
+            self.best_file = f if os.path.isabs(f) else os.path.join(HERE, f)
+        m = re.match(r"Score\s*: ([\d.]+) / 10 \((.*)\)", s)
+        if m:
+            self.best_lbl.configure(text="Best %s/10 - %s" % (m.group(1), m.group(2).replace("did NOT reach threshold", "below the pass score")),
+                                    fg=GOOD if "PASSED" in m.group(2) else WARN)
+        return False
+
+    def _item(self, rnd, cand):
+        key = (rnd, cand)
+        if key not in self.by_key:
+            it = {"round": rnd, "cand": cand, "file": None, "score": None, "notes": ""}
+            self.by_key[key] = it
+            self.items.append(it)
+        return self.by_key[key]
+
+    def _per_round(self):
+        try:
+            return int(self.per_video.get() if self.media_seg.value == "Video" else self.per_image.get())
+        except ValueError:
+            return 2
+
+    def _progress(self, frac):
+        done = (max(self.round, 1) - 1 + min(frac, 1.0)) / max(1, self.max_rounds)
+        self.progress["value"] = 1000 * min(done, 1.0)
+
+    def _mark_best(self):
+        scored = [i for i in self.items if isinstance(i.get("score"), float)]
+        for i in self.items:
+            i["best"] = False
+        if scored:
+            best = max(scored, key=lambda i: i["score"])
+            best["best"] = True
+            self.best_lbl.configure(text="Best so far %.1f/10" % best["score"], fg=GOOD if best["score"] >= self._thr() else TEXT)
+            self.selected = best
+
+    def _finished(self):
+        code = self.proc.returncode if self.proc else None
+        try:
+            if self.stop_file: os.remove(self.stop_file)
+        except OSError:
+            pass
+        self.make_btn.set(text="Make", selected=True, enabled=True)
+        self.stopping_since = None
+        if code == 0:
+            self.progress["value"] = 1000
+        if self.stage.startswith("Stopping") or code == 130:
+            self.set_stage("Stopped. What was made so far is kept.")
+        elif code == 0:
+            self.set_stage("Finished")
+        elif code is not None and code != 0:
+            self.set_stage("Ended with a problem - see Activity")
+        if self.download_card:
+            self.download_card.destroy()
+            self.download_card = None
+        self.refresh_history()
+        if self.best_file:
+            for it in self.items:
+                if it.get("file") and os.path.normcase(os.path.abspath(it["file"])) == os.path.normcase(os.path.abspath(self.best_file)):
+                    self.selected = it
+        try:
+            self.root.bell()
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------------- library (earlier runs)
+    def refresh_history(self):
+        out = []
+        if os.path.isdir(RUNS):
+            for name in sorted(os.listdir(RUNS), reverse=True):
+                d = os.path.join(RUNS, name)
+                res = os.path.join(d, "results.json")
+                if not (name.startswith("run_") and os.path.isfile(res)):
+                    continue
+                try:
+                    with open(res, encoding="utf-8") as fh:
+                        r = json.load(fh)
+                except Exception:
+                    continue
+                best = r.get("best") or {}
+                f = best.get("file") or ""
+                path = os.path.join(d, os.path.basename(f)) if f else None
+                m = re.match(r"run_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)", name)
+                when = "%s-%s-%s %s:%s" % m.groups() if m else name
+                req = (r.get("prompt") or "").strip()
+                score = best.get("score")
+                out.append({"title": (req[:30] + "...") if len(req) > 30 else req, "when": when, "request": req,
+                            "used": best.get("prompt") or "", "file": path, "dir": d,
+                            "score": float(score) if isinstance(score, (int, float)) else None,
+                            "notes": "; ".join(str(x) for x in (best.get("missing") or []) + (best.get("wrong") or [])) or "",
+                            "media": "video" if path and path.lower().endswith(VIDEO_EXT) else "image",
+                            "start_image": r.get("start_image")})
+                if r.get("start_image"):
+                    out[-1]["notes"] = ("Started from %s. " % os.path.basename(r["start_image"])) + out[-1]["notes"]
+        self.history = out
+        if self.view == "library":
+            self.render()
+
+    # ---------------------------------------------------------------- closing
+    def on_close(self):
+        if self.proc and self.proc.poll() is None:
+            if not messagebox.askyesno("Automated Judge", "A run is still going. Stop it and close the window?"):
+                return
+            self._request_stop()
+            try:
+                self.proc.wait(timeout=90)
+            except Exception:
+                self._force_stop()
+        self._save_state()
+        self.root.destroy()
+
+
+def main():
+    try:
+        from ctypes import windll
+        windll.shcore.SetProcessDpiAwareness(1)      # sharp text on scaled screens (must come before the window)
+    except Exception:
+        pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1011 @@
+"""Automated Judge - setup window.
+
+Asks whether ComfyUI and LM Studio are already installed. If they are, it looks for them (and asks you to point at
+them if it cannot find them); if not, it downloads and installs them into folders you choose. Python libraries the
+computer already has are used as they are; only missing ones are installed. At the end it writes your settings file.
+Started by Setup.bat (which makes the program's Python environment first). Uses only Python's standard library."""
+import json, os, queue, re, runpy, shutil, subprocess, sys, tempfile, threading, time, urllib.request, webbrowser, zipfile
+import importlib.util
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+SETTINGS = os.path.join(HERE, "comfy_judge_settings.py")
+VENV_PY = os.path.join(HERE, "venv", "Scripts", "python.exe")
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+UA = {"User-Agent": "AutomatedJudge-setup/1.0"}
+
+COMFY_RELEASES = "https://api.github.com/repos/comfyanonymous/ComfyUI/releases/latest"
+SEVEN_ZIP = "https://www.7-zip.org/a/7zr.exe"
+LMSTUDIO_INSTALLER = "https://lmstudio.ai/download/latest/win32/x64"
+LMSTUDIO_PAGE = "https://lmstudio.ai/download"
+FFMPEG_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+TORCH_INDEXES = ["cu130", "cu128", "cu126"]          # newest CUDA build first (RTX 50-series needs 12.8 or newer)
+SUGGESTED_VISION = "qwen3-vl-8b"                    # search words for `lms get` when no vision model is installed
+
+BG, PANEL, CARD, CARD_HI, LINE = "#0b0b0c", "#141416", "#1c1c1f", "#26262a", "#2a2a2e"
+TEXT, MUTED, FAINT, WHITE, GOOD, BAD, WARN = "#ececec", "#a0a0a6", "#6c6c72", "#ffffff", "#3ecf6b", "#ef5350", "#f5b942"
+FONT = "Segoe UI"
+SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information",
+             "appdata", "node_modules", ".git", "__pycache__", "venv", ".venv", "site-packages", "models", "output", "input",
+             "temp", "tmp", "recovery", "msocache", "perflogs"}
+
+
+# ----------------------------------------------------------------------------- small helpers
+def run(cmd, timeout=120, cwd=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           cwd=cwd, creationflags=NO_WINDOW)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except Exception as e:
+        return -1, str(e)
+
+
+def download(url, dest, report=None, cancel=None):
+    """Fetch url into dest (via dest.part). report(got, total)."""
+    req = urllib.request.Request(url, headers=UA)
+    part = dest + ".part"
+    with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as fh:
+        total = int(r.headers.get("Content-Length") or 0)
+        got, last = 0, 0
+        while True:
+            if cancel and cancel.is_set():
+                raise RuntimeError("cancelled")
+            buf = r.read(1 << 20)
+            if not buf:
+                break
+            fh.write(buf)
+            got += len(buf)
+            if report and time.time() - last > 0.3:
+                last = time.time()
+                report(got, total)
+    if total and got < total:
+        raise RuntimeError("the download stopped early (%d of %d bytes)" % (got, total))
+    os.replace(part, dest)
+    return dest
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%.0f %s" if unit in ("B", "KB") else "%.1f %s") % (n, unit)
+        n /= 1024.0
+
+
+def gpu_vendor():
+    """'nvidia', 'amd', 'intel' or ''."""
+    smi = shutil.which("nvidia-smi") or r"C:\Windows\System32\nvidia-smi.exe"
+    if os.path.isfile(smi) and run([smi, "-L"], 30)[0] == 0:
+        return "nvidia"
+    code, out = run(["powershell", "-NoProfile", "-Command",
+                     "(Get-CimInstance Win32_VideoController).Name -join ';'"], 60)
+    low = out.lower()
+    for name in ("nvidia", "amd", "radeon", "intel"):
+        if name in low:
+            return "amd" if name == "radeon" else name
+    return ""
+
+
+def uninstall_entries(pattern):
+    """(display name, install folder, icon/exe path) of installed programs whose name matches pattern."""
+    out = []
+    try:
+        import winreg
+    except ImportError:
+        return out
+    roots = [(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+             (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+             (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")]
+    for hive, path in roots:
+        try:
+            key = winreg.OpenKey(hive, path)
+        except OSError:
+            continue
+        for i in range(winreg.QueryInfoKey(key)[0]):
+            try:
+                sub = winreg.OpenKey(key, winreg.EnumKey(key, i))
+                name = winreg.QueryValueEx(sub, "DisplayName")[0]
+            except OSError:
+                continue
+            if not re.search(pattern, str(name), re.I):
+                continue
+            def val(k):
+                try:
+                    return str(winreg.QueryValueEx(sub, k)[0])
+                except OSError:
+                    return ""
+            icon = val("DisplayIcon").split(",")[0].strip().strip('"')
+            out.append((name, val("InstallLocation").strip().strip('"'), icon))
+    return out
+
+
+def start_menu_targets(pattern):
+    """Targets of Start-menu and desktop shortcuts whose name matches pattern."""
+    folders = [os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+               os.path.join(os.environ.get("PROGRAMDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+               os.path.join(os.path.expanduser("~"), "Desktop")]
+    links = []
+    for f in folders:
+        for root, dirs, files in os.walk(f):
+            links += [os.path.join(root, n) for n in files if n.lower().endswith(".lnk") and re.search(pattern, n, re.I)]
+    if not links:
+        return []
+    script = "$s = New-Object -ComObject WScript.Shell; " + "; ".join(
+        "$s.CreateShortcut('%s').TargetPath" % l.replace("'", "''") for l in links)
+    code, out = run(["powershell", "-NoProfile", "-Command", script], 60)
+    return [l.strip() for l in out.splitlines() if l.strip().lower().endswith(".exe") and os.path.isfile(l.strip())]
+
+
+def scan_roots():
+    roots = []
+    home = os.path.expanduser("~")
+    for d in ("Desktop", "Downloads", "Documents", ""):
+        roots.append((os.path.join(home, d) if d else home, 3))
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        r = letter + ":\\"
+        if os.path.isdir(r):
+            roots.append((r, 3))
+    return roots
+
+
+def walk_limited(root, depth, stop_at=None):
+    """Folders under root down to depth, skipping system and bulky folders."""
+    stack = [(root, 0)]
+    while stack:
+        d, lv = stack.pop()
+        yield d
+        if lv >= depth or (stop_at and stop_at(d)):
+            continue
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False) and e.name.lower() not in SKIP_DIRS and not e.name.startswith("."):
+                        stack.append((e.path, lv + 1))
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------------------------- ComfyUI
+def comfy_from_path(path):
+    """A ComfyUI install from something the user picked (the app's .exe, a portable folder or its .bat, main.py, a folder)."""
+    path = os.path.abspath(path.strip().strip('"'))
+    if os.path.isfile(path) and path.lower().endswith(".exe"):
+        return {"kind": "desktop", "label": "ComfyUI Desktop app: " + path, "launch": path, "url": "http://127.0.0.1:8000",
+                "root": os.path.dirname(path)}
+    folder = os.path.dirname(path) if os.path.isfile(path) else path
+    for root in (folder, os.path.dirname(folder)):
+        emb = os.path.join(root, "python_embeded", "python.exe")
+        main = os.path.join(root, "ComfyUI", "main.py")
+        if os.path.isfile(emb) and os.path.isfile(main):
+            return {"kind": "portable", "label": "ComfyUI Portable: " + root, "root": root, "python": emb, "url": "http://127.0.0.1:8188",
+                    "launch": [emb, "-s", main, "--windows-standalone-build", "--disable-auto-launch", "--port", "8188"]}
+        main = os.path.join(root, "main.py")
+        if os.path.isfile(main) and os.path.isdir(os.path.join(root, "comfy")):
+            py = next((p for p in (os.path.join(root, v, "Scripts", "python.exe") for v in ("venv", ".venv", "env"))
+                       if os.path.isfile(p)), None)
+            if py:
+                return {"kind": "manual", "label": "ComfyUI (own install): " + root, "root": root, "python": py,
+                        "url": "http://127.0.0.1:8188", "launch": [py, main, "--disable-auto-launch", "--port", "8188"]}
+            return {"kind": "manual-nopy", "label": "ComfyUI folder without its Python environment: " + root, "root": root}
+    return None
+
+
+def find_comfy(log=print):
+    found, seen = [], set()
+    def add(c):
+        if c and c.get("launch") and str(c["launch"]).lower() not in seen:
+            seen.add(str(c["launch"]).lower())
+            found.append(c)
+    log("Looking in the list of installed programs...")
+    for name, loc, icon in uninstall_entries(r"comfy"):
+        exe = icon if icon.lower().endswith(".exe") and os.path.isfile(icon) and "uninstall" not in icon.lower() else None
+        if not exe and loc and os.path.isdir(loc):
+            exes = [os.path.join(loc, f) for f in os.listdir(loc) if f.lower().endswith(".exe") and "uninst" not in f.lower()]
+            exe = next((e for e in exes if "comfy" in os.path.basename(e).lower()), exes[0] if exes else None)
+        if exe:
+            add(comfy_from_path(exe))
+    log("Looking at Start-menu and desktop shortcuts...")
+    for exe in start_menu_targets(r"comfy"):
+        add(comfy_from_path(exe))
+    for pat in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),):
+        if os.path.isdir(pat):
+            for d in os.listdir(pat):
+                if "comfy" in d.lower():
+                    for f in os.listdir(os.path.join(pat, d)):
+                        if f.lower().endswith(".exe") and "uninst" not in f.lower():
+                            add(comfy_from_path(os.path.join(pat, d, f)))
+    log("Looking for ComfyUI Portable and own installs in your folders and drives (this can take a minute)...")
+    def is_comfy(d):
+        return os.path.isfile(os.path.join(d, "ComfyUI", "main.py")) or (
+            os.path.isfile(os.path.join(d, "main.py")) and os.path.isdir(os.path.join(d, "comfy")))
+    for root, depth in scan_roots():
+        for d in walk_limited(root, depth, stop_at=is_comfy):
+            if is_comfy(d):
+                c = comfy_from_path(d)
+                if c and c.get("launch"):
+                    add(c)
+    return found
+
+
+def comfy_portable_asset(vendor, log=print):
+    """(name, url, size) of the ComfyUI Portable download that suits this graphics card."""
+    with urllib.request.urlopen(urllib.request.Request(COMFY_RELEASES, headers=UA), timeout=60) as r:
+        rel = json.loads(r.read().decode())
+    assets = [a for a in rel.get("assets") or [] if a.get("name", "").lower().endswith(".7z") and "portable" in a["name"].lower()]
+    if not assets:
+        raise RuntimeError("no ComfyUI Portable download was found in the latest release")
+    want = {"nvidia": "nvidia", "amd": "amd", "intel": "intel"}.get(vendor, "nvidia")
+    pick = [a for a in assets if want in a["name"].lower()] or [a for a in assets if "nvidia" in a["name"].lower()] or assets
+    pick.sort(key=lambda a: (len(a["name"]), a["name"]))     # the plain build before special variants
+    a = pick[0]
+    log("ComfyUI %s: %s (%s)" % (rel.get("tag_name", ""), a["name"], human(a.get("size") or 0)))
+    return a["name"], a["browser_download_url"], a.get("size") or 0
+
+
+# ----------------------------------------------------------------------------- LM Studio
+def lms_ok(path):
+    return bool(path) and os.path.isfile(path) and run([path, "version"], 60)[0] == 0
+
+
+def lms_near(app_path):
+    """The lms.exe that comes with an LM Studio install (folder or LM Studio.exe)."""
+    folder = os.path.dirname(app_path) if os.path.isfile(app_path) else app_path
+    for rel in (r"resources\app\.webpack\lms.exe", r"resources\app\.webpack\bin\lms.exe", "lms.exe", r"bin\lms.exe"):
+        p = os.path.join(folder, rel)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def find_lmstudio(log=print):
+    """[(label, lms.exe)] of LM Studio installs that answer."""
+    out, seen = [], set()
+    def add(label, p):
+        if p and p.lower() not in seen and lms_ok(p):
+            seen.add(p.lower())
+            out.append((label, p))
+    add("LM Studio command line in your user folder", os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe"))
+    for name, loc, icon in uninstall_entries(r"lm studio"):
+        add("LM Studio (installed program): " + (loc or os.path.dirname(icon)), lms_near(loc or icon))
+    for exe in start_menu_targets(r"lm studio"):
+        add("LM Studio: " + os.path.dirname(exe), lms_near(exe))
+    for d in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LM Studio"),
+              os.path.join(os.environ.get("ProgramFiles", ""), "LM Studio")):
+        add("LM Studio: " + d, lms_near(d))
+    w = shutil.which("lms")
+    if w:
+        add("lms on PATH", w)
+    return out
+
+
+def lms_models(lms):
+    """[(key, vision)] of the models LM Studio has downloaded (language models only)."""
+    code, out = run([lms, "ls", "--json"], 120)
+    if code != 0 or "[" not in out:
+        return []
+    try:
+        items = json.loads(out[out.index("["):])
+    except ValueError:
+        return []
+    res = []
+    for m in items:
+        if isinstance(m, dict) and m.get("type") != "embedding" and m.get("modelKey"):
+            res.append((m["modelKey"], bool(m.get("vision"))))
+    return res
+
+
+# ----------------------------------------------------------------------------- Python libraries and ffmpeg
+CORE_MODULES = {"PIL": "pillow", "numpy": "numpy", "ddgs": "ddgs"}
+AUDIO_MODULES = {"torch": "torch", "transformers": "transformers", "faster_whisper": "faster-whisper", "av": "av"}
+
+
+def missing_modules(mods):
+    """Which of these the program's Python cannot import yet (checked in a fresh process, so new .pth files count)."""
+    code = "import importlib.util as u, json; print(json.dumps([m for m in %r if u.find_spec(m) is None]))" % list(mods)
+    rc, out = run([VENV_PY if os.path.isfile(VENV_PY) else sys.executable, "-c", code], 120)
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return list(mods)
+
+
+def site_packages_of(python):
+    rc, out = run([python, "-c", "import sys, site, json; print(json.dumps([sys.version_info[:2], "
+                   "[p for p in sys.path if p.endswith('site-packages')]]))"], 60)
+    try:
+        ver, paths = json.loads(out.strip().splitlines()[-1])
+        return tuple(ver), paths
+    except (ValueError, IndexError):
+        return None, []
+
+
+def ffmpeg_candidates(extra_pythons=()):
+    out = []
+    w = shutil.which("ffmpeg")
+    if w:
+        out.append(w)
+    local = os.path.join(HERE, "tools", "ffmpeg", "ffmpeg.exe")
+    if os.path.isfile(local):
+        out.append(local)
+    # imageio-ffmpeg (often installed with ComfyUI) carries its own ffmpeg.exe
+    for py in extra_pythons:
+        ver, paths = site_packages_of(py)
+        for sp in paths:
+            d = os.path.join(sp, "imageio_ffmpeg", "binaries")
+            if os.path.isdir(d):
+                out += [os.path.join(d, f) for f in os.listdir(d) if f.lower().startswith("ffmpeg") and f.lower().endswith(".exe")]
+    return [p for i, p in enumerate(out) if p not in out[:i]]
+
+
+# ----------------------------------------------------------------------------- the window
+class Pill(tk.Label):
+    def __init__(self, master, text, command, primary=False):
+        super().__init__(master, text=text, bg=WHITE if primary else CARD_HI, fg="#111" if primary else TEXT,
+                         font=(FONT, 10, "bold" if primary else "normal"), padx=14, pady=6, cursor="hand2")
+        self.command, self.primary, self.enabled = command, primary, True
+        self.bind("<Button-1>", lambda e: self.enabled and self.command())
+
+    def set_enabled(self, on):
+        self.enabled = on
+        self.configure(fg=("#111" if self.primary else TEXT) if on else FAINT)
+
+
+class Wizard:
+    def __init__(self, root):
+        self.root = root
+        self.q = queue.Queue()
+        self.busy = False
+        self.waiting = []                  # steps asked for while another one was running
+        self.cancel = threading.Event()
+        self.vendor = None
+        self.comfy = None                  # chosen ComfyUI install (dict)
+        self.lms = None                    # chosen lms.exe
+        self.ffmpeg = None
+        self.old = {}
+        if os.path.isfile(SETTINGS):
+            try:
+                self.old = runpy.run_path(SETTINGS).get("SETTINGS", {})
+            except Exception:
+                self.old = {}
+        root.title("Automated Judge - setup")
+        root.configure(bg=BG)
+        root.geometry("980x900")
+        root.minsize(860, 700)
+        self.build()
+        self.root.after(100, self.pump)
+        self.prefill()
+
+    # ---------------------------------------------------------------- layout
+    def card(self, parent, title, question):
+        c = tk.Frame(parent, bg=CARD, padx=16, pady=12)
+        c.pack(fill="x", pady=(0, 10))
+        top = tk.Frame(c, bg=CARD)
+        top.pack(fill="x")
+        tk.Label(top, text=title, bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).pack(side="left")
+        st = tk.Label(top, text="", bg=CARD, fg=MUTED, font=(FONT, 9, "bold"))
+        st.pack(side="right")
+        tk.Label(c, text=question, bg=CARD, fg=MUTED, font=(FONT, 10), justify="left", anchor="w", wraplength=880).pack(fill="x", pady=(4, 8))
+        row = tk.Frame(c, bg=CARD)
+        row.pack(fill="x")
+        detail = tk.Label(c, text="", bg=CARD, fg=TEXT, font=(FONT, 9), justify="left", anchor="w", wraplength=880)
+        detail.pack(fill="x", pady=(8, 0))
+        return c, row, st, detail
+
+    def build(self):
+        head = tk.Frame(self.root, bg=BG)
+        head.pack(fill="x", padx=20, pady=(16, 6))
+        tk.Label(head, text="Automated Judge setup", bg=BG, fg=TEXT, font=(FONT, 16, "bold")).pack(side="left")
+        tk.Label(self.root, text="Anything already on this computer is used as it is. Only what is missing is downloaded, "
+                 "and only after you say so.", bg=BG, fg=MUTED, font=(FONT, 10), anchor="w").pack(fill="x", padx=20)
+        # the bottom part (progress, log, save button) stays in view; the steps above it scroll
+        bottom = tk.Frame(self.root, bg=BG)
+        bottom.pack(side="bottom", fill="x", padx=20, pady=(0, 14))
+        holder = tk.Frame(self.root, bg=BG)
+        holder.pack(fill="both", expand=True, padx=(20, 8), pady=10)
+        canvas = tk.Canvas(holder, bg=BG, highlightthickness=0)
+        sb = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, bg=BG)
+        win = canvas.create_window(0, 0, window=body, anchor="nw")
+        body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width - 4))
+        self.root.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units")
+                           if str(e.widget).startswith(str(canvas)) else None)
+
+        c, row, self.c_st, self.c_detail = self.card(body, "1. ComfyUI (makes the images and videos)",
+                                                     "Do you already have ComfyUI installed (the Desktop app, the Portable version, or your own install)?")
+        self.c_yes = Pill(row, "Yes - find it", self.comfy_find)
+        self.c_yes.pack(side="left", padx=(0, 6))
+        self.c_browse = Pill(row, "Yes - I'll show you where", self.comfy_browse)
+        self.c_browse.pack(side="left", padx=6)
+        self.c_no = Pill(row, "No - install ComfyUI Portable for me", self.comfy_install)
+        self.c_no.pack(side="left", padx=6)
+        self.c_pick = ttk.Combobox(c, state="readonly", width=110)
+        self.c_pick.bind("<<ComboboxSelected>>", lambda e: self.comfy_choose(self.c_pick.current()))
+        self.c_found = []
+
+        c, row, self.l_st, self.l_detail = self.card(body, "2. LM Studio (runs the judge and the workflow builder)",
+                                                     "Do you already have LM Studio installed?")
+        self.l_yes = Pill(row, "Yes - find it", self.lms_find)
+        self.l_yes.pack(side="left", padx=(0, 6))
+        self.l_browse = Pill(row, "Yes - I'll show you where", self.lms_browse)
+        self.l_browse.pack(side="left", padx=6)
+        self.l_no = Pill(row, "No - install LM Studio for me", self.lms_install)
+        self.l_no.pack(side="left", padx=6)
+        mrow = tk.Frame(c, bg=CARD)
+        mrow.pack(fill="x", pady=(10, 0))
+        tk.Label(mrow, text="Judge model (must see images):", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=0, column=0, sticky="w")
+        self.judge_box = ttk.Combobox(mrow, width=48)
+        self.judge_box.grid(row=0, column=1, padx=6, sticky="w")
+        tk.Label(mrow, text="Builder model (optional, bigger is better):", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.builder_box = ttk.Combobox(mrow, width=48)
+        self.builder_box.grid(row=1, column=1, padx=6, sticky="w", pady=(6, 0))
+        brow = tk.Frame(c, bg=CARD)
+        brow.pack(fill="x", pady=(8, 0))
+        self.get_model = Pill(brow, "Download a vision model for the judge", self.lms_get_model)
+        self.get_model.pack(side="left")
+        self.model_term = tk.Entry(brow, width=28, bg=CARD_HI, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
+        self.model_term.insert(0, SUGGESTED_VISION)
+        self.model_term.pack(side="left", padx=8, ipady=4)
+        Pill(brow, "Refresh the model list", self.lms_refresh_models).pack(side="left", padx=6)
+
+        c, row, self.p_st, self.p_detail = self.card(body, "3. Python libraries and ffmpeg",
+                                                     "Libraries your Python (or ComfyUI's Python) already has are used; only missing ones are installed.")
+        self.audio_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(row, text="Let the judge hear the sound of videos (PyTorch and speech/sound recognition: about 3 GB, "
+                       "less if already installed)", variable=self.audio_var, bg=CARD, fg=TEXT, selectcolor=CARD_HI,
+                       activebackground=CARD, activeforeground=TEXT, font=(FONT, 9)).pack(side="left")
+        row2 = tk.Frame(c, bg=CARD)
+        row2.pack(fill="x", pady=(8, 0))
+        self.p_check = Pill(row2, "Check what is missing", self.libs_check)
+        self.p_check.pack(side="left")
+        self.p_install = Pill(row2, "Install what is missing", self.libs_install)
+        self.p_install.pack(side="left", padx=6)
+
+        frow = tk.Frame(bottom, bg=BG)
+        frow.pack(fill="x", pady=(0, 8))
+        self.shortcut_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(frow, text="Put an 'Automated Judge' shortcut on the desktop", variable=self.shortcut_var, bg=BG, fg=TEXT,
+                       selectcolor=CARD_HI, activebackground=BG, activeforeground=TEXT, font=(FONT, 9)).pack(side="left")
+        self.f_st = tk.Label(frow, text="", bg=BG, fg=MUTED, font=(FONT, 9, "bold"))
+        self.f_st.pack(side="left", padx=12)
+        self.finish_btn = Pill(frow, "Save settings and open Automated Judge", self.finish, primary=True)
+        self.finish_btn.pack(side="right")
+        prow = tk.Frame(bottom, bg=BG)
+        prow.pack(fill="x")
+        self.stage = tk.Label(prow, text="Ready", bg=BG, fg=TEXT, font=(FONT, 10, "bold"))
+        self.stage.pack(side="left")
+        self.cancel_btn = Pill(prow, "Cancel", self.do_cancel)
+        self.bar = ttk.Progressbar(bottom, maximum=1000)
+        self.bar.pack(fill="x", pady=(4, 6))
+        self.log = tk.Text(bottom, height=7, bg=PANEL, fg=MUTED, insertbackground=TEXT, relief="flat", font=("Consolas", 9),
+                           wrap="word", highlightthickness=0)
+        self.log.pack(fill="both", expand=True)
+
+    # ---------------------------------------------------------------- threading / ui queue
+    def ui(self, fn, *a):
+        self.q.put((fn, a))
+
+    def pump(self):
+        try:
+            while True:
+                fn, a = self.q.get_nowait()
+                fn(*a)
+        except queue.Empty:
+            pass
+        self.root.after(80, self.pump)
+
+    def say(self, text):
+        self.ui(self._say, text)
+
+    def _say(self, text):
+        self.log.insert("end", text.rstrip() + "\n")
+        self.log.see("end")
+
+    def progress(self, got, total, what=""):
+        self.ui(self._progress, got, total, what)
+
+    def _progress(self, got, total, what):
+        self.bar["value"] = int(1000 * got / total) if total else 0
+        if what:
+            self.stage.configure(text="%s: %s%s" % (what, human(got), (" of " + human(total)) if total else ""))
+
+    def task(self, title, fn):
+        """Run fn in the background (one at a time)."""
+        if self.busy:                      # one step at a time: this one starts when the current one ends
+            self.waiting.append((title, fn))
+            return
+        self.busy = True
+        self.cancel.clear()
+        self.stage.configure(text=title)
+        self.cancel_btn.pack(side="right")
+        self.bar["value"] = 0
+        def go():
+            try:
+                fn()
+            except Exception as e:
+                self.say("PROBLEM: %s" % e)
+                self.ui(lambda msg=str(e): messagebox.showerror("Setup", "%s\n\n%s" % (title, msg)))
+            finally:
+                self.ui(self._done)
+        threading.Thread(target=go, daemon=True).start()
+
+    def _done(self):
+        self.busy = False
+        self.cancel_btn.pack_forget()
+        self.stage.configure(text="Ready")
+        if self.waiting:
+            self.task(*self.waiting.pop(0))
+
+    def do_cancel(self):
+        self.cancel.set()
+        self.say("Cancelling...")
+
+    def ask_folder(self, title, default):
+        return filedialog.askdirectory(title=title, initialdir=default, mustexist=False) or None
+
+    def status(self, label, ok, text):
+        label.configure(text=("OK  " if ok else "") + text, fg=GOOD if ok else WARN)
+
+    # ---------------------------------------------------------------- what is set already
+    def prefill(self):
+        launch = self.old.get("comfyui_launch")
+        if launch and not str(launch).startswith(r"C:\path\to"):
+            if isinstance(launch, list):
+                where = next((x for x in launch if str(x).lower().endswith("main.py")), launch[0])
+            else:
+                where = str(launch).strip('"')
+            c = comfy_from_path(where) if where and os.path.exists(where) else None
+            if c:
+                c["url"] = self.old.get("comfy_base_url") or c.get("url")
+                if isinstance(launch, list):
+                    c["launch"] = launch
+                self.comfy_choose_item(c, note="(from your current settings)")
+        lms = self.old.get("lms_bin")
+        p = lms[0] if isinstance(lms, list) and lms else lms
+        if p and os.path.isfile(str(p)):
+            self.lms_choose(str(p), note="(from your current settings)")
+        for box, key in ((self.judge_box, "judge_model"), (self.builder_box, "builder_model")):
+            if self.old.get(key):
+                box.set(self.old[key])
+        if self.old.get("judge_audio") is False:
+            self.audio_var.set(False)
+
+    # ---------------------------------------------------------------- ComfyUI
+    def comfy_find(self):
+        def work():
+            found = find_comfy(self.say)
+            self.ui(self._comfy_found, found)
+        self.task("Looking for ComfyUI", work)
+
+    def _comfy_found(self, found):
+        found = [c for c in found if c.get("launch")]
+        self.c_found = found
+        if not found:
+            self.say("No ComfyUI install was found.")
+            if messagebox.askyesno("ComfyUI", "No ComfyUI install was found on this computer.\n\nShow where it is now?"):
+                self.comfy_browse()
+            return
+        self.say("Found %d ComfyUI install(s)." % len(found))
+        self.c_pick["values"] = [c["label"] for c in found]
+        self.c_pick.pack(fill="x", pady=(8, 0), before=self.c_detail)
+        self.c_pick.current(0)
+        self.comfy_choose(0)
+
+    def comfy_choose(self, i):
+        if 0 <= i < len(self.c_found):
+            self.comfy_choose_item(self.c_found[i])
+
+    def comfy_choose_item(self, c, note=""):
+        self.comfy = c
+        self.status(self.c_st, True, {"desktop": "ComfyUI Desktop", "portable": "ComfyUI Portable", "manual": "ComfyUI"}.get(c["kind"], "ComfyUI"))
+        self.c_detail.configure(text="Using: %s %s\nAddress: %s" % (c["label"], note, c.get("url")))
+
+    def comfy_browse(self):
+        path = filedialog.askopenfilename(title="Pick ComfyUI: the Desktop app's .exe, the Portable's run_nvidia_gpu.bat, or main.py",
+                                          filetypes=[("ComfyUI", "*.exe *.bat *.py"), ("All files", "*.*")])
+        if not path:
+            path = filedialog.askdirectory(title="...or pick the ComfyUI folder")
+        if not path:
+            return
+        c = comfy_from_path(path)
+        if not c or not c.get("launch"):
+            messagebox.showwarning("ComfyUI", "That does not look like a ComfyUI install%s." % (
+                " (its Python environment, venv, was not found next to it)" if c else ""))
+            return
+        self.comfy_choose_item(c)
+
+    def comfy_install(self):
+        if self.comfy and not messagebox.askyesno("ComfyUI", "ComfyUI is already set:\n%s\n\nInstall a new ComfyUI Portable anyway?" % self.comfy["label"]):
+            return
+        def work():
+            vendor = self.vendor or gpu_vendor()
+            self.vendor = vendor
+            self.say("Graphics card: %s" % (vendor or "unknown"))
+            name, url, size = comfy_portable_asset(vendor, self.say)
+            self.ui(self._comfy_install_ask, name, url, size)
+        self.task("Finding the latest ComfyUI Portable", work)
+
+    def _comfy_install_ask(self, name, url, size):
+        folder = self.ask_folder("Folder to install ComfyUI Portable into (a 'ComfyUI_windows_portable' folder is made inside)",
+                                 os.path.splitdrive(HERE)[0] + "\\")
+        if not folder:
+            return
+        need = size * 2.2
+        free = shutil.disk_usage(folder if os.path.isdir(folder) else os.path.splitdrive(folder)[0] + "\\").free
+        if free < need and not messagebox.askyesno("ComfyUI", "That drive has %s free; ComfyUI needs about %s while installing "
+                                                   "(plus room for models). Continue?" % (human(free), human(need))):
+            return
+        if not messagebox.askyesno("ComfyUI", "Download %s (%s) from github.com/comfyanonymous/ComfyUI and unpack it into\n%s ?"
+                                   % (name, human(size), folder)):
+            return
+        def work():
+            os.makedirs(folder, exist_ok=True)
+            tmp = tempfile.mkdtemp(prefix="judge_setup_")
+            try:
+                seven = os.path.join(tmp, "7zr.exe")
+                self.say("Downloading the 7-Zip unpacker (7zr.exe, from 7-zip.org)...")
+                download(SEVEN_ZIP, seven, cancel=self.cancel)
+                arch = os.path.join(tmp, name)
+                self.say("Downloading %s ..." % name)
+                download(url, arch, lambda g, t: self.progress(g, t, "Downloading ComfyUI"), self.cancel)
+                self.say("Unpacking into %s (a few minutes)..." % folder)
+                self.ui(lambda: self.stage.configure(text="Unpacking ComfyUI..."))
+                code, out = run([seven, "x", arch, "-o" + folder, "-y"], timeout=3600)
+                if code != 0:
+                    raise RuntimeError("unpacking failed: %s" % out[-500:])
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            root = next((os.path.join(folder, d) for d in os.listdir(folder)
+                         if os.path.isfile(os.path.join(folder, d, "ComfyUI", "main.py"))), folder)
+            c = comfy_from_path(root)
+            if not c:
+                raise RuntimeError("ComfyUI was unpacked, but its main.py was not found in %s" % folder)
+            self.say("ComfyUI Portable is installed in %s" % root)
+            self.ui(self.comfy_choose_item, c, "(just installed)")
+        self.task("Installing ComfyUI Portable", work)
+
+    # ---------------------------------------------------------------- LM Studio
+    def lms_find(self):
+        def work():
+            found = find_lmstudio(self.say)
+            self.ui(self._lms_found, found)
+        self.task("Looking for LM Studio", work)
+
+    def _lms_found(self, found):
+        if not found:
+            self.say("LM Studio was not found.")
+            if messagebox.askyesno("LM Studio", "LM Studio was not found on this computer.\n\nShow where it is now?"):
+                self.lms_browse()
+            return
+        self.say("Found LM Studio: %s" % found[0][1])
+        self.lms_choose(found[0][1])
+
+    def lms_choose(self, path, note=""):
+        self.lms = path
+        self.status(self.l_st, True, "LM Studio")
+        self.l_detail.configure(text="Using: %s %s" % (path, note))
+        self.lms_refresh_models()
+
+    def lms_browse(self):
+        path = filedialog.askopenfilename(title="Pick 'LM Studio.exe' (or lms.exe)", filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
+        if not path:
+            path = filedialog.askdirectory(title="...or pick the LM Studio folder")
+        if not path:
+            return
+        cand = path if path.lower().endswith("lms.exe") else lms_near(path)
+        if not cand:
+            home = os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe")
+            cand = home if os.path.isfile(home) else None
+        if not lms_ok(cand):
+            messagebox.showwarning("LM Studio", "LM Studio's command line (lms.exe) was not found there or does not answer.\n"
+                                   "Open LM Studio once, then try again.")
+            return
+        self.lms_choose(cand)
+
+    def lms_install(self):
+        if self.lms and not messagebox.askyesno("LM Studio", "LM Studio is already set:\n%s\n\nInstall it again anyway?" % self.lms):
+            return
+        folder = self.ask_folder("Folder to install LM Studio into", os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"))
+        if not folder:
+            return
+        folder = folder if os.path.basename(folder).lower() == "lm studio" else os.path.join(folder, "LM Studio")
+        if not messagebox.askyesno("LM Studio", "Download the LM Studio installer from lmstudio.ai (about 500 MB) and install it into\n%s ?\n\n"
+                                   "By installing it you accept LM Studio's terms of use (lmstudio.ai)." % folder):
+            return
+        def work():
+            tmp = tempfile.mkdtemp(prefix="judge_setup_")
+            try:
+                inst = os.path.join(tmp, "LM-Studio-Setup.exe")
+                self.say("Downloading LM Studio...")
+                download(LMSTUDIO_INSTALLER, inst, lambda g, t: self.progress(g, t, "Downloading LM Studio"), self.cancel)
+                self.say("Installing LM Studio into %s ..." % folder)
+                self.ui(lambda: self.stage.configure(text="Installing LM Studio..."))
+                subprocess.run([inst, "/S", "/D=" + folder], timeout=1800)     # /D must be last and unquoted (NSIS)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            lms = lms_near(folder)
+            if lms:
+                self.say("Setting up LM Studio's command line (lms bootstrap)...")
+                code, out = run([lms, "bootstrap"], 300)
+                self.say(out.strip()[-400:])
+            home = os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe")
+            for cand in (home, lms):
+                if lms_ok(cand):
+                    self.ui(self.lms_choose, cand, "(just installed)")
+                    return
+            self.say("LM Studio is installed, but its command line does not answer yet. Open LM Studio once, close it, "
+                     "then press 'Yes - find it'.")
+            app = os.path.join(folder, "LM Studio.exe")
+            if os.path.isfile(app):
+                subprocess.Popen([app])
+        self.task("Installing LM Studio", work)
+
+    def lms_refresh_models(self):
+        if not self.lms:
+            return
+        lms = self.lms
+        def work():
+            models = lms_models(lms)
+            self.ui(self._lms_models, models)
+        self.task("Reading LM Studio's models", work)
+
+    def _lms_models(self, models):
+        vision = [k for k, v in models if v]
+        allm = [k for k, v in models]
+        self.judge_box["values"] = vision
+        self.builder_box["values"] = ["(same as the judge)"] + allm
+        if vision and self.judge_box.get() not in vision:
+            self.judge_box.set(vision[0])
+        if not self.builder_box.get():
+            self.builder_box.set("(same as the judge)")
+        if vision:
+            self.say("LM Studio has %d model(s), %d can see images: %s" % (len(allm), len(vision), ", ".join(vision)))
+        else:
+            self.say("LM Studio has no model that can see images. The judge needs one: press 'Download a vision model'.")
+            self.status(self.l_st, False, "needs a vision model")
+
+    def lms_get_model(self):
+        if not self.lms:
+            messagebox.showinfo("LM Studio", "Set up LM Studio first.")
+            return
+        term = self.model_term.get().strip()
+        if not term or not messagebox.askyesno("LM Studio", "Download the model '%s' with LM Studio (usually 5-10 GB)?" % term):
+            return
+        lms = self.lms
+        def work():
+            self.say("lms get %s ..." % term)
+            p = subprocess.Popen([lms, "get", term, "--yes"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+            for line in p.stdout:
+                if self.cancel.is_set():
+                    p.kill()
+                    break
+                line = line.strip()
+                if line and not re.search(r"^\W*\d+(\.\d+)?%", line):
+                    self.say(line[:300])
+                m = re.search(r"(\d+(?:\.\d+)?)%", line)
+                if m:
+                    self.progress(float(m.group(1)) * 10, 1000, "Downloading %s" % term)
+            p.wait()
+            if p.returncode != 0:
+                self.say("That did not work. You can also download a model that can see images in LM Studio itself "
+                         "(Discover tab, search 'vision'), then press 'Refresh the model list'.")
+            models = lms_models(lms)
+            self.ui(self._lms_models, models)
+        self.task("Downloading a model for the judge", work)
+
+    # ---------------------------------------------------------------- libraries
+    def comfy_python(self):
+        c = self.comfy or {}
+        if c.get("python") and os.path.isfile(c["python"]):
+            return c["python"]
+        if c.get("kind") == "desktop":
+            p = os.path.join(os.path.expanduser("~"), "Documents", "ComfyUI", ".venv", "Scripts", "python.exe")
+            if os.path.isfile(p):
+                return p
+        return None
+
+    def libs_check(self):
+        audio = self.audio_var.get()          # read here: tkinter values cannot be read from the helper thread
+        def work():
+            mods = dict(CORE_MODULES, **(AUDIO_MODULES if audio else {}))
+            miss = missing_modules(mods)
+            self.say("Already available: %s" % (", ".join(m for m in mods if m not in miss) or "none"))
+            self.say("Missing: %s" % (", ".join(mods[m] for m in miss) or "nothing"))
+            self.ui(lambda: self.status(self.p_st, not miss, "libraries ready" if not miss else "%d to install" % len(miss)))
+        self.task("Checking Python libraries", work)
+
+    def link_comfy_libs(self):
+        """Let the program use libraries from ComfyUI's own Python (same Python version only); they come last, so the
+        program's own copies win. Kept only if the result imports cleanly."""
+        py = self.comfy_python()
+        if not py:
+            return False
+        ver, paths = site_packages_of(py)
+        mine, _ = site_packages_of(VENV_PY)
+        if not ver or ver != mine or not paths:
+            self.say("ComfyUI's Python is version %s and this program's is %s, so its libraries cannot be shared." % (
+                ".".join(map(str, ver or ())), ".".join(map(str, mine or ()))))
+            return False
+        venv_sp = [p for p in site_packages_of(VENV_PY)[1] if os.path.abspath(p).lower().startswith(os.path.join(HERE, "venv").lower())]
+        if not venv_sp:
+            return False
+        pth = os.path.join(venv_sp[0], "zz_comfyui_libraries.pth")
+        with open(pth, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(paths) + "\n")
+        rc, out = run([VENV_PY, "-c", "import torch, numpy; print(torch.__version__)"], 300)
+        if rc != 0:
+            os.remove(pth)
+            self.say("ComfyUI's libraries do not load together with this program's, so they are not shared.")
+            return False
+        self.say("Using the libraries ComfyUI already has (PyTorch %s) - no need to download them again." % out.strip().splitlines()[-1])
+        return True
+
+    def libs_install(self):
+        audio = self.audio_var.get()
+        def pip(args, what):
+            self.say("pip install %s" % " ".join(args))
+            p = subprocess.Popen([VENV_PY, "-m", "pip", "install", "--disable-pip-version-check"] + args, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+            for line in p.stdout:
+                if self.cancel.is_set():
+                    p.kill()
+                    raise RuntimeError("cancelled")
+                line = line.rstrip()
+                if line and not line.startswith("  ") and "Requirement already satisfied" not in line:
+                    self.say(line[:200])
+                    self.ui(lambda l=line: self.stage.configure(text=what + ": " + l[:90]))
+            if p.wait() != 0:
+                raise RuntimeError("pip could not install %s" % what)
+
+        def work():
+            mods = dict(CORE_MODULES, **(AUDIO_MODULES if audio else {}))
+            miss = missing_modules(mods)
+            if audio and "torch" in miss and self.link_comfy_libs():
+                miss = missing_modules(mods)
+            if not miss:
+                self.say("Every library is already installed - nothing to download.")
+            core = [CORE_MODULES[m] for m in miss if m in CORE_MODULES]
+            if core:
+                pip(core, "Installing libraries")
+            if audio and "torch" in miss:
+                vendor = self.vendor or gpu_vendor()
+                self.vendor = vendor
+                if vendor == "nvidia":
+                    for tag in TORCH_INDEXES:
+                        try:
+                            pip(["torch", "--index-url", "https://download.pytorch.org/whl/" + tag], "Installing PyTorch (%s)" % tag)
+                            break
+                        except RuntimeError as e:
+                            if "cancelled" in str(e):
+                                raise
+                            self.say("PyTorch %s did not install, trying the next one..." % tag)
+                    else:
+                        raise RuntimeError("PyTorch could not be installed")
+                else:
+                    pip(["torch"], "Installing PyTorch")
+            rest = [AUDIO_MODULES[m] for m in miss if m in AUDIO_MODULES and m != "torch"] if audio else []
+            if rest:
+                pip(rest, "Installing sound recognition")
+            if audio:
+                done = os.path.isdir(os.path.join(HERE, "audio_models")) and os.listdir(os.path.join(HERE, "audio_models"))
+                if not done:
+                    self.say("Downloading the sound-recognition models (about 1 GB, once)...")
+                    self.ui(lambda: self.stage.configure(text="Downloading the sound-recognition models..."))
+                    settings = SETTINGS
+                    if not os.path.isfile(settings):          # not saved yet: an empty one, so the script does not stop to make one
+                        settings = os.path.join(tempfile.gettempdir(), "judge_setup_settings.py")
+                        with open(settings, "w", encoding="utf-8") as fh:
+                            fh.write("SETTINGS = {}\n")
+                    rc, out = run([VENV_PY, os.path.join(HERE, "comfy_judge_loop.py"), "--setup-audio", "--settings", settings],
+                                  3600, cwd=HERE)
+                    self.say(out.strip()[-500:])
+            left = missing_modules(mods)
+            self.ui(lambda: self.status(self.p_st, not left, "libraries ready" if not left else "still missing: " + ", ".join(left)))
+            self.find_ffmpeg()
+        self.task("Installing Python libraries", work)
+
+    def find_ffmpeg(self):
+        extra = [p for p in (self.comfy_python(), VENV_PY) if p]
+        c = ffmpeg_candidates(extra)
+        if c:
+            self.ffmpeg = c[0]
+            self.say("ffmpeg (needed to look at videos): %s" % c[0])
+            self.ui(lambda: self.p_detail.configure(text="ffmpeg: %s" % c[0]))
+            return
+        self.ui(self._ffmpeg_ask)
+
+    def _ffmpeg_ask(self):
+        if not messagebox.askyesno("ffmpeg", "ffmpeg (used to look at videos) is not on this computer.\n\n"
+                                   "Download it from gyan.dev (about 100 MB) into this program's 'tools' folder?"):
+            self.p_detail.configure(text="ffmpeg: not installed - videos cannot be judged until it is")
+            return
+        def work():
+            tmp = tempfile.mkdtemp(prefix="judge_setup_")
+            try:
+                z = os.path.join(tmp, "ffmpeg.zip")
+                download(FFMPEG_ZIP, z, lambda g, t: self.progress(g, t, "Downloading ffmpeg"), self.cancel)
+                dest = os.path.join(HERE, "tools", "ffmpeg")
+                os.makedirs(dest, exist_ok=True)
+                with zipfile.ZipFile(z) as zf:
+                    for n in zf.namelist():
+                        if n.lower().endswith("/bin/ffmpeg.exe"):
+                            with zf.open(n) as src, open(os.path.join(dest, "ffmpeg.exe"), "wb") as out:
+                                shutil.copyfileobj(src, out)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            self.find_ffmpeg()
+        self.task("Installing ffmpeg", work)
+
+    # ---------------------------------------------------------------- finish
+    def finish(self):
+        problems = []
+        if not self.comfy:
+            problems.append("ComfyUI is not set (step 1)")
+        if not self.lms:
+            problems.append("LM Studio is not set (step 2)")
+        judge = self.judge_box.get().strip()
+        if not judge:
+            problems.append("no judge model is chosen (step 2)")
+        if problems and not messagebox.askyesno("Setup", "Not finished yet:\n- " + "\n- ".join(problems) + "\n\nSave the settings anyway?"):
+            return
+        builder = self.builder_box.get().strip()
+        values = dict(self.old)
+        if self.comfy:
+            values["comfyui_launch"] = self.comfy["launch"]
+            values["comfy_base_url"] = self.comfy.get("url") or "http://127.0.0.1:8188"
+        if self.lms:
+            values["lms_bin"] = [self.lms]
+        if judge:
+            values["judge_model"] = judge
+        values["builder_model"] = "" if builder.startswith("(same") else builder
+        if self.ffmpeg:
+            values["ffmpeg_bin"] = self.ffmpeg
+        values["judge_audio"] = bool(self.audio_var.get()) and not missing_modules(AUDIO_MODULES)
+        values.setdefault("workflow_mode", "build")
+        try:
+            import comfy_judge_loop as judge_mod
+            if os.path.isfile(SETTINGS):
+                os.replace(SETTINGS, SETTINGS + ".bak")
+            judge_mod.write_settings(SETTINGS, values)
+        except Exception as e:
+            messagebox.showerror("Setup", "Could not save the settings: %s" % e)
+            return
+        self.say("Settings saved to %s" % SETTINGS)
+        if self.shortcut_var.get():
+            self.make_shortcut()
+        self.status(self.f_st, True, "saved")
+        gui = os.path.join(HERE, "comfy_judge_gui.py")
+        pyw = os.path.join(HERE, "venv", "Scripts", "pythonw.exe")
+        if os.path.isfile(gui) and messagebox.askyesno("Setup", "Setup is finished. Open Automated Judge now?"):
+            subprocess.Popen([pyw if os.path.isfile(pyw) else VENV_PY, gui], cwd=HERE)
+            self.root.destroy()
+
+    def make_shortcut(self):
+        desk = os.path.join(os.path.expanduser("~"), "Desktop", "Automated Judge.lnk")
+        target = os.path.join(HERE, "Run_Judge_GUI.bat")
+        ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%s'); $s.TargetPath = '%s'; $s.WorkingDirectory = '%s'; "
+              "$s.WindowStyle = 7; $s.Save()" % (desk.replace("'", "''"), target.replace("'", "''"), HERE.replace("'", "''")))
+        code, out = run(["powershell", "-NoProfile", "-Command", ps], 60)
+        self.say("Desktop shortcut made." if code == 0 else "Could not make the desktop shortcut: %s" % out[:200])
+
+
+def main():
+    root = tk.Tk()
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    style.configure("TCombobox", fieldbackground=CARD_HI, background=CARD_HI, foreground=TEXT, arrowcolor=TEXT)
+    style.configure("Horizontal.TProgressbar", troughcolor=PANEL, background=WHITE, thickness=4, borderwidth=0)
+    Wizard(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

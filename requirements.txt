@@ -1,0 +1,4 @@
+# Needed to run Automated Judge (the setup installs only the ones your Python does not already have)
+pillow
+numpy
+ddgs
