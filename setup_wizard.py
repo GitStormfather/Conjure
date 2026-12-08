@@ -996,6 +996,11 @@ class Wizard:
 
 def main():
     root = tk.Tk()
+    try:
+        import tk_editing                      # Ctrl+Backspace, Ctrl+Z and the other usual text shortcuts
+        tk_editing.install(root)
+    except ImportError:
+        pass
     style = ttk.Style(root)
     try:
         style.theme_use("clam")

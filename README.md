@@ -68,7 +68,7 @@ in the program) to change any of it.
 
 Double-click **`Conjure.bat`** (or the desktop shortcut the setup made).
 
-- Type what you want, choose **Image** or **Video**, and press **Make** (or Ctrl+Enter).
+- Type what you want, choose **Image** or **Video**, and press **Make** (or Enter; Shift+Enter starts a new line).
 - Results appear as they are made. Click one to see it, **Why this score**, and the prompt the model got.
 - **+ Picture** adds a picture of your own. With **Image** chosen it is edited as you describe; with **Video** the
   video starts from it.
@@ -119,6 +119,7 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
 | `comfy_tags.py` | turns plain words into real Danbooru tags for anime models |
 | `comfy_feedback.py` | your corrections of the judge's scores |
+| `tk_editing.py` | the usual text-box shortcuts (Ctrl+Backspace, Ctrl+Z, Ctrl+A ...) |
 | `requirements*.txt` | the Python libraries it uses |
 
 ## License

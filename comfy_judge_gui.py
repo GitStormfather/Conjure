@@ -7,6 +7,7 @@ import json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time, u
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+import tk_editing                                # Ctrl+Backspace, Ctrl+Z and the other usual text shortcuts
 import comfy_feedback                             # your corrections of the judge's scores (standard library only)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -177,7 +178,7 @@ class ThinBar(tk.Canvas):
 def dark_text(master, **kw):
     t = tk.Text(master, bg=CARD, fg=TEXT, insertbackground=TEXT, relief="flat", highlightthickness=0,
                 selectbackground="#3a3a44", wrap="word", font=(FONT, 10), **kw)
-    return t
+    return tk_editing.make_undoable(t)
 
 
 # ---------------------------------------------------------------------------------------------- downloads
@@ -528,11 +529,16 @@ class App:
         text = self.state.get("prompt", "")
         if text:
             self.prompt.insert("1.0", text)
+            self.prompt.edit_reset()                # the restored prompt is the starting point, not an undoable edit
         else:
             self._show_placeholder()
         self.prompt.bind("<FocusIn>", self._hide_placeholder)
         self.prompt.bind("<FocusOut>", lambda e: self._show_placeholder() if not self.prompt_text() else None)
         self.prompt.bind("<Control-Return>", lambda e: (self.make_or_stop(), "break")[1])
+        # Enter makes (never stops a run, so a stray Enter can't end one); Shift+Enter starts a new line
+        for k in ("<Return>", "<KP_Enter>"):
+            self.prompt.bind(k, lambda e: (self.start(), "break")[1])
+        self.prompt.bind("<Shift-Return>", lambda e: None)          # falls through to Tk's normal newline
 
         bar = tk.Frame(box, bg=PANEL)
         bar.pack(fill="x", padx=10, pady=(0, 10))
@@ -597,11 +603,13 @@ class App:
         if not self.prompt.get("1.0", "end").strip():
             self.prompt.insert("1.0", self.placeholder)
             self.prompt.configure(fg=FAINT)
+            self.prompt.edit_reset()                # Ctrl+Z must never bring the grey hint back as text
 
     def _hide_placeholder(self, _=None):
         if self.prompt.cget("fg") == FAINT:
             self.prompt.delete("1.0", "end")
             self.prompt.configure(fg=TEXT)
+            self.prompt.edit_reset()
 
     def prompt_text(self):
         t = self.prompt.get("1.0", "end").strip()
@@ -609,8 +617,10 @@ class App:
 
     def set_prompt(self, text):
         self._hide_placeholder()
+        self.prompt.edit_separator()                # replacing the text is one step Ctrl+Z can take back
         self.prompt.delete("1.0", "end")
         self.prompt.insert("1.0", text)
+        self.prompt.edit_separator()
         self.prompt.configure(fg=TEXT)
 
     # ---------------------------------------------------------------- gallery
@@ -1554,6 +1564,7 @@ def main():
     except Exception:
         pass
     root = tk.Tk()
+    tk_editing.install(root)
     App(root)
     root.mainloop()
 
