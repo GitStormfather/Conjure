@@ -10,7 +10,9 @@ Everything runs on your own computer. Nothing is uploaded anywhere.
 
 - **Images and videos.** Choose Image or Video; for videos, choose the length. Pick a shape (1:1, 16:9, 9:16, 4:3, 3:4) or leave it on Auto.
 - **Builds the workflow for you.** It looks at the models installed in ComfyUI, starts from ComfyUI's own example workflows,
-  and writes the prompt in the syntax the chosen model expects. You do not need any saved workflows of your own.
+  and writes the prompt in the syntax the chosen model expects. It looks that syntax up on the web for each model (or
+  its model family) and checks the guide is about the right kind of model, so you do not need to know it yourself.
+  You do not need any saved workflows of your own.
 - **A judge that explains itself.** Every result gets a score, and *Why this score* shows how it was worked out:
   how well it matches the request, picture quality flaws, and (for videos with sound) what the sound check heard.
 - **Edit pictures, or bring them to life.** Any picture (one it made, or one of yours) can be edited, or be the first
@@ -84,7 +86,8 @@ every setting is explained at the top of `comfy_judge_loop.py`.
 Images, videos, prompts and the judge all stay on your computer. The program connects to the internet only to:
 
 - download things you agreed to (Python, ComfyUI, LM Studio, models, ffmpeg, libraries);
-- look up how to prompt a model it does not know yet (a web search). Set `"research_syntax": "never"` in the settings to turn this off.
+- look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`).
+  Set `"research_syntax": "never"` in the settings to stay fully offline.
 
 ## Files
 
