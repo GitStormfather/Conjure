@@ -96,7 +96,9 @@ def lookup(path, log=print, refresh=False):
                  "base_model": v.get("baseModel"), "trained_words": v.get("trainedWords") or [], "prompts": [],
                  "fetched": time.time()}
         url = "%s/images?%s" % (API, urllib.parse.urlencode({"modelVersionId": entry["version_id"], "sort": "Most Reactions",
-                                                            "period": "AllTime", "browsingLevel": 1, "withMeta": "true", "limit": 100}))
+                                                            "period": "AllTime", "browsingLevel": 31, "withMeta": "true", "limit": 100}))
+        # every rating ("X" = up to and including X): Civitai shows only safe-rated pictures unless asked, which would
+        # leave many models with few or no prompts to learn from
         seen = set()
         for _ in range(3):                                   # up to 300 images, until enough prompts are found
             data = _get(url)
