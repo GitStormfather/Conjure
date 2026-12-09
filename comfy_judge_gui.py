@@ -1880,7 +1880,18 @@ def main():
         windll.shcore.SetProcessDpiAwareness(1)      # sharp text on scaled screens (must come before the window)
     except Exception:
         pass
+    try:
+        # its own taskbar identity: without it Windows groups the window under pythonw.exe and shows Python's icon
+        from ctypes import windll
+        windll.shell32.SetCurrentProcessExplicitAppUserModelID("Conjure.App")
+    except Exception:
+        pass
     root = tk.Tk()
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        root.iconbitmap(default=os.path.join(here, "conjure.ico"))     # title bar and taskbar, every Conjure window
+    except Exception:
+        pass
     tk_editing.install(root)
     App(root)
     root.mainloop()
