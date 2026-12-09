@@ -73,6 +73,12 @@ No account, no upload, no credits: everything runs on your own computer, with th
 - **Checks each part of your request.** Besides an overall score, the judge splits your request into its separate
   parts and checks each one by looking, with a second look before accepting any; a result missing a part cannot score
   above 7 (above 8.5 if a part is only partly there). `"check_each": False` turns this off.
+- **Steadier scores.** A small judge model can score the same picture 7 one time and 10 the next, so a result that
+  would count (a pass, a new best, or a test of a change) is looked at again, a third time when the two looks differ
+  by more than a point, and the middle score counts (`"confirm_pass"`).
+- **Tests every change it makes to the workflow.** After the builder changes the graph (adds a stage, a LoRA, a better
+  version of the model), the next round remakes the best result so far with the same seed and prompt. If that scores
+  no higher, the change is undone and the builder is told not to repeat it (`"trial_changes": False` turns this off).
 - **Tells you when it needs you.** A Windows notification appears when a model needs downloading, when a model that may
   help is found, when a run finishes (with its plan, if it fell short) and when a run ends with a problem
   (`"notify": False` in the settings turns them off).

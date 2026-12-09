@@ -100,7 +100,8 @@ CFG = {
     "batch_size":       4,      # images per round (different seeds)
     "max_rounds":       3,      # hard cap on rounds
     "pass_threshold":   8.0,    # score out of 10 that counts as a match
-    "confirm_pass":     True,   # a result that would pass is judged a second time, and the lower score counts
+    "confirm_pass":     True,   # a result that would count (a pass, a new best, a same-seed test) is looked at again - a third time when the two looks differ by more than a point - and the middle score counts
+    "trial_changes":    True,   # after the builder changes the graph, the next round remakes the best result's seed and prompt with it; a change that scores worse is undone
     "gen_timeout_s":    900,    # per-image generation timeout (first gen loads the model)
 
     # --- Settings tuning: the judge decides what to change --------------------
@@ -2430,6 +2431,27 @@ def check_request(media, goal, v):
         v["score"] = cap
 
 
+def steady_score(c, goal, judge=None):
+    """Look at a judged result again (a small judge can score the same picture 7 and 10): a second look, a third when
+    the two differ by more than a point; the middle score counts (the lower of two that agree). The verdict that goes
+    with that score replaces c's. Returns the scores seen."""
+    judge = judge or judge_image
+    looks = [dict(c)]
+    for _ in range(2):
+        again = judge(c["file"], goal, c["prompt"], c["negative"])
+        if again.get("score") is None:
+            break
+        looks.append(again)
+        if len(looks) == 2 and abs(looks[0]["score"] - looks[1]["score"]) <= 1:
+            break
+    scores = [x["score"] for x in looks]
+    order = sorted(range(len(looks)), key=lambda i: looks[i]["score"])
+    pick = looks[order[len(order) // 2] if len(looks) == 3 else order[0]]
+    c.update({k: v for k, v in pick.items() if k not in ("round", "cand", "prompt", "negative", "seed", "file")})
+    c["looks"], c["confirmed"] = scores, True
+    return scores
+
+
 def judge_image(path, goal, used, negative=""):
     try:
         media = load_media(path)
@@ -4176,6 +4198,13 @@ def main():
     offered = []                                          # suggestion searches done this run (one per run)
     made = {}                                             # what led to the round being run
     kept_seed = None                      # set when the judge wants to reuse a seed
+    trial = None                          # a graph change on test: {"wf" (the graph before), "best", "seed", "what"}
+
+    def start_trial(old_wf, old_best, what):
+        """Test a graph change fairly: the next round's first result remakes the best result's seed and prompt."""
+        if not CFG["trial_changes"] or not old_best or old_wf is None or is_video_workflow(old_wf) != is_video_workflow(wf):
+            return None
+        return {"wf": copy.deepcopy(old_wf), "best": old_best, "seed": old_best["seed"], "what": what}
     comfy_proc = None
     pn = sn = nn = None
     active_prompt = active_negative = ""
@@ -4514,6 +4543,8 @@ def main():
             n_make = CFG["batch_size"] if kept_seed is None else 1
             for i in range(n_make):
                 seed = random.randint(0, 2**31 - 1) if kept_seed is None else kept_seed
+                if trial and i == 0 and kept_seed is None:
+                    seed = trial["seed"]                 # the same seed and prompt as the best result before the change
                 progress("making %d of %d" % (i + 1, n_make))
                 try:
                     pid, graph = queue_image(base, wf, pn, sn, active_prompt, seed, nn, active_negative)
@@ -4618,20 +4649,25 @@ def main():
                 stop_lms(baseline, idle)
                 save_state(); print("Judge failed on every output - stopping."); break
             rnd_best = max(scored, key=lambda c: c["score"])
-            for _ in range(len(scored)):
-                # a pass is confirmed by a second, separate look: a small judge can score the same picture 2 and 10
-                if rnd_best["score"] < CFG["pass_threshold"] or rnd_best.get("confirmed") or not CFG["confirm_pass"]:
-                    break
-                again = judge_image(rnd_best["file"], goal, rnd_best["prompt"], rnd_best["negative"])
-                rnd_best["confirmed"] = True
-                if again.get("score") is not None and again["score"] < rnd_best["score"]:
-                    print("  second look at cand %d: %.1f (was %.1f)%s" % (
-                        rnd_best["cand"], again["score"], rnd_best["score"],
-                        (" - missing %s" % again.get("missing")) if again.get("missing") else ""))
-                    rnd_best.update({k: v for k, v in again.items() if k != "confirmed"})
-                    rnd_best = max(scored, key=lambda c: c["score"])
-                else:
-                    print("  second look at cand %d agrees: %.1f" % (rnd_best["cand"], again.get("score") or rnd_best["score"]))
+            trial_c = next((c for c in scored if trial and c["seed"] == trial["seed"]), None) if trial else None
+
+            def counts(c):
+                # one look is enough for a result that changes nothing; one that would pass, beat the best so far or
+                # decide a same-seed test is looked at again (a small judge can score the same picture 7 and 10)
+                return c is trial_c or c["score"] >= CFG["pass_threshold"] or stage_best is None or \
+                    c["score"] > stage_best["score"]
+            for c in ([trial_c] if trial_c else []) + [None] * len(scored):
+                c = c or rnd_best
+                if c.get("confirmed") or not CFG["confirm_pass"] or not counts(c):
+                    if c is rnd_best:
+                        break
+                    continue
+                first = c["score"]
+                looks = steady_score(c, goal)
+                print("  looked again at cand %d: %s -> %.1f%s" % (
+                    c["cand"], " / ".join("%.1f" % x for x in looks), c["score"],
+                    (" - missing %s" % c.get("missing")) if c["score"] < first and c.get("missing") else ""))
+                rnd_best = max(scored, key=lambda c: c["score"])
             fixed = user_corrections(results)       # your Disagree scores (this round's or earlier ones) beat the judge's
             if fixed:
                 rnd_best = max(scored, key=lambda c: c["score"])
@@ -4654,6 +4690,23 @@ def main():
                     stage_best, stage_wf = rnd_best, graphs[rnd_best["file"]]
                     print("  score rose to %.1f but the same complaint is still there - not counting that as progress" % rnd_best["score"])
                 since_improve += 1
+            if trial:
+                t, trial = trial, None
+                if trial_c is None:
+                    print("  could not test the graph change on the same seed - keeping it")
+                elif trial_c["score"] <= t["best"]["score"]:
+                    print("  the graph change (%s) made the same seed and prompt score %.1f, against %.1f before - undoing it"
+                          % (t["what"], trial_c["score"], t["best"]["score"]))
+                    history.append({"round": rnd, "note": "a graph change (%s) was tested on the same seed and prompt as "
+                                    "the best result and scored %.1f against %.1f, so it was undone - do not repeat it"
+                                    % (t["what"], trial_c["score"], t["best"]["score"])})
+                    wf = t["wf"]
+                    adopt(wf)
+                    stage_best, stage_wf = t["best"], wf
+                    since_improve = max(since_improve, 1)
+                else:
+                    print("  the graph change (%s) helped: the same seed and prompt now score %.1f, against %.1f before"
+                          % (t["what"], trial_c["score"], t["best"]["score"]))
             req_miss = [w for w in list(rnd_best.get("missing") or []) + list(rnd_best.get("wrong") or [])
                         if not str(w).startswith("defect (")]
             relation_stuck = relation_stuck + 1 if req_miss else 0
@@ -4772,6 +4825,7 @@ def main():
                         made = {"note": note}
                         offered.append({"used": True})
                         break
+                    old_wf, old_best = copy.deepcopy(stage_wf if stage_wf is not None else wf), stage_best
                     try:
                         used = use_new_model(wf, pick, active_prompt, info)
                     except Exception as e:
@@ -4782,6 +4836,7 @@ def main():
                         print("  " + note)
                         info, catalog = None, {}        # re-read at the next round, so the new file is listed
                         stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
+                        trial = start_trial(old_wf, old_best, "added %s" % pick["file"])
                         stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
                         made = {"note": note}
                         offered.append({"used": True})
@@ -4839,6 +4894,10 @@ def main():
                             print("  [improve] gave %s the sampler settings of the graph's own sampler" % ", ".join(
                                 wf[k]["class_type"] for k in fixed))
                         print("  [improve] the builder added: %s" % (", ".join(added) or "changes to existing nodes"))
+                        trial = start_trial(json.loads(before), stage_best,
+                                            ("added " + ", ".join(added)) if added else "changed existing nodes")
+                        if trial:
+                            active_prompt, active_negative = stage_best["prompt"], stage_best["negative"]
                         stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
                         made = {"note": "builder changed the graph after scores stalled (added %s)" % ", ".join(added)}
                         continue
