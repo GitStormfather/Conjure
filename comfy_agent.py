@@ -964,14 +964,16 @@ ACTIONS = ["search_nodes", "node_info", "nodes_making", "nodes_taking", "list_mo
            "peek_example", "load_example", "add_node", "insert_node", "set_inputs", "delete_node", "show_graph",
            "check_graph", "request_download", "add_hires_pass", "finish"]
 
+# every string and list has a bound: an unbounded field lets a model repeat itself until the answer is cut off
 ENTRY = {"type": "object", "properties": {
-    "field": {"type": "string"}, "value": {"type": "string"},
-    "link_node": {"type": "string"}, "link_slot": {"type": "integer"}},
+    "field": {"type": "string", "maxLength": 80}, "value": {"type": "string", "maxLength": 2000},
+    "link_node": {"type": "string", "maxLength": 12}, "link_slot": {"type": "integer"}},
     "required": ["field", "value", "link_node", "link_slot"]}
 STEP_SCHEMA = {"type": "object", "properties": {
     "thought": {"type": "string", "maxLength": 600}, "action": {"type": "string", "enum": ACTIONS},
-    "query": {"type": "string"}, "class_type": {"type": "string"}, "node_id": {"type": "string"},
-    "entries": {"type": "array", "items": ENTRY}},
+    "query": {"type": "string", "maxLength": 200}, "class_type": {"type": "string", "maxLength": 120},
+    "node_id": {"type": "string", "maxLength": 12},
+    "entries": {"type": "array", "items": ENTRY, "maxItems": 24}},
     "required": ["thought", "action", "query", "class_type", "node_id", "entries"]}
 
 PLAN_SCHEMA = {"type": "object", "properties": {
@@ -1715,6 +1717,9 @@ class Agent:
                 need, key = (self.intent or cls), ("empty", providers[0] if providers else cls)
             elif miss:
                 need, key = self.intent, tuple(sorted(tokens))
+                if not concrete_download({"need": need, "folder_key": FOLDER_OF.get((providers[0] if providers else cls), ""),
+                                          "installed_all": installed}):
+                    return None      # only a guess from the last search words, and not a real file: never block the node
             else:
                 return None
         sub = ""
@@ -1771,8 +1776,9 @@ class Agent:
     def _ask_download(self, spec):
         if spec.get("already"):
             return "The user already said not to download that. Follow these instructions instead: " + spec["already"]
-        self.log("  [agent] needs a model that is not installed: %s" % _short(spec.get("need", ""), 80))
         ready = concrete_download(spec)
+        if ready:
+            self.log("  [agent] needs a model that is not installed: %s" % _short(spec.get("need", ""), 80))
         if not ready:
             return ("Do not ask the user to download %r. A download ask needs an exact filename and a folder. "
                     "Use an installed file, or call request_download with an exact missing filename." % spec.get("need", "that"))

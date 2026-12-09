@@ -2597,6 +2597,25 @@ def is_occlusion_miss(goal, missed):
     return any(hit(m) for m in items) and hit(goal)
 
 
+def _fill_defaults(obj, schema):
+    """An answer that left out some keys is still usable when every choice key (one with a fixed list of values) is
+    there and valid: the missing plain keys get empty values. Otherwise None."""
+    if not isinstance(obj, dict):
+        return None
+    props = schema.get("properties") or {}
+    choices = [k for k, v in props.items() if v.get("enum")]
+    if not choices or any(obj.get(k) not in props[k]["enum"] for k in choices):
+        return None
+    empty = {"string": "", "array": [], "integer": 0, "number": 0, "boolean": False, "object": {}}
+    out = dict(obj)
+    for k in schema.get("required", []):
+        if k not in out:
+            if props.get(k, {}).get("type") not in empty:
+                return None
+            out[k] = copy.deepcopy(empty[props[k]["type"]])
+    return out
+
+
 def ask_schema(text, schema):
     """Ask the loaded LM Studio model for JSON matching a schema (used by the workflow builder).
     Returns a dict or None. Forced schema first (fast, reliable), then a thinking pass."""
@@ -2623,6 +2642,8 @@ def ask_schema(text, schema):
             try: obj = json.JSONDecoder().raw_decode(t[at:])[0]
             except ValueError: continue
             if isinstance(obj, dict) and all(k in obj for k in needed): return obj
+            full = _fill_defaults(obj, schema)
+            if full: return full
         why.append("%s: %s%s" % ("thinking" if think else "direct", "cut off at the token limit, " if choice.get("finish_reason") == "length" else "",
                                  repr(re.sub(r"\s+", " ", t.strip())[:160]) if t.strip() else "empty answer"))
     if why:      # say why, so a failed build can be understood from the log
