@@ -932,6 +932,14 @@ def coerce(spec, raw):
         if raw.strip().lower() in ("false", "0", "no", "off"): return False
         raise ValueError("%r is not true/false" % raw)
     if t == "STRING":
+        tip = str(ex.get("tooltip") or "")
+        if raw.strip() and re.search(r"\bJSON\b", tip):
+            # the node's own description says this text is read as JSON: plain words would fail when it runs
+            try:
+                json.loads(raw)
+            except ValueError:
+                raise ValueError("%r is not JSON, and this input is read as JSON (%s). Leave it empty, or give "
+                                 "JSON in that form" % (_short(raw, 60), _short(tip, 160)))
         return raw
     raise ValueError("this input is a %s: it needs a LINK from another node (set link_node and link_slot), not a value" % t)
 
@@ -1083,6 +1091,7 @@ class Agent:
         self.intent, self.intent_step, self.step, self.last_thought = "", 0, 0, ""
         self.added = set()          # nodes the builder itself created (auto-fixes only ever touch these, never your own graph)
         self.added_at = {}          # node id -> step it was added (a fresh node gets a few steps to be wired up)
+        self.added_edit, self.edits = {}, 0   # node id -> graph changes made before it was added; graph changes so far
         self.locked = set()         # loader nodes of the chosen base model: the planner chose it, the builder must not swap it
         self.snapshot = None        # last graph that passed every check
         if self._start:             # repairing/improving: keep the base model and its matching parts
@@ -1403,9 +1412,10 @@ class Agent:
                 x = stack.pop()
                 if x in reach or x not in g: continue
                 reach.add(x); stack += [v[0] for v in g[x]["inputs"].values() if is_link(v)]
-            # a node added in the last few steps may still be waiting for its links: keep it until check_graph/finish
+            # a node added recently may still be waiting for its links (looking things up does not count, only
+            # changes to the graph): keep it until check_graph/finish
             for nid in [i for i in g if i not in reach and i in self.added and i not in self.locked
-                        and (final or self.step - self.added_at.get(i, -99) > 4)]:
+                        and (final or self.edits - self.added_edit.get(i, -99) > 4)]:
                 del g[nid]; notes.append("removed unused node %s" % nid)
         for n_ in notes: self.log("  [agent] auto-fix: " + n_)
         self.pending += notes
@@ -1525,7 +1535,7 @@ class Agent:
                 ", ".join(str(o) for o in meta.get("output", [])))
         users = [(o, k) for o, n in self.g.nodes.items() for k, v in n["inputs"].items() if is_link(v) and v[0] == src and v[1] == slot]
         nid = self.g.new_id()
-        self.added.add(nid); self.added_at[nid] = self.step
+        self.added.add(nid); self.added_at[nid] = self.step; self.added_edit[nid] = self.edits
         node = {"class_type": cls, "inputs": {}}
         for f, (spec, req) in ins.items():
             if req and spec_type(spec) in ("COMBO", "INT", "FLOAT", "STRING", "BOOLEAN"):
@@ -1848,7 +1858,7 @@ class Agent:
                 return self._ask_download(spec)
             meta = self.info[cls]
             nid2 = self.g.new_id()
-            self.added.add(nid2); self.added_at[nid2] = self.step
+            self.added.add(nid2); self.added_at[nid2] = self.step; self.added_edit[nid2] = self.edits
             node = {"class_type": cls, "inputs": {}}
             for f, (spec, req) in node_inputs(meta).items():
                 if req and spec_type(spec) in ("COMBO", "INT", "FLOAT", "STRING", "BOOLEAN"):
@@ -1932,7 +1942,7 @@ class Agent:
                 note += (". %.2fx is the LARGEST scale this GPU allows from this image size; %sx is not possible without an upscale "
                          "model, and calling add_hires_pass again gives the same result. The upscale stage is DONE" % (applied, q))
             for x in new_ids:
-                self.added.add(x); self.added_at[x] = self.step
+                self.added.add(x); self.added_at[x] = self.step; self.added_edit[x] = self.edits
             return note.capitalize() + ". Run check_graph next."
         if act == "check_graph":
             p = self.problems(final=False)
@@ -2477,6 +2487,28 @@ class Agent:
                     raise AgentError("the model stopped giving usable answers")
                 continue
             fails = 0
+            for k in ("class_type", "query", "node_id"):
+                v = str(res.get(k) or "").strip()
+                if v.startswith("{"):
+                    # the whole step written into one field: take its parts from there
+                    try:
+                        inner = json.loads(v)
+                    except ValueError:
+                        inner = None
+                    if isinstance(inner, dict):
+                        res[k] = ""
+                        for kk, vv in inner.items():
+                            if kk in STEP_SCHEMA["properties"] and kk != "action" and not res.get(kk):
+                                res[kk] = vv
+            for k in ("class_type", "node_id", "query"):
+                # a model that ran out of room in "thought" may go on thinking inside the next field
+                # ('WeVisOneDetect"}I need to...'): keep only what comes before the spill
+                v = str(res.get(k) or "")
+                cut = re.split(r'"\s*[}\],]|\}\s*[A-Z]|\n', v)[0].strip().strip('"').strip()
+                if cut != v.strip():
+                    res[k] = cut
+            if res.get("action") in ("add_node", "insert_node", "set_inputs", "delete_node", "load_example", "add_hires_pass"):
+                self.edits += 1
             self.last_thought = str(res.get("thought") or "")
             key = json.dumps({k: res.get(k) for k in ("action", "query", "class_type", "node_id", "entries")}, sort_keys=True)
             try:
