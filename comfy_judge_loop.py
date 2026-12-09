@@ -3039,7 +3039,51 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
     return out
 
 
-def ask_user_model(run_dir, pick, folder):
+def find_download(pick, folder):
+    """Where a suggested file the user says they downloaded actually is: the expected place, or a file with the same
+    fingerprint (or, without one, the same name and size) in that folder, the other model folders or the user's
+    Downloads folder - one found outside the model folders is moved into place. Returns the file name to use, or ""."""
+    want = os.path.join(folder, pick["file"])
+    if os.path.isfile(want):
+        return pick["file"]
+    size = (pick.get("size_mb") or 0) * 1048576.0
+    places = [folder] + [d for d in FILE_DIRS["loras"] + FILE_DIRS["models"] if d and d != folder]
+    downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+    if os.path.isdir(downloads):
+        places.append(downloads)
+    recent = time.time() - 6 * 3600
+    for place in places:
+        try:
+            names = os.listdir(place)
+        except OSError:
+            continue
+        for n in names:
+            f = os.path.join(place, n)
+            if not os.path.isfile(f) or os.path.getmtime(f) < recent or n.endswith((".part", ".crdownload", ".tmp")):
+                continue
+            if size and abs(os.path.getsize(f) - size) > max(0.03 * size, 2 << 20):
+                continue
+            if pick.get("sha256"):
+                h = hashlib.sha256()
+                with open(f, "rb") as fh:
+                    for block in iter(lambda: fh.read(1 << 22), b""):
+                        h.update(block)
+                if h.hexdigest().lower() != pick["sha256"].lower():
+                    continue
+            elif n.lower() != pick["file"].lower():
+                continue
+            if place == downloads:
+                dest = want if not os.path.exists(want) else os.path.join(folder, n)
+                shutil.move(f, dest)
+                print("  found %s in your Downloads folder - moved it to %s" % (n, dest))
+                return os.path.basename(dest)
+            if place != folder:
+                print("  found the downloaded file as %s in %s" % (n, place))
+            return n
+    return ""
+
+
+def ask_user_model(run_dir, pick, folder, note=""):
     """Offer one suggested model in the window (or console) and wait up to suggest_wait_s for an answer.
     Returns "continue" (it is downloaded), "deny", or "timeout"."""
     req, resp = os.path.join(run_dir, "download_request.json"), os.path.join(run_dir, "download_response.json")
@@ -3047,7 +3091,7 @@ def ask_user_model(run_dir, pick, folder):
         if os.path.isfile(f): os.remove(f)
     spec = {"suggestion": True, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
             "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"], "sha256": pick.get("sha256"),
-            "why": "%s - %s%s" % (pick["name"], pick.get("why") or "made for what keeps failing",
+            "why": "%s%s - %s%s" % (note, pick["name"], pick.get("why") or "made for what keeps failing",
                                   (" (a different model family: the run builds a new workflow for it, and asks for its own "
                                    "text encoder and VAE if they are not installed, each checked to fit this computer)")
                                   if pick.get("other_family") else "")}
@@ -3639,7 +3683,7 @@ def lora_relevant(name, about, goal):
     return ("nothing known about it (name, trigger words, tags%s) relates to the request; describe it in lora_choices "
             "in the settings file to make it available" % (", your notes" if CFG["lora_choices"] else ""))
 
-def apply_lora_changes(wf, changes, catalog, goal=""):
+def apply_lora_changes(wf, changes, catalog, goal="", pinned=()):
     applied = []
     # removals first, so a swap stays within max_loras
     changes = [c for c in changes if isinstance(c, dict)] if isinstance(changes, list) else []
@@ -3651,6 +3695,7 @@ def apply_lora_changes(wf, changes, catalog, goal=""):
             if action == "remove":
                 if target in present: present = [target]
                 if not present: raise ValueError("not in the workflow")
+                if name in pinned: raise ValueError("the user downloaded it for this run")
                 for nid in present: remove_lora(wf, nid)
             elif action == "add":
                 if name not in catalog: raise ValueError("not one of the offered LoRAs")
@@ -4199,6 +4244,7 @@ def main():
     made = {}                                             # what led to the round being run
     kept_seed = None                      # set when the judge wants to reuse a seed
     trial = None                          # a graph change on test: {"wf" (the graph before), "best", "seed", "what"}
+    pinned = set()                        # LoRAs the user downloaded during this run: the planner may not remove them
 
     def start_trial(old_wf, old_best, what):
         """Test a graph change fairly: the next round's first result remakes the best result's seed and prompt."""
@@ -4694,7 +4740,8 @@ def main():
                 t, trial = trial, None
                 if trial_c is None:
                     print("  could not test the graph change on the same seed - keeping it")
-                elif trial_c["score"] <= t["best"]["score"]:
+                elif trial_c["score"] < t["best"]["score"] - (1 if t.get("chosen") else 0) or \
+                        (not t.get("chosen") and trial_c["score"] == t["best"]["score"]):
                     print("  the graph change (%s) made the same seed and prompt score %.1f, against %.1f before - undoing it"
                           % (t["what"], trial_c["score"], t["best"]["score"]))
                     history.append({"round": rnd, "note": "a graph change (%s) was tested on the same seed and prompt as "
@@ -4703,10 +4750,13 @@ def main():
                     wf = t["wf"]
                     adopt(wf)
                     stage_best, stage_wf = t["best"], wf
+                    pinned.discard(t.get("chosen"))
                     since_improve = max(since_improve, 1)
                 else:
-                    print("  the graph change (%s) helped: the same seed and prompt now score %.1f, against %.1f before"
-                          % (t["what"], trial_c["score"], t["best"]["score"]))
+                    print("  the graph change (%s) %s: the same seed and prompt now score %.1f, against %.1f before" % (
+                        t["what"], "helped" if trial_c["score"] > t["best"]["score"] else
+                        "is kept (you downloaded it, and it did not make the result clearly worse)",
+                        trial_c["score"], t["best"]["score"]))
             req_miss = [w for w in list(rnd_best.get("missing") or []) + list(rnd_best.get("wrong") or [])
                         if not str(w).startswith("defect (")]
             relation_stuck = relation_stuck + 1 if req_miss else 0
@@ -4807,8 +4857,19 @@ def main():
                     if ask_user_model(run_dir, pick, folders[0]) != "continue":
                         history.append({"round": rnd, "note": "the user did not download the suggested %s" % pick["name"]})
                         break
-                    if not os.path.isfile(os.path.join(folders[0], pick["file"])):
-                        print("  %s is not in %s - carrying on without it" % (pick["file"], folders[0])); break
+                    got = find_download(pick, folders[0])
+                    if not got:
+                        print("  %s is not in %s - asking again" % (pick["file"], folders[0]))
+                        if ask_user_model(run_dir, pick, folders[0], note=(
+                                "COULD NOT FIND %s in %s (or in your Downloads folder). Press Download and use it, or save "
+                                "the file in that folder and press I downloaded it. " % (pick["file"], folders[0]))) == "continue":
+                            got = find_download(pick, folders[0])
+                    if not got:
+                        print("  %s is still not in %s - carrying on without it" % (pick["file"], folders[0]))
+                        history.append({"round": rnd, "note": "the suggested %s could not be found after the user said it "
+                                        "was downloaded" % pick["file"]})
+                        break
+                    pick = dict(pick, file=got)
                     if pick.get("other_family"):
                         # a model of another family needs its own workflow (loader, text encoder, VAE): build one
                         note = "switching to the downloaded %s (%s family) - building a new workflow for it" % (
@@ -4837,6 +4898,10 @@ def main():
                         info, catalog = None, {}        # re-read at the next round, so the new file is listed
                         stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
                         trial = start_trial(old_wf, old_best, "added %s" % pick["file"])
+                        if trial:
+                            trial["chosen"] = pick["file"]      # the user downloaded it: undone only if clearly worse
+                        if pick["kind"] == "LORA":
+                            pinned.add(pick["file"])
                         stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
                         made = {"note": note}
                         offered.append({"used": True})
@@ -4974,7 +5039,7 @@ def main():
                 for a_ in applied: print("  change %s" % a_)
                 if not applied: print("  no settings changed")
             if CFG["tune_loras"]:
-                lora_done = apply_lora_changes(wf, plan.get("lora_changes"), catalog, goal)
+                lora_done = apply_lora_changes(wf, plan.get("lora_changes"), catalog, goal, pinned)
                 for a_ in lora_done: print("  change %s" % a_)
                 applied = applied + lora_done
             made = {"diagnosis_before": plan.get("diagnosis"), "changes_made": applied}
