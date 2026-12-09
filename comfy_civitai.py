@@ -205,6 +205,41 @@ def family(base_model):
     return [base_model] if base_model else []
 
 
+def popular_families(log=print, max_age_h=24):
+    """The model families people use now, from Civitai's most downloaded checkpoints (this month and of all time):
+    {family name: "a few of its most downloaded models, with a few words on each"}, most used first. Read again
+    once a day, so new families appear without any change here. {} when Civitai cannot be reached."""
+    data = _load()
+    got = data.get("families") or {}
+    if got.get("items") and time.time() - got.get("t", 0) < max_age_h * 3600:
+        return dict(got["items"])
+    count, about = {}, {}
+    try:
+        for period in ("Month", "AllTime"):
+            res = _get("%s/models?%s" % (API, urllib.parse.urlencode(
+                {"types": "Checkpoint", "sort": "Most Downloaded", "period": period, "limit": 100})))
+            for m in res.get("items") or []:
+                v = (m.get("modelVersions") or [{}])[0]
+                fam = str(v.get("baseModel") or "").strip()
+                if not fam or fam.lower() == "other":
+                    continue
+                count[fam] = count.get(fam, 0) + 1
+                if len(about.setdefault(fam, [])) < 3:
+                    words = _plain(m.get("description") or "", 140)
+                    about[fam].append("%s%s" % (m.get("name") or "", (": " + words) if words else ""))
+    except Exception as e:
+        log("  could not read Civitai's popular model families: %s" % e)
+        return dict(got.get("items") or {})
+    items = {f: " | ".join(about[f]) for f in sorted(count, key=lambda f: -count[f])}
+    data = _load()
+    data["families"] = {"t": time.time(), "items": items}
+    try:
+        _save(data)
+    except OSError:
+        pass
+    return dict(items)
+
+
 def search(query, kind="LORA", base_model="", limit=8, log=print):
     """Models on Civitai matching a few words, for one base model ("Pony", "Qwen 2.1"...): [{"name", "kind",
     "base_model", "file", "size_mb", "url" (its page), "download" (direct file link), "downloads", "tags", "about",

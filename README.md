@@ -61,7 +61,9 @@ No account, no upload, no credits: everything runs on your own computer, with th
   offered, to confirm it is a model that makes pictures and is stored in a way ComfyUI loads.
 - **Looks beyond the model you use.** When scores stay stuck, it also asks which *other* model families are likely to
   do better at what keeps failing (for example one that follows exact poses or text better), and offers the best
-  version of such a model that fits your computer. If you download it, a new workflow is built around it, and its own
+  version of such a model that fits your computer. The families come from what is most downloaded on Civitai at the
+  time (read once a day), so new models are considered as they appear; families built on the same architecture as
+  yours are skipped, as they share its limits. If you download it, a new workflow is built around it, and its own
   text encoder and VAE are asked for if you do not have them (`"search_other_models": False` turns this off).
 - **Redraws the part that is wrong.** When one area of the picture keeps failing (a hand, a face, an object), the
   builder may add a stage that finds that area and redraws it, using whatever installed nodes can find an area
@@ -88,6 +90,8 @@ No account, no upload, no credits: everything runs on your own computer, with th
 
 - Windows 10 or 11 (64-bit)
 - A graphics card with enough memory for the models you use. NVIDIA works best; 12-16 GB is comfortable for video.
+  It has so far been tested only on an NVIDIA card. With other cards (AMD, Intel, Apple) the card's memory is read from
+  ComfyUI itself; the NVFP4 check (RTX 50-series only) needs an NVIDIA card to know the card's generation.
 - Disk space: the program itself is small; ComfyUI, LM Studio and the AI models are several GB each.
 
 You do **not** need ComfyUI, LM Studio or Python installed beforehand: the setup finds what you already have and

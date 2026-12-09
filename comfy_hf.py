@@ -175,24 +175,15 @@ def search(query, base_model, limit=6, extra_bases=None, log=print):
     return out
 
 
-# Model families Civitai knows that have no Hugging Face base listed above (only searched on Civitai).
-CIVITAI_ONLY = ["Pony", "NoobAI"]
-
-
-def families(kind, extra_bases=None):
-    """The model families that can make this kind of result ("image", "edit" or "video"), by their Civitai names, one
-    name per family. Video families are recognised from their name's architecture. Which picture families can edit is
-    left to the planner that chooses among them (several make and edit pictures with the same model)."""
-    import comfy_civitai, comfy_models
-    table = dict(HF_BASES, **(extra_bases or {}))
-    out = []
-    for name, repos in table.items():
-        video = comfy_models.arch_from_name(name) in comfy_models.VIDEO_ARCHES or \
-            any(comfy_models.arch_from_name(r) in comfy_models.VIDEO_ARCHES for r in repos)
-        if (kind == "video") == video and not any(name in comfy_civitai.family(o) for o in out):
-            out.append(name)
-    if kind == "image":
-        out += CIVITAI_ONLY
+def families(extra_bases=None, log=print):
+    """Model families to consider instead of the one in use: {Civitai family name: a few of its well-known models
+    with a few words on each}. Taken from what is popular on Civitai now (so it keeps up with new models), plus the
+    families this module can also search on Hugging Face. Which of them suit the request is left to the planner."""
+    import comfy_civitai
+    out = comfy_civitai.popular_families(log=log)
+    for name in list(HF_BASES) + list(extra_bases or {}):
+        if not any(name in comfy_civitai.family(o) for o in out):
+            out[name] = ""
     return out
 
 

@@ -2949,16 +2949,23 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
         # the model in use keeps failing: other families may simply be better at it (another architecture, another
         # text encoder) - a different model needs a new workflow, which the run builds around the one you download
         kind = "video" if is_video_workflow(wf) else ("edit" if CFG.get("start_image") else "image")
-        options = [f for f in comfy_hf.families(kind, CFG.get("hf_bases")) if f not in comfy_civitai.family(bm)]
+        # a family built on the same architecture as the model in use (same text encoder, same limits) is not different
+        path = comfy_profile.find_file(base, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
+        mine = comfy_models.arch_of(base, path) or comfy_models.arch_from_name(bm)
+        options = {f: about for f, about in comfy_hf.families(CFG.get("hf_bases")).items()
+                   if f not in comfy_civitai.family(bm) and not (mine and any(
+                       comfy_models.arch_from_name(x) == mine for x in [f] + comfy_hf.bases_for(f)))}
+        listing = "\n".join("- %s%s" % (f, (" (e.g. " + about[:260] + ")") if about else "") for f, about in options.items())
+        need = {"video": "make videos", "edit": "EDIT a given picture"}.get(kind, "make still pictures")
         fam = ask_schema("A %s generator using the %s model family keeps failing this request: %s\nWhat the judge says is "
-                         "wrong: %s\nWhich of these other model families would most likely do better at exactly what fails%s? "
-                         "Families with a large language-model text encoder (Qwen, Flux, Chroma, Z-Image) follow long, "
-                         "exact descriptions, text, counts and poses better than SDXL-based ones (SDXL, Pony, Illustrious, "
-                         "NoobAI), which follow short tag lists and have a large range of styles. Choose at most 2, best "
-                         "first, only ones clearly better for this; none if the current family is as good.\nFAMILIES: %s\n"
+                         "wrong: %s\nBelow are other model families, each with some of its well-known models. Which "
+                         "of them would most likely do better at exactly what fails? Only a family that can %s. Judge "
+                         "from what you know of each family and from its models' descriptions (for example how well "
+                         "it follows long, exact descriptions, poses, counts and text, and which styles it covers). "
+                         "Choose at most 2, best first, only ones clearly better for this; none if the current family "
+                         "is as good or you do not know.\nFAMILIES:\n%s\n"
                          "JSON {\"families\": [{\"name\": \"...\", \"why\": \"...\"}]}"
-                         % (kind, bm, goal, "; ".join(complaints)[:500] or "(scores are low)",
-                            " (it must be able to EDIT a given picture)" if kind == "edit" else "", ", ".join(options)),
+                         % (kind, bm, goal, "; ".join(complaints)[:500] or "(scores are low)", need, listing),
                          FAMILY_SCHEMA)
         chosen = [(f.get("name"), str(f.get("why") or "")[:200]) for f in (fam or {}).get("families", [])
                   if f.get("name") in options][:2]
