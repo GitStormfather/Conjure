@@ -978,8 +978,20 @@ def http(url, data=None, timeout=60):
     except urllib.error.HTTPError as e:
         raise RuntimeError("HTTP %s from %s: %s" % (e.code, url, e.read().decode(errors="replace")[:1500]))
 
+LMS_LOADED = {}                    # the model start_lms loaded last: {"model", "context"} - reloaded if something unloads it
+
+
 def http_json(url, data=None, timeout=60):
-    return json.loads(http(url, data, timeout).decode())
+    try:
+        return json.loads(http(url, data, timeout).decode())
+    except Exception as e:
+        # another program (or LM Studio itself) unloaded the model in the middle of the run: load it again, once
+        if not (LMS_LOADED and "/v1/" in url and ":%d/" % CFG["lms_port"] in url
+                and re.search(r"unloaded|not loaded|no models? (is |are )?loaded", str(e), re.I)):
+            raise
+        print("  the LM Studio model was unloaded by something outside this run - loading it again")
+        start_lms(LMS_LOADED.get("model"), LMS_LOADED.get("context"))
+        return json.loads(http(url, data, timeout).decode())
 
 def is_up(url):
     try:
@@ -1850,6 +1862,8 @@ def lms_vision_models():
     return res
 
 def start_lms(model=None, context=None):
+    LMS_LOADED.clear()
+    LMS_LOADED.update(model=model, context=context)
     run_lms(["unload", "--all"])
     cmd = ["load", model or CFG["judge_model"], "--yes", "--gpu", "max", "--identifier", JUDGE_ID]
     if context: cmd += ["--context-length", str(context)]
@@ -1862,6 +1876,7 @@ def start_lms(model=None, context=None):
     print("  Judge model loaded")
 
 def stop_lms(baseline, slack=None):
+    LMS_LOADED.clear()                  # unloaded on purpose: nothing to reload
     ok, out = run_lms(["unload", "--all"])
     if not ok: print("  WARNING: lms unload failed: %s" % out.strip()[:300])
     run_lms(["server", "stop"])
@@ -5123,6 +5138,13 @@ def main():
                     except Exception as e:
                         packs = []
                         print("  could not look for node packs: %s" % e)
+                def restart_own_comfy():
+                    # the Desktop app may bring its server back by itself: it is still the one this run started
+                    stop_comfy(gate, comfy_proc, baseline)
+                    proc = start_comfy(gate)
+                    if gate.server is None:
+                        gate.server = (base, launch_target())
+                    return proc
                 for pack in packs[:1]:
                     if ask_user_node(run_dir, pack) != "install":
                         history.append({"round": rnd, "note": "the user did not install the suggested node pack %s" % pack["name"]})
@@ -5152,8 +5174,7 @@ def main():
                             print("  ComfyUI was not restarted - %s will be loaded at its next start" % pack["id"])
                             break
                     else:
-                        stop_comfy(gate, comfy_proc, baseline)
-                        comfy_proc = start_comfy(gate)
+                        comfy_proc = restart_own_comfy()
                     info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
                     catalog = {}
                     added_nodes = sorted(set(info) - old_classes) if old_classes else pack["nodes"]
@@ -5164,8 +5185,7 @@ def main():
                         print("  %s" % ("switched it off" if okd else "could not switch it off: %s - disable it in "
                                                                       "ComfyUI-Manager" % dmsg))
                         if okd and not (isinstance(comfy_proc, _Running) and gate.server is None):
-                            stop_comfy(gate, comfy_proc, baseline)
-                            comfy_proc = start_comfy(gate)
+                            comfy_proc = restart_own_comfy()
                             info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
                         history.append({"round": rnd, "note": "the node pack %s failed to load and was switched off" % pack["id"]})
                         break
