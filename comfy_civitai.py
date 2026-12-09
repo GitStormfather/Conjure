@@ -136,3 +136,91 @@ def examples(entry, n=4, max_len=500, keep=None):
     mid = ps[len(ps) // 4: len(ps) * 3 // 4] or ps
     step = max(1, len(mid) // n)
     return mid[::step][:n]
+
+
+def _plain(html, n):
+    s = re.sub(r"<[^>]+>", " ", str(html or ""))
+    s = re.sub(r"&nbsp;|&#160;", " ", s)
+    s = re.sub(r"&amp;", "&", s)
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[:n - 3].rsplit(" ", 1)[0] + "..."
+
+
+def lora_info(path, log=print, refresh=False):
+    """What a LoRA file was made for, from its Civitai page: {"name", "base_model", "trigger_words", "tags", "about",
+    "strength"} or None when Civitai does not know the file. Only the file's fingerprint and its Civitai model number
+    are sent. Kept in civitai_cache.json."""
+    cache = _load()
+    try:
+        h = file_hash(path, log, cache)
+    except OSError:
+        return None
+    entry = cache.setdefault("loras", {}).get(h)
+    if entry is not None and not refresh and time.time() - entry.get("fetched", 0) < STALE_DAYS * 86400:
+        return entry if entry.get("name") else None
+    entry = {"fetched": time.time()}
+    try:
+        try:
+            v = _get("%s/model-versions/by-hash/%s" % (API, h))
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            v = None
+        if v:
+            entry.update(name=(v.get("model") or {}).get("name") or v.get("name"), version=v.get("name"),
+                         base_model=v.get("baseModel"), trigger_words=[w for w in (v.get("trainedWords") or []) if w][:8],
+                         about=_plain(v.get("description"), 300))
+            mid = v.get("modelId")
+            if mid:
+                try:
+                    m = _get("%s/models/%s" % (API, mid))
+                    entry["tags"] = [t if isinstance(t, str) else t.get("name", "") for t in (m.get("tags") or [])][:10]
+                    desc = _plain(m.get("description"), 500)
+                    if desc:
+                        entry["about"] = desc
+                    hit = re.search(r"(?:strength|weight)\D{0,20}(\d(?:\.\d+)?)(?:\s*(?:-|to|~)\s*(\d(?:\.\d+)?))?",
+                                    _plain(m.get("description"), 4000), re.I)
+                    if hit:
+                        entry["strength"] = hit.group(0)[:60]
+                except Exception:
+                    pass
+        cache["loras"][h] = entry
+        _save(cache)
+        return entry if entry.get("name") else None
+    except Exception as e:
+        _save(cache)
+        log("  Civitai lookup failed for %s: %s" % (os.path.basename(path), e))
+        return None
+
+
+def search(query, kind="LORA", base_model="", limit=8, log=print):
+    """Models on Civitai matching a few words, for one base model ("Pony", "Qwen 2.1"...): [{"name", "kind",
+    "base_model", "file", "size_mb", "url" (its page), "download" (direct file link), "downloads", "tags", "about",
+    "trigger_words"}], most downloaded first. Sends only the search words, the kind and the base model name."""
+    params = {"query": query, "types": kind, "sort": "Most Downloaded", "limit": limit}
+    if base_model:
+        params["baseModels"] = base_model
+    try:
+        data = _get("%s/models?%s" % (API, urllib.parse.urlencode(params)))
+    except Exception as e:
+        log("  Civitai search failed (%s): %s" % (query, e))
+        return []
+    out = []
+    for m in data.get("items") or []:
+        versions = [v for v in m.get("modelVersions") or [] if not base_model or v.get("baseModel") == base_model]
+        if not versions:
+            continue
+        v = versions[0]
+        files = v.get("files") or []
+        f = next((x for x in files if x.get("primary")), files[0] if files else {})
+        if not f.get("name"):
+            continue
+        out.append({"name": m.get("name"), "kind": m.get("type"), "base_model": v.get("baseModel"),
+                    "file": f["name"], "size_mb": round((f.get("sizeKB") or 0) / 1024),
+                    "url": "https://civitai.com/models/%s?modelVersionId=%s" % (m.get("id"), v.get("id")),
+                    "download": v.get("downloadUrl") or f.get("downloadUrl"),
+                    "downloads": (m.get("stats") or {}).get("downloadCount") or 0,
+                    "tags": [t if isinstance(t, str) else t.get("name", "") for t in (m.get("tags") or [])][:8],
+                    "about": _plain(m.get("description"), 300),
+                    "trigger_words": [w for w in (v.get("trainedWords") or []) if w][:6]})
+    return out

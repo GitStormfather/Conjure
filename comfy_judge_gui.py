@@ -75,6 +75,8 @@ def direct_link(url, filename=""):
     last = urllib.parse.unquote(parts.path.rsplit("/", 1)[-1])
     if (filename and last == filename) or last.lower().endswith(MODEL_EXT):
         return link
+    if parts.netloc.endswith("civitai.com") and "/api/download/models/" in parts.path:
+        return link                                   # Civitai's file address (the file name comes with the download)
     return None
 
 
@@ -199,6 +201,9 @@ class Download(threading.Thread):
             token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
             if token and "huggingface.co" in urllib.parse.urlparse(self.url).netloc:
                 headers["Authorization"] = "Bearer " + token      # only sent to Hugging Face, for gated models
+            civ = os.environ.get("CIVITAI_TOKEN") or os.environ.get("CIVITAI_API_KEY")
+            if civ and urllib.parse.urlparse(self.url).netloc.endswith("civitai.com"):
+                headers["Authorization"] = "Bearer " + civ        # only sent to Civitai (some models need a sign-in)
             req = urllib.request.Request(self.url, headers=headers)
             with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
                 total = int(resp.headers.get("Content-Length") or 0)
@@ -226,7 +231,7 @@ class Download(threading.Thread):
             msg = str(e)
             if "401" in msg or "403" in msg:
                 msg += " - this model may need you to sign in and accept its licence on the website first " \
-                       "(or set an HF_TOKEN environment variable)"
+                       "(or set an HF_TOKEN or CIVITAI_TOKEN environment variable)"
             self.report("cancelled" if self.cancelled else "error", 0, 0, msg)
 
 
@@ -244,13 +249,17 @@ class DownloadCard(tk.Frame):
 
         top = tk.Frame(self, bg=CARD)
         top.pack(fill="x", padx=14, pady=(10, 2))
-        tk.Label(top, text="A model needs to be downloaded", bg=CARD, fg=WARN, font=(FONT, 11, "bold")).pack(side="left")
+        sugg = bool(req.get("suggestion"))
+        tk.Label(top, text="A model that may help (scores are stuck below the pass score)" if sugg else
+                 "A model needs to be downloaded", bg=CARD, fg=WARN, font=(FONT, 11, "bold")).pack(side="left")
         tk.Label(self, text=name or req.get("file_kind") or "a model file", bg=CARD, fg=TEXT, font=(FONT, 10, "bold"),
                  anchor="w").pack(fill="x", padx=14)
         info = []
         if req.get("why"): info.append("Why: " + req["why"])
         if folder: info.append("Goes in: " + folder)
-        if req.get("url"): info.append("From: " + req["url"])
+        if req.get("size_mb"): info.append("Size: about %d MB" % req["size_mb"])
+        if req.get("page") or req.get("url"): info.append("From: " + (req.get("page") or req["url"]))
+        if sugg: info.append("The run carries on without it if you skip it (or do not answer within 15 minutes).")
         if req.get("installed"): info.append("Already installed of this kind: " + ", ".join(req["installed"]))
         tk.Label(self, text="\n".join(info), bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
                  wraplength=900).pack(fill="x", padx=14, pady=(2, 6))
@@ -263,18 +272,22 @@ class DownloadCard(tk.Frame):
 
         btns = self.btns = tk.Frame(self, bg=CARD)
         btns.pack(fill="x", padx=12, pady=(0, 10))
-        self.auto_btn = Pill(btns, "Download automatically", command=self.start_download, selected=bool(self.link), bg=CARD)
+        self.auto_btn = Pill(btns, "Download and use it" if sugg else "Download automatically", command=self.start_download,
+                             selected=bool(self.link), bg=CARD)
         self.auto_btn.pack(side="left", padx=2)
         if not self.link:
             self.auto_btn.set(enabled=False)
             tk.Label(btns, text="(no direct file link - use the page)", bg=CARD, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=4)
-        url = (re.search(r"https?://\S+", req.get("url") or "") or [None])[0]
+        url = (re.search(r"https?://\S+", req.get("page") or req.get("url") or "") or [None])[0]
         if url:
             Pill(btns, "Open download page", command=lambda: webbrowser.open(url.rstrip(").,;")), bg=CARD).pack(side="left", padx=2)
         if folder:
             Pill(btns, "Open folder", command=self.open_folder, bg=CARD).pack(side="left", padx=2)
         Pill(btns, "I downloaded it - continue", command=self.cont, bg=CARD).pack(side="left", padx=2)
-        Pill(btns, "Don't download...", command=self.show_deny, bg=CARD).pack(side="left", padx=2)
+        if sugg:
+            Pill(btns, "Skip", command=lambda: self._answer({"decision": "deny", "instructions": "skip"}), bg=CARD).pack(side="left", padx=2)
+        else:
+            Pill(btns, "Don't download...", command=self.show_deny, bg=CARD).pack(side="left", padx=2)
 
         self.deny_row = tk.Frame(self, bg=CARD)
         tk.Label(self.deny_row, text="What should it do instead?", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
@@ -347,6 +360,89 @@ class DownloadCard(tk.Frame):
         self._answer({"decision": "deny", "instructions": text})
 
 
+class PlanCard(tk.Frame):
+    """Shown when a run ends below the pass score: the plan it proposes for the next run, to start with one click."""
+
+    def __init__(self, app, path, plan):
+        super().__init__(app.body, bg=CARD, highlightthickness=1, highlightbackground=WARN)
+        self.app, self.path, self.plan = app, path, plan
+        self.dl = None
+        tk.Label(self, text="Below the pass score (best %s/10) - a plan for the next run" % plan.get("best_score", "?"),
+                 bg=CARD, fg=WARN, font=(FONT, 11, "bold"), anchor="w").pack(fill="x", padx=14, pady=(10, 2))
+        lines = [plan.get("why_it_failed", "")] + ["- " + s for s in plan.get("steps") or []]
+        if plan.get("use_model"): lines.append("Model: " + plan["use_model"])
+        if plan.get("add_loras"): lines.append("LoRAs: " + ", ".join(plan["add_loras"]))
+        if plan.get("prompt_idea"): lines.append("Prompt: " + plan["prompt_idea"])
+        d = plan.get("download") or {}
+        folder = ""
+        if d.get("file"):
+            folder = d.get("folder") or ""
+            lines.append("Download first: %s (%s, about %d MB) - %s" % (d.get("name"), d.get("kind"), d.get("size_mb", 0), d.get("url")))
+        tk.Label(self, text="\n".join(l for l in lines if l), bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
+                 wraplength=900).pack(fill="x", padx=14, pady=(2, 6))
+        self.dest = os.path.join(folder, d["file"]) if folder and d.get("file") else ""
+        self.link = direct_link(d.get("download") or "", d.get("file", "")) if self.dest else None
+        self.bar_row = tk.Frame(self, bg=CARD)
+        self.bar = ttk.Progressbar(self.bar_row, mode="determinate", maximum=1000, style="Dark.Horizontal.TProgressbar")
+        self.bar.pack(side="left", fill="x", expand=True)
+        self.bar_lbl = tk.Label(self.bar_row, text="", bg=CARD, fg=MUTED, font=(FONT, 9), width=34, anchor="e")
+        self.bar_lbl.pack(side="left", padx=(8, 0))
+        btns = self.btns = tk.Frame(self, bg=CARD)
+        btns.pack(fill="x", padx=12, pady=(0, 10))
+        need_dl = bool(self.dest and not os.path.exists(self.dest))
+        self.run_btn = Pill(btns, "Download, then run this plan" if need_dl and self.link else "Run this plan",
+                            command=self.run, selected=True, bg=CARD)
+        self.run_btn.pack(side="left", padx=2)
+        if need_dl:
+            Pill(btns, "Run it without the download", command=lambda: self._start(skip_download=True), bg=CARD).pack(side="left", padx=2)
+            Pill(btns, "Open download page", command=lambda: webbrowser.open(d.get("url")), bg=CARD).pack(side="left", padx=2)
+        Pill(btns, "Dismiss", command=self.dismiss, bg=CARD).pack(side="left", padx=2)
+
+    def run(self):
+        if self.dest and not os.path.exists(self.dest) and self.link:
+            if self.dl:
+                return
+            self.bar_row.pack(fill="x", padx=14, pady=(0, 8), before=self.btns)
+            self.dl = Download(self.link, self.dest, lambda *a: self.app.ui.put(lambda: self.progress(*a)))
+            self.dl.start()
+            self.app.log_line("[window] downloading %s -> %s\n" % (self.link, self.dest))
+            return
+        self._start()
+
+    def progress(self, kind, got, total, extra):
+        if not self.winfo_exists():
+            return
+        if kind == "progress":
+            if total:
+                self.bar["value"] = 1000 * got / total
+                self.bar_lbl.configure(text="%s of %s  -  %s/s" % (human(got), human(total), human(extra)))
+        elif kind == "done":
+            self.app.log_line("[window] download finished: %s\n" % self.dest)
+            self._start()
+        else:
+            self.dl = None
+            self.bar_lbl.configure(text="failed")
+            messagebox.showerror("Download failed", "%s\n\nUse Open download page, save the file in %s, then press "
+                                 "Run this plan." % (extra, os.path.dirname(self.dest)))
+
+    def _start(self, skip_download=False):
+        path = self.path
+        if skip_download and self.plan.get("download"):
+            plan = dict(self.plan, download=None)
+            path = self.path.replace(".json", "_no_download.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(plan, fh, indent=2, ensure_ascii=False)
+        self.app.plan_card = None
+        self.destroy()
+        self.app.run_plan(path, self.plan)
+
+    def dismiss(self):
+        if self.dl:
+            self.dl.cancelled = True
+        self.app.plan_card = None
+        self.destroy()
+
+
 # ---------------------------------------------------------------------------------------------- main window
 class App:
     def __init__(self, root):
@@ -373,6 +469,8 @@ class App:
         self.selected = None
         self.view = "create"
         self.download_card = None
+        self.plan_card = None            # the next plan a run below the pass score proposed
+        self.plan_file = None            # the plan the next run follows (--plan)
         self.start_image = None          # your picture: the next video starts from it, or the next image edits it
         self.chip_path = None
         self._verdicts = {}              # results.json path -> (mtime, data)
@@ -1231,7 +1329,21 @@ class App:
             cmd += ["--set", "aspect_ratio=%s" % self.shape_seg.value]
         if self.start_image:
             cmd += ["--start-image", self.start_image]
+        if self.plan_file:
+            cmd += ["--plan", self.plan_file]
         return cmd
+
+    def run_plan(self, path, plan):
+        """Start the next run with the plan an earlier run proposed (same request and picture)."""
+        if plan.get("request"):
+            self.set_prompt(plan["request"])
+        if plan.get("start_image") and os.path.isfile(plan["start_image"]):
+            self.set_start_image(plan["start_image"])
+        self.plan_file = path
+        try:
+            self.start()
+        finally:
+            self.plan_file = None
 
     def make_or_stop(self):
         if self.proc and self.proc.poll() is None:
@@ -1333,6 +1445,9 @@ class App:
         if self.download_card:
             self.download_card.destroy()
             self.download_card = None
+        if self.plan_card:
+            self.plan_card.destroy()
+            self.plan_card = None
         self._redraw_log()
 
     def set_stage(self, text, detail=""):
@@ -1407,6 +1522,10 @@ class App:
             if self.stopping_since and time.time() - self.stopping_since > 90:
                 self.stopping_since = None
                 self._force_stop()
+        if (self.download_card and self.run_dir and getattr(self.download_card, "req", {}).get("suggestion")
+                and not os.path.exists(os.path.join(self.run_dir, "download_request.json"))):
+            self.download_card.destroy()          # the run stopped waiting for an answer about a suggested model
+            self.download_card = None
         if self.run_dir and not self.download_card:
             req = os.path.join(self.run_dir, "download_request.json")
             resp = os.path.join(self.run_dir, "download_response.json")
@@ -1589,6 +1708,15 @@ class App:
         if self.download_card:
             self.download_card.destroy()
             self.download_card = None
+        plan_path = os.path.join(self.run_dir, "next_plan.json") if self.run_dir else ""
+        if code == 0 and plan_path and os.path.isfile(plan_path) and not self.plan_card:
+            try:
+                with open(plan_path, encoding="utf-8") as fh:
+                    self.plan_card = PlanCard(self, plan_path, json.load(fh))
+                self.plan_card.pack(side="bottom", fill="x", padx=18, pady=(0, 10), before=self.status)
+                self.set_stage("Finished below the pass score - see the plan for the next run")
+            except Exception as e:
+                self.log_line("[window] could not read the next plan: %s\n" % e)
         self.refresh_history()
         if self.best_file:
             for it in self.items:

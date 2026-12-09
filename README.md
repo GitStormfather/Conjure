@@ -33,7 +33,15 @@ No account, no upload, no credits: everything runs on your own computer, with th
   installed models can both do a job well it picks the clearly faster one (and switches mid-run if one has already
   proven itself at the same job several times faster). Speed LoRAs (turbo / lightning / hyper...) are offered to the
   builder as an option only; if the checker finds the pictures clearly worse with one, it is taken out and not used
-  with that model again (setting `turbo_min_quality`).
+  with that model again (setting `turbo_min_quality`). When it starts from a workflow that already does the job, it
+  only writes the new prompt instead of rebuilding step by step, so a run reaches its first pictures in about a minute.
+- **Uses your LoRAs.** It reads what each installed LoRA was made for (its Civitai page, found by the file's fingerprint)
+  and adds the ones that fit the chosen model and match what you asked for.
+- **Looks for help when it is stuck.** When the scores stay below the pass score and stop improving, it searches Civitai
+  for a LoRA (or checkpoint) made for what keeps failing and offers it - a download button, never automatic; the run
+  carries on without it if you skip it (only a few search words and the base model's name are sent). A run that ends
+  below the pass score proposes a plan for the next run (another installed model, LoRAs, a download, other wording),
+  which **Run this plan** starts.
 - **Edit pictures, or bring them to life.** Any picture (one it made, or one of yours) can be edited, or be the first
   frame of a new video. Editing uses an installed model that edits (Qwen Image 2.1, Qwen-Image-Edit, Flux Kontext...),
   found from how its workflow feeds your picture to the model, if there is one, and
@@ -44,6 +52,8 @@ No account, no upload, no credits: everything runs on your own computer, with th
   and say why, and the checker learns your standards.
 - **Asks before downloading.** If no installed model can do what you asked, it shows which model to get and a button
   that downloads it into the right ComfyUI folder - only when you press it.
+- **Live progress.** The window shows the current step: what the builder is doing, which picture is being made (with the
+  sampler's step) and which one the judge is looking at.
 - **Library.** Earlier results, their scores and prompts, ready to reuse.
 
 ## What you need
@@ -87,8 +97,10 @@ Double-click **`Conjure.bat`** (or the desktop shortcut the setup made).
 - **Edit this picture** / **Make a video from this picture** do the same with the selected result.
 - **Disagree** (next to *Why this score*): give the score you would have given and say why. The judge reads your
   corrections before scoring later results, so it learns what you count as a problem. They are kept on your computer
-  in `judge_feedback.json`; open the dialog again to change or remove one. Scoring a result lower than the judge
-  did also takes back the win of the recipe that made it.
+  in `judge_feedback.json`; open the dialog again to change or remove one. While the run is still going, your score
+  replaces the judge's once it finishes the round it is on: it decides the best result and whether the run passes, and
+  the next round is planned from what you said. Scoring a result lower than the judge did also takes back the win of
+  the recipe that made it.
 - **Stop** ends a run cleanly: ComfyUI and the AI models are shut down, and everything made so far is kept.
 - **Activity** shows the full log. **Settings** has the number of rounds, results per round, pass score and more.
 

@@ -1028,7 +1028,7 @@ ENTRY = {"type": "object", "properties": {
     "link_node": {"type": "string"}, "link_slot": {"type": "integer"}},
     "required": ["field", "value", "link_node", "link_slot"]}
 STEP_SCHEMA = {"type": "object", "properties": {
-    "thought": {"type": "string"}, "action": {"type": "string", "enum": ACTIONS},
+    "thought": {"type": "string", "maxLength": 600}, "action": {"type": "string", "enum": ACTIONS},
     "query": {"type": "string"}, "class_type": {"type": "string"}, "node_id": {"type": "string"},
     "entries": {"type": "array", "items": ENTRY}},
     "required": ["thought", "action", "query", "class_type", "node_id", "entries"]}
@@ -1092,7 +1092,7 @@ RULES
 - Entry value is always text, even for numbers ("25") and booleans ("true"). For a link, value is "" and link_slot is the output's slot number. For a literal, link_node is "" and link_slot is 0.
 - The positive prompt text must be written into a text-encode node that feeds the sampler's positive input, in the prompt style the chosen model needs. If the model uses a negative prompt, give it its own text node. Put LoRA trigger words in the prompt.
 - Use only installed node classes and model files. If you need a model file that is not installed, call request_download instead of inventing a filename or skipping the stage silently. The GPU has {vram}: keep the image under about 1.3 megapixels, batch size 1, no more than a couple of heavy extra stages.
-- Think briefly, take ONE action per step, and finish when the graph is complete and check_graph is OK."""
+- Think briefly (thought: one or two short sentences), take ONE action per step, and finish when the graph is complete and check_graph is OK."""
 
 
 class Agent:
@@ -2417,7 +2417,8 @@ class Agent:
                 self.log("  [agent] could not look for speed LoRAs: %s" % e)
             if fast:
                 self.extra = (self.extra + "\n" if self.extra else "") + fast
-                self.log("  [agent] " + fast[:300])
+                for line in fast.splitlines():
+                    self.log("  [agent] " + line[:300])
         if not cands and base and base in unwired:
             name, ref = self.same_family_example(base)
             how = ("No working example uses %s, so build its graph yourself, step by step. Find the loader node that takes "
@@ -2450,6 +2451,55 @@ class Agent:
             "yes" if r.get("negative_prompt_needed") else "no")
         self.log("  [agent] plan: %s" % self.plan.replace("\n", " | ")[:300])
 
+    def fast_build(self):
+        """Started from a working graph for this job, and the plan adds no stage: only the prompt text has to change,
+        so it is written in ONE answer instead of a step-by-step build (each step of a large model takes a minute or
+        more). Returns True when the graph then passes every check; otherwise the normal build carries on."""
+        if not (self.g.nodes and self.locked and not self.stages and not self.problem and self.start_nodes
+                and "FOLLOW THIS PLAN" not in (self.extra or "")):
+            return False
+        pos, neg = comfy_profile.prompt_nodes(self.g.nodes)
+        if not pos:
+            return False
+        neg_now = str(self.g.nodes[neg[0][0]]["inputs"][neg[0][1]]) if neg else ""
+        styles = "\n".join("  %s: %s" % (k, v) for k, v in self.guides.items())
+        prof = self.profile or {}
+        text = ("Write the prompt text for this request. The workflow is already built and works; only its prompt text "
+                "changes.\nUSER REQUEST: %s\nMODEL: %s\nPROMPT STYLES (use the one for this model):\n%s\n"
+                "THE WORKING GRAPH'S OWN PROMPT (copy its FORMAT - layout, quality tags, sections - never its subject):\n%s\n"
+                "%s%s%s\n"
+                "Reply with JSON: positive = the prompt for THIS request in that format; negative = %s." % (
+                    self.goal, ", ".join(main_models(self.g.nodes)), styles,
+                    (self.example_prompt or str(self.g.nodes[pos[0][0]]["inputs"][pos[0][1]]))[:1500],
+                    ("Terms this model's prompt always needs at the start: %s\n" % ", ".join(prof["positive_required"]))
+                    if prof.get("positive_required") else "",
+                    ("Its current negative prompt: %s\n" % neg_now[:600]) if neg else "",
+                    ("NOTES: " + self.extra[:3000]) if self.extra else "",
+                    "generic quality terms only (no subject words), or empty" if neg else "an empty string (this graph has "
+                    "no negative prompt)"))
+        schema = {"type": "object", "additionalProperties": False, "required": ["positive", "negative"],
+                  "properties": {"positive": {"type": "string"}, "negative": {"type": "string"}}}
+        t0 = time.time()
+        r = self.ask(text, schema)
+        if not r or len(str(r.get("positive", "")).strip()) < 3:
+            return False
+        before = copy.deepcopy(self.g.nodes)
+        for nid, f in pos:
+            self.g.nodes[nid]["inputs"][f] = str(r["positive"]).strip()
+        for nid, f in neg:
+            self.g.nodes[nid]["inputs"][f] = str(r.get("negative") or "").strip()
+        for note in comfy_profile.enforce(self.g.nodes, self.profile):
+            self.log("  [agent] " + note)
+        p = self.problems() + ["denoise lowered: " + n for n in self.noisy_denoise()]
+        if p:
+            self.g = Graph(before)
+            self.log("  [agent] quick build (prompt only) did not pass its checks - building step by step: %s" % _short("; ".join(p), 200))
+            return False
+        self.done = True
+        self.final_thought = "started from a working graph for this job; only the prompt text was written"
+        self.log("  [agent] quick build: the working graph needed only its prompt text (%d s)" % (time.time() - t0))
+        return True
+
     def run(self):
         fails, last = 0, None
         if not self.g.nodes: self.make_plan()
@@ -2460,8 +2510,14 @@ class Agent:
                     self.log("  [agent] " + note)
         except Exception as e:
             self.log("  [agent] could not build a prompting profile: %s" % e)
-        for step in range(1, self.max_steps + 1):
+        try:
+            quick = self.fast_build()
+        except Exception as e:
+            quick = False
+            self.log("  [agent] quick build failed (%s) - building step by step" % e)
+        for step in range(1, 0 if quick else self.max_steps + 1):
             self.step = step
+            t_step = time.time()
             res = self.ask(self._prompt(step), STEP_SCHEMA)
             if not res or res.get("action") not in ACTIONS:
                 fails += 1
@@ -2489,7 +2545,7 @@ class Agent:
             detail = res.get("class_type") or res.get("query") or res.get("node_id") or ""
             lines = (obs or "").splitlines() or [""]
             head = lines[0] + (" " + lines[1].lstrip("- ") if lines[0].rstrip().endswith(":") and len(lines) > 1 else "")
-            self.log("  [agent] %02d %s %s -> %s" % (step, res["action"], _short(detail, 40), _short(head, 200 if head is not lines[0] else 90)))
+            self.log("  [agent] %02d %s %s -> %s  (%d s)" % (step, res["action"], _short(detail, 40), _short(head, 200 if head is not lines[0] else 90), time.time() - t_step))
             self.history.append("%d. %s(%s)\n   result: %s" % (step, res["action"], _short(
                 json.dumps({k: v for k, v in res.items() if k not in ("thought", "action") and v not in ("", [], 0)}), 300), _short(obs, 1800)))
             if not self.done and self.g.nodes and not self.problems(final=False):

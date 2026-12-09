@@ -61,6 +61,22 @@ def relevant(tag, *texts):
     return bool(need) and need <= have
 
 
+def negates(tag, phrase):
+    """True when the tag says the opposite of a word the phrase uses: 'faceless' or 'no hands' for 'clock face' /
+    'hands on the clock' (unless the phrase itself says without / no / -less)."""
+    p = norm(phrase).replace("_", " ")
+    if re.search(r"\b(no|without|lacking|missing)\b|less\b", p):
+        return False
+    words = set(p.split())
+    t = norm(tag).replace("_", " ").split()
+    for i, w in enumerate(t):
+        if w.endswith("less") and len(w) > 6 and (w[:-4] in words or w[:-4] + "s" in words):
+            return True
+        if w in ("no", "without") and i + 1 < len(t) and (t[i + 1] in words or t[i + 1].rstrip("s") in words):
+            return True
+    return False
+
+
 COUNT_TAGS = {"1girl", "1boy", "solo", "2girls", "2boys", "3girls", "3boys", "multiple_girls", "multiple_boys", "1other", "no_humans"}
 
 

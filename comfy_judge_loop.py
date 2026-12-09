@@ -49,6 +49,10 @@ CFG = {
     "max_improves":   2,        # most graph changes of this kind per workflow
     "turbo_min_quality": 6.0,   # a speed LoRA (turbo / lightning / hyper / LCM ...) whose pictures the judge rates below this quality is removed and not suggested for that model again (0 = never)
     "speed_tries":    1,        # build mode: most times one run drops a workflow for another proven model that was measured to be several times faster (0 = never)
+    "suggest_models": True,     # scores stuck below the pass score: look on Civitai for a LoRA or checkpoint made for what keeps failing and offer it (sends only a few search words and the base model name)
+    "suggest_after":  2,        # rounds in a row without a better score before models are suggested
+    "suggest_wait_s": 900,      # how long a run waits for your answer to a suggested model before carrying on without it
+    "next_plan":      True,     # a run that ends below the pass score proposes a new plan you can start with one click
     "repair_tries":   3,        # times a graph that ComfyUI refuses to run is sent back to the builder to fix
     "example_dirs":   [],       # folders of API-format workflows the builder may read/copy (default: the folder of workflow_file)
     "rebuild_after":  4,        # build mode: rounds without a better score before switching to another model (0 = never)
@@ -572,13 +576,16 @@ def tagify(prompt, goal, missing=()):
     if not b:
         return prompt
     terms = comfy_tags.split_prompt(prompt)
-    out, unknown = [], []
+    out, unknown, negated = [], [], []
     for t, w in terms:
         n = comfy_tags.norm(t)
         if comfy_tags.CONTROL.match(n) or re.search(PROTECTED, t) or "<" in t or "embedding:" in t:
             out.append((t, w))
             continue
         c = comfy_tags.canonical(b, t)
+        if re.match(r"(no|not|without|avoid)\s", n.replace("_", " ")) and not (c and comfy_tags.norm(c).startswith("no_")):
+            negated.append(t)               # "no roman numerals" would become the tag "roman numeral": the opposite
+            continue
         if c:
             out.append((comfy_tags.show(c), w))
         else:
@@ -594,13 +601,14 @@ def tagify(prompt, goal, missing=()):
         if missing:
             miss_txt += "\n" + "\n".join("  CANDIDATES for %r: %s" % (m, ", ".join(comfy_tags.show(c) for c in comfy_tags.candidates(b, m, 10)))
                                           for m in missing)
-        r = ask_json(TAG_ASK.format(goal=goal, phrases=phrases, missing=miss_txt), "tags" if asked else "stress") or {}
+        r = ask_json(TAG_ASK.format(goal=goal, phrases=phrases, missing=miss_txt), "tags" if asked else "stress", think_first=False) or {}   # a pick from listed tags: no long thinking
         for u in asked:
             got = (r.get("tags") or {}).get(u) or []
             tags = [x for x in (comfy_tags.canonical(b, x) for x in (got if isinstance(got, list) else [got])) if x]
             if not comfy_tags.relevant(u, goal):
                 # a phrase the request never said (added while revising): its tags must say that phrase's words
                 tags = [x for x in tags if comfy_tags.fits_phrase(b, x, u)]
+            tags = [x for x in tags if not comfy_tags.negates(x, u)]      # "clock face" must not become "faceless"
             _TAG_CACHE[u] = tags + [x for x in comfy_tags.pose_tags(b, u, tags) if x not in tags]
         # a stressed tag must be about what the request or the judge said: 'finger in mouth' missing must not bring in
         # 'fingerless gloves' or 'fingernails'
@@ -644,6 +652,8 @@ def tagify(prompt, goal, missing=()):
     # score tags first, as Pony was trained
     new.sort(key=lambda tw: 0 if comfy_tags.norm(tw[0]).startswith("score_") else 1)
     result = comfy_tags.join_prompt(new)
+    if negated:
+        notes.append("left out %s (a tag cannot say \"no\"; that belongs in the negative prompt)" % ", ".join(repr(x) for x in negated))
     if notes:
         print("  tags: " + "; ".join(notes))
     return result
@@ -2386,9 +2396,10 @@ def judge_image(path, goal, used, negative=""):
 def guide_file():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "syntax_guides.json")
 
-def ask_json(text, needed):
+def ask_json(text, needed, think_first=None):
     """Ask the loaded judge a text question; returns a dict containing the needed key, or None."""
-    for think in ((True, False) if CFG["judge_reasoning"] else (False, False)):
+    first = CFG["judge_reasoning"] if think_first is None else think_first
+    for think in ((True, False) if first else (False, True) if think_first is False else (False, False)):
         payload = {"model": JUDGE_ID, "temperature": 0.2, "max_tokens": 5000,
                    "messages": [{"role": "user", "content": text}]}
         if not think: payload["reasoning_effort"] = "none"
@@ -2702,6 +2713,260 @@ def speed_hint(base_file, info):
                      name, (" (made for %d steps)" % steps) if steps else "",
                      ("%d steps" % steps) if steps else "the few steps its name or guide gives"))
     return text
+
+
+def lora_about(name):
+    """What is known about an installed LoRA: your notes, and what its Civitai page says it was made for."""
+    about = {}
+    if CFG["lora_choices"].get(name):
+        about["your_notes"] = CFG["lora_choices"][name]
+    path = comfy_profile.find_file(name, FILE_DIRS["loras"]) if FILE_DIRS["loras"] else None
+    if path and os.path.isfile(path) and CFG["research_syntax"] != "never":
+        ci = comfy_civitai.lora_info(path, print) or {}
+        for k in ("name", "trigger_words", "tags", "about", "strength"):
+            if ci.get(k):
+                about["civitai_" + k if k == "name" else k] = ci[k]
+    return about
+
+
+def lora_hint(base_file, info):
+    """A note for the builder: the installed LoRAs made for this base model and what each was made for, so it adds
+    the ones the request needs (they often draw an action, pose or style far better than the base model alone)."""
+    if not CFG["tune_loras"] or not base_file:
+        return ""
+    base_path = comfy_profile.find_file(base_file, FILE_DIRS["models"])
+    try:
+        bad = comfy_recipes.bad_speed_loras(base_file)
+    except Exception:
+        bad = {}
+    rows = []
+    for name in installed_loras(info):
+        if name in bad or comfy_templates.SPEED_LORA.search(comfy_models.base(name)):
+            continue                                  # speed LoRAs are covered by the speed note
+        if CFG["lora_choices"] and name not in CFG["lora_choices"]:
+            continue
+        lp = comfy_profile.find_file(name, FILE_DIRS["loras"])
+        if not lp or comfy_profile.lora_fit(base_path, lp)[0] != "ok":
+            continue
+        about = lora_about(name)
+        rows.append("- %s: %s" % (name, " ".join(json.dumps(about, ensure_ascii=False).split()) if about else "nothing known about it"))
+    if not rows:
+        return ""
+    return ("LoRAs installed for %s (what each was made for):\n%s\nIf one of them is made for something this request "
+            "asks for (an action, pose, body part, object, character, clothing or style that the base model alone may draw "
+            "poorly), add it right after the model loader with a LoRA loader node, at the strength its notes recommend "
+            "(else 0.8), and put its trigger words in the prompt; list each LoRA you will add under extra_stages in your "
+            "plan (\"LoRA <file name>\"). Do not add LoRAs unrelated to the request: an unrelated "
+            "LoRA changes the picture in unwanted ways." % (comfy_models.base(base_file), "\n".join(rows[:20])))
+
+
+PLAN = {}                          # a next_plan.json this run follows (--plan)
+
+
+def plan_note(plan):
+    """The builder's instructions from a plan an earlier run proposed."""
+    parts = ["FOLLOW THIS PLAN (an earlier run of this request reached only %s/10: %s):" % (
+        plan.get("best_score", "?"), plan.get("why_it_failed", ""))]
+    parts += ["- " + str(s) for s in plan.get("steps") or []]
+    if plan.get("use_model"):
+        parts.append("- use the base model %s" % plan["use_model"])
+    loras = list(plan.get("add_loras") or [])
+    d = plan.get("download") or {}
+    if d.get("file") and d.get("kind") == "LORA":
+        loras.append(d["file"] + (" (trigger words: %s)" % ", ".join(d["trigger_words"]) if d.get("trigger_words") else ""))
+    elif d.get("file"):
+        parts.append("- use the base model %s (just downloaded)" % d["file"])
+    if loras:
+        parts.append("- add these LoRAs right after the model loader (strength 0.8 unless their notes say otherwise; list "
+                     "each under extra_stages): %s" % "; ".join(loras))
+    if plan.get("prompt_idea"):
+        parts.append("- prompt: %s" % plan["prompt_idea"])
+    return "\n".join(parts)
+
+
+SEARCH_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["queries"],
+                 "properties": {"queries": {"type": "array", "items": {"type": "string"}}}}
+PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["picks"], "properties": {"picks": {
+    "type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["number", "why"],
+                               "properties": {"number": {"type": "integer"}, "why": {"type": "string"}}}}}}
+
+
+def base_files(info):
+    """Installed base model files (checkpoints, diffusion models, GGUF unets), as ComfyUI lists them."""
+    out = []
+    for cls, meta in (info or {}).items():
+        if "Loader" not in cls or re.search(r"Lora|Clip|CLIP|VAE|Vae|Control|Upscale|Detector|SAM|Style|IPAdapter", cls):
+            continue
+        for key, spec in ((meta.get("input") or {}).get("required") or {}).items():
+            if re.search(r"ckpt_name|unet_name|gguf_name|model_name", key) and isinstance(spec, list) and spec and isinstance(spec[0], list):
+                out += [x for x in spec[0] if isinstance(x, str) and x not in out and re.search(r"\.(safetensors|ckpt|gguf|pt|bin)$", x, re.I)]
+    return out
+
+
+def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
+    """Models on Civitai that may fix what keeps failing: LoRAs (and checkpoints) made for the base model in use.
+    Asks the loaded LM Studio model for search words and then which results really fit. Returns [{... "why"}]."""
+    if CFG["research_syntax"] == "never" or not CFG["suggest_models"]:
+        return []
+    base = (comfy_agent.main_models(wf) or [""])[0]
+    bm = (civitai_entry(base) or {}).get("base_model")
+    if not bm:
+        print("  cannot look for models that may help: Civitai does not know which base model %s is" % base)
+        return []
+    q = ask_schema("A picture generator (base model %s) keeps failing this request: %s\nWhat the judge says is wrong: "
+                   "%s\nGive 1 to 3 short Civitai search phrases (1-3 words each) for a LoRA or model made to draw what "
+                   "fails (the action, pose, object or style), most specific first. JSON {\"queries\": [...]}."
+                   % (bm, goal, "; ".join(complaints)[:600] or "(scores are low)"), SEARCH_SCHEMA)
+    queries = [str(x).strip() for x in (q or {}).get("queries", []) if str(x).strip()][:3]
+    if not queries:
+        return []
+    have = {os.path.basename(str(n).replace("\\", "/")).lower() for n in installed_loras(info) + base_files(info)}
+    cands, seen = [], set(skip)
+    for query in queries:
+        # a checkpoint can only replace a checkpoint loader's file (a separate diffusion model + encoders is another graph)
+        for kind in ("LORA", "Checkpoint") if any("ckpt_name" in n.get("inputs", {}) for n in wf.values()) else ("LORA",):
+            for r in comfy_civitai.search(query, kind, bm, 6):
+                if r["file"].lower() in have or r["url"] in seen:
+                    continue
+                seen.add(r["url"])
+                cands.append(r)
+    print("  searched Civitai (%s, for %s): %d model(s) not installed yet" % ("; ".join(queries), bm, len(cands)))
+    if not cands:
+        return []
+    listing = "\n".join("%d. %s [%s, %d MB, %d downloads] tags: %s. %s%s" % (
+        i, c["name"], c["kind"], c["size_mb"], c["downloads"], ", ".join(c["tags"]), c["about"][:220],
+        (" Trigger words: " + ", ".join(c["trigger_words"])) if c["trigger_words"] else "") for i, c in enumerate(cands[:20]))
+    p = ask_schema("Request: %s\nWhat keeps failing: %s\nThese models on Civitai fit the base model in use. Which of them "
+                   "are clearly MADE FOR what fails (judge by name, tags and description; a character, a costume or an "
+                   "unrelated style does not help)? Give up to %d numbers, best first, each with a short reason; an empty "
+                   "list when none fits.\n%s\nJSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
+                   % (goal, "; ".join(complaints)[:600], most, listing), PICK_SCHEMA)
+    out = []
+    for pick in (p or {}).get("picks", [])[:most]:
+        n = pick.get("number")
+        if isinstance(n, int) and 0 <= n < min(20, len(cands)) and cands[n] not in out:
+            out.append(dict(cands[n], why=str(pick.get("why") or "")[:300]))
+    return out
+
+
+def ask_user_model(run_dir, pick, folder):
+    """Offer one suggested model in the window (or console) and wait up to suggest_wait_s for an answer.
+    Returns "continue" (it is downloaded), "deny", or "timeout"."""
+    req, resp = os.path.join(run_dir, "download_request.json"), os.path.join(run_dir, "download_response.json")
+    for f in (resp,):
+        if os.path.isfile(f): os.remove(f)
+    spec = {"suggestion": True, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
+            "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"],
+            "why": "%s - %s" % (pick["name"], pick.get("why") or "made for what keeps failing")}
+    with open(req, "w", encoding="utf-8") as fh:
+        json.dump(spec, fh, indent=2, ensure_ascii=False)
+    print("\n  A MODEL THAT MAY HELP: %s (%s, %d MB)\n    why: %s\n    page: %s\n    save it as: %s\n  WAITING up to %d min "
+          "for an answer (Download in the window, or write download_response.json)" % (
+              pick["name"], pick["kind"], pick["size_mb"], spec["why"], pick["url"], os.path.join(folder, pick["file"]),
+              CFG["suggest_wait_s"] // 60))
+    t0 = time.time()
+    answer = "timeout"
+    while time.time() - t0 < CFG["suggest_wait_s"]:
+        if os.path.isfile(resp):
+            try:
+                with open(resp, encoding="utf-8") as fh:
+                    answer = "continue" if str(json.load(fh).get("decision", "")).lower() in ("continue", "yes", "downloaded") else "deny"
+            except Exception:
+                answer = "deny"
+            break
+        time.sleep(1)
+    for f in (req, resp):
+        try: os.remove(f)
+        except OSError: pass
+    print("  answer: %s" % {"continue": "downloaded", "deny": "not wanted", "timeout": "none in time - carrying on without it"}[answer])
+    return answer
+
+
+def use_new_model(wf, pick, prompt):
+    """Put a model the user just downloaded into the graph: a LoRA right after the model loader (strength 0.8, its
+    trigger words added to the prompt), a checkpoint in place of the current one. Returns (prompt, note) or None."""
+    name = pick["file"]
+    if pick["kind"] == "LORA":
+        targets = model_targets(wf)
+        if not targets:
+            return None
+        add_lora(wf, name, 0.8, next(iter(targets)))
+        words = [w for w in pick.get("trigger_words") or [] if w.lower() not in prompt.lower()][:3]
+        return (prompt.rstrip(" ,") + (", " + ", ".join(words) if words else ""),
+                "added the downloaded LoRA %s (strength 0.8)%s" % (name, (" with its trigger words " + ", ".join(words)) if words else ""))
+    for n in wf.values():
+        for k, v in n.get("inputs", {}).items():
+            if k == "ckpt_name" and isinstance(v, str):
+                n["inputs"][k] = name
+                return prompt, "switched the checkpoint to the downloaded %s" % name
+    return None
+
+
+NEXT_SCHEMA = {"type": "object", "additionalProperties": False,
+               "required": ["why_it_failed", "steps", "use_model", "add_loras", "download", "prompt_idea"],
+               "properties": {"why_it_failed": {"type": "string"}, "steps": {"type": "array", "items": {"type": "string"}},
+                              "use_model": {"type": "string"}, "add_loras": {"type": "array", "items": {"type": "string"}},
+                              "download": {"type": "integer"}, "prompt_idea": {"type": "string"}}}
+
+
+def propose_next(goal, history, best, wf, info, picks, task):
+    """After a run that missed the pass score: a new plan for the next run (saved as next_plan.json by the caller)."""
+    rounds = []
+    for h in history:
+        if "best_score" in h:
+            rounds.append("round %d: best %.1f; problems %s; LoRAs %s; %s" % (
+                h["round"], h["best_score"], json.dumps(h.get("problems_seen") or {}, ensure_ascii=False)[:300],
+                ", ".join(str(x) for x in h.get("loras") or []) or "none",
+                h.get("note") or "; ".join(str(x) for x in h.get("changes_made") or [])[:200]))
+        elif h.get("user_corrections"):
+            rounds.append("the user corrected scores: %s" % json.dumps(h["user_corrections"], ensure_ascii=False)[:400])
+        elif h.get("note"):
+            rounds.append(str(h["note"])[:200])
+    try:
+        book = comfy_recipes.load()
+        times, proven = comfy_recipes.timings(task, book), comfy_recipes.proven(task, book)
+    except Exception:
+        times, proven = {}, []
+    installed = base_files(info)
+    models = []
+    video = task.startswith("video") or (CFG.get("media") == "video")
+    for m in installed[:60]:
+        arch = comfy_models.arch_of(m, comfy_profile.find_file(m, FILE_DIRS["models"]))
+        if arch and comfy_models.is_video_arch(arch) != video:
+            continue                                  # a video model cannot make this picture (and the reverse)
+        tag = ["architecture " + arch] if arch else []
+        if m in proven: tag.append("passed this kind of job before")
+        if m in times: tag.append("about %d s per output" % times[m])
+        models.append(m + (" (%s)" % ", ".join(tag) if tag else ""))
+    used = (comfy_agent.main_models(wf) or [""])[0]
+    fits = [n for n in installed_loras(info) if comfy_profile.lora_fit(comfy_profile.find_file(used, FILE_DIRS["models"]),
+                                                                       comfy_profile.find_file(n, FILE_DIRS["loras"]))[0] == "ok"]
+    loras = ["%s: %s" % (n, json.dumps(lora_about(n), ensure_ascii=False)[:250]) for n in fits[:20]]
+    offers = "\n".join("%d. %s [%s, %d MB] - %s" % (i, p["name"], p["kind"], p["size_mb"], p.get("why", ""))
+                       for i, p in enumerate(picks)) or "(none found)"
+    text = ("A run did not reach the pass score. Plan the NEXT run so it does better.\nREQUEST: %s\nMODEL USED: %s\n"
+            "BEST SCORE: %.1f/10; what was still wrong: %s\nROUNDS:\n%s\nINSTALLED BASE MODELS:\n%s\n"
+            "INSTALLED LORAS THAT FIT %s:\n%s\nMODELS ON CIVITAI THAT MAY HELP (not installed):\n%s\n"
+            "Architectures differ: those with a large language-model text encoder (qwen_image, flux, chroma, zimage) follow "
+            "long instructions, exact text, numbers, counts and spatial layouts far better than tag-trained ones (sdxl - "
+            "Pony, Illustrious - and sd15); when the failure is of that kind, another installed model is usually the fix, "
+            "not more steps or other wording.\n"
+            "Answer with JSON: why_it_failed = one or two plain sentences; steps = 2 to 5 short concrete steps for the next "
+            "run; use_model = the installed base model file to use (the same one, or another installed one that is "
+            "likely to do better), exactly as listed; add_loras = installed LoRA file names to add (only ones made for "
+            "what fails), exactly as listed; download = the number of the Civitai model to download first, or -1; "
+            "prompt_idea = how to word the prompt differently, or an empty string." % (
+                goal, used, best["score"], "; ".join(str(x) for x in list(best.get("missing") or []) + list(best.get("wrong") or []))[:500],
+                "\n".join(rounds)[:3000] or "(none)", "\n".join(models) or "(unknown)", used, "\n".join(loras) or "(none)", offers))
+    r = ask_schema(text, NEXT_SCHEMA)
+    if not r:
+        return None
+    r["use_model"] = r["use_model"] if r.get("use_model") in installed else ""
+    r["add_loras"] = [x for x in r.get("add_loras") or [] if x in fits]
+    d = r.get("download")
+    r["download"] = picks[d] if isinstance(d, int) and 0 <= d < len(picks) else None
+    r["steps"] = [str(s) for s in r.get("steps") or []][:5]
+    return r
 
 
 # how guides name each family; used to catch a guide written for a same-named model of another architecture
@@ -3141,7 +3406,7 @@ def lora_relevant(name, about, goal):
     if (about or {}).get("your_notes"):
         return ""
     known = _words(os.path.splitext(os.path.basename(str(name).replace("\\", "/")))[0])
-    for key in ("modelspec.trigger_phrase", "common_training_tags"):
+    for key in ("modelspec.trigger_phrase", "common_training_tags", "civitai_name", "trigger_words", "tags"):
         v = (about or {}).get(key)
         known += _words(" ".join(v) if isinstance(v, list) else v or "")
     want = _words(goal)
@@ -3355,7 +3620,7 @@ def fitting_loras(wf, catalog):
         if any(name in comfy_recipes.bad_speed_loras(b) for b in bases):
             continue                    # made this model's pictures clearly worse before
         if "ok" in verdicts or all(v == "unknown" for v in verdicts):
-            out[name] = about
+            out[name] = dict(about, **lora_about(name))     # with what its Civitai page says it is for
     return out
 
 
@@ -3577,6 +3842,7 @@ def main():
     ap.add_argument("--prompt", help="the prompt to satisfy (required unless --check)")
     ap.add_argument("--workflow", help="use this API-format workflow file instead of building one (sets workflow_mode to file)")
     ap.add_argument("--build-only", action="store_true", help="build the workflow from --prompt, save it, and stop (no generation)")
+    ap.add_argument("--plan", metavar="FILE", help="follow a next_plan.json that an earlier run proposed")
     ap.add_argument("--style", help="override prompt_style")
     kind = ap.add_mutually_exclusive_group()
     kind.add_argument("--video", action="store_true", help="make a video (build mode), whatever the prompt says")
@@ -3625,6 +3891,9 @@ def main():
     if a.setup_audio:
         load_audio_models(download=True)
         print("Audio models saved in %s" % CFG["audio_models_dir"]); return
+    if a.plan:
+        with open(a.plan, encoding="utf-8") as fh:
+            PLAN.update(json.load(fh))
     if a.workflow: CFG["workflow_file"] = a.workflow; CFG["workflow_mode"] = "file"
     if a.style: CFG["prompt_style"] = a.style
     if a.video: CFG["media"] = "video"
@@ -3700,6 +3969,8 @@ def main():
     last_built, repairs, fallback, last_error, improves = {}, 0, None, "", 0
     turbo_drops = 0                                       # times this run removed a speed LoRA that cost quality
     speed_tries = 0                                       # times this run asked the builder to make a slow workflow faster
+    suggested = []                                        # models this run already offered (Civitai pages)
+    offered = []                                          # suggestion searches done this run (one per run)
     made = {}                                             # what led to the round being run
     kept_seed = None                      # set when the judge wants to reuse a seed
     comfy_proc = None
@@ -3773,6 +4044,8 @@ def main():
         """Build (or repair) a workflow. ComfyUI answers what is installed, then only LM Studio runs.
         Returns True when a workflow was adopted."""
         nonlocal comfy_proc, info, catalog, current_option
+        if PLAN and not problem:
+            notes = (notes + " " if notes else "") + plan_note(PLAN)
         if comfy_proc is None or comfy_proc.poll() is not None:
             comfy_proc = start_comfy(gate)
         if CFG.get("start_image") and not START["name"]:
@@ -3876,7 +4149,7 @@ def main():
                         on_download=on_download if CFG["ask_download"] else None,
                         media=media, library=library.get("lib"), start_image=START["name"], community=civitai_entry,
                         research_wiring=research_wiring if CFG["research_syntax"] != "never" else None,
-                        speed_hint=lambda b: speed_hint(b, info),
+                        speed_hint=lambda b: "\n".join(t for t in (speed_hint(b, info), lora_hint(b, info)) if t),
                         notes=(notes + (" " if notes else "") + (EDIT_BUILD if editing() else START_BUILD) % START["name"]
                                + ((" THE USER'S PICTURE (as the vision model saw it): %s If the picture is changed with "
                                    "image-to-image, use a base model that draws in this art style (an anime picture needs an "
@@ -4258,6 +4531,43 @@ def main():
                 wf = turbo_wf
                 adopt(wf)
                 start_lms()          # the build step unloaded the judge model; the planning step below needs it
+            if (not done and build_mode and CFG["suggest_models"] and rnd < CFG["max_rounds"] and rnd >= CFG["suggest_after"]
+                    and since_improve >= 1 and not offered):
+                # several rounds below the pass score and the last one did not improve: maybe the model cannot draw it
+                # without help - look for a LoRA or checkpoint made for what keeps failing, and offer it
+                complaints = [str(x) for x in list(stage_best.get("missing") or []) + list(stage_best.get("wrong") or [])
+                              if not str(x).startswith("defect (")] if stage_best else []
+                try:
+                    picks = model_suggestions(goal, complaints, wf, info, skip=suggested)
+                except Exception as e:
+                    picks = []
+                    print("  could not look for models that may help: %s" % e)
+                offered.extend(picks or [{"url": "-"}])
+                for pick in picks[:1]:
+                    suggested.append(pick["url"])
+                    folders = FILE_DIRS["folders"].get("loras" if pick["kind"] == "LORA" else "checkpoints") or []
+                    if not folders:
+                        print("  no %s folder known - cannot offer %s" % (pick["kind"], pick["name"])); break
+                    if ask_user_model(run_dir, pick, folders[0]) != "continue":
+                        history.append({"round": rnd, "note": "the user did not download the suggested %s" % pick["name"]})
+                        break
+                    if not os.path.isfile(os.path.join(folders[0], pick["file"])):
+                        print("  %s is not in %s - carrying on without it" % (pick["file"], folders[0])); break
+                    try:
+                        used = use_new_model(wf, pick, active_prompt)
+                    except Exception as e:
+                        used = None
+                        print("  could not add %s to the workflow: %s" % (pick["file"], e))
+                    if used:
+                        active_prompt, note = used
+                        print("  " + note)
+                        info, catalog = None, {}        # re-read at the next round, so the new file is listed
+                        stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
+                        stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
+                        made = {"note": note}
+                        offered.append({"used": True})
+                if offered and offered[-1].get("used"):
+                    continue
             # a graph change only helps with picture QUALITY; what the subject does, faces or sounds like is the prompt's job
             graph_fixable = bool(stage_best) and (bool(re.search(
                     r"blur\w*|smear\w*|soft|mush\w*|low (detail|quality|resolution)|lacks? (detail|definition|texture)|noise|noisy|"
@@ -4352,7 +4662,9 @@ def main():
                         print("  relation still missed - trying a camera description instead of the failed wording")
             if plan is not None and not done and rnd < CFG["max_rounds"] and SYNTAX.get("name") in TAG_STYLES:
                 base_prompt = str(plan.get("prompt") or "").strip() or stage_best["prompt"]
-                plan["prompt"] = tagify(base_prompt, goal, req_miss)
+                # only what is MISSING gets more weight: a "wrong" item (an unwanted hand) must never be stressed
+                absent = [w for w in rnd_best.get("missing") or [] if not str(w).startswith("defect (")]
+                plan["prompt"] = tagify(base_prompt, goal, absent)
             stop_lms(baseline, idle)
             if done:
                 print("\nPASS: score %.1f >= %s" % (best["score"], CFG["pass_threshold"]))
@@ -4420,6 +4732,40 @@ def main():
                                          list(best.get("missing") or []) + list(best.get("wrong") or []))
             except Exception as e:
                 print("  could not update the learned recipes: %s" % e)
+        if best and best_wf and build_mode and CFG["next_plan"] and best["score"] < CFG["pass_threshold"] and run_dir:
+            # missed the pass score: plan the next run (another model, LoRAs, a download, other wording) and offer it
+            try:
+                print("\nPlanning what to try next...")
+                if comfy_proc is None or comfy_proc.poll() is not None:
+                    comfy_proc = start_comfy(gate)          # the planner needs the list of installed files
+                if not info:
+                    info = http_json(base + "/object_info", timeout=120)
+                    find_dirs(base)
+                comfy_proc = release_comfy(gate, comfy_proc, baseline)
+                start_lms()
+                complaints = [str(x) for x in list(best.get("missing") or []) + list(best.get("wrong") or [])]
+                picks = [p for p in offered if p.get("file")] or model_suggestions(goal, complaints, best_wf, info, skip=suggested)
+                nxt = propose_next(goal, history, best, best_wf, info, picks, comfy_recipes.task_of(best_wf))
+                if nxt:
+                    if nxt.get("download"):
+                        where = FILE_DIRS["folders"].get("loras" if nxt["download"]["kind"] == "LORA" else "checkpoints") or [""]
+                        nxt["download"]["folder"] = where[0]
+                    nxt.update(request=goal, run=os.path.basename(run_dir), best_score=best["score"],
+                               start_image=CFG.get("start_image") or "", media=CFG.get("media") or "")
+                    with open(os.path.join(run_dir, "next_plan.json"), "w", encoding="utf-8") as fh:
+                        json.dump(nxt, fh, indent=2, ensure_ascii=False)
+                    print("\n=== NEXT PLAN | %s" % nxt["why_it_failed"])
+                    for s in nxt["steps"]:
+                        print("  - %s" % s)
+                    if nxt["use_model"]: print("  model: %s" % nxt["use_model"])
+                    if nxt["add_loras"]: print("  LoRAs: %s" % ", ".join(nxt["add_loras"]))
+                    if nxt["download"]: print("  download first: %s (%s)" % (nxt["download"]["name"], nxt["download"]["url"]))
+                    if nxt["prompt_idea"]: print("  prompt: %s" % nxt["prompt_idea"])
+                    print("  (saved as next_plan.json - start it with --plan, or Run this plan in the window)")
+                else:
+                    print("  no usable plan came back")
+            except Exception as e:
+                print("  could not plan the next run: %s" % e)
     finally:
         gate.kill_all()
         run_lms(["unload", "--all"])
