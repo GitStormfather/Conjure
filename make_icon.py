@@ -17,19 +17,28 @@ DOTS = [(274, 79), (316, 85), (297, 86), (284, 106), (298, 108), (254, 120), (37
         (325, 144), (380, 161), (344, 163), (316, 165), (350, 182), (302, 183)]
 TOP_LEFT, BOTTOM_RIGHT = (110, 52, 198), (52, 66, 192)
 NODE_R, LINE_W, DOT_R = 19, 9, 4.3
-SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+SIZES = [16, 20, 24, 30, 32, 36, 40, 48, 64, 128, 256]
+# small sizes are drawn on whole pixels: (node width, line width) in pixels, chosen by eye at each size
+PIXEL = {16: (2, 1), 20: (3, 1), 24: (3, 1), 30: (4, 2), 32: (4, 2), 36: (4, 2)}
 
 
 def render(size):
-    ss = 8                                                      # drawn 8x larger, then smoothed down
+    ss = 8                                                      # drawn 8x larger, then averaged down
     big = size * ss
-    # small icons get thicker strokes: a 9 px line in 400 is under 1 pixel at 32
-    view = 400                                                  # the symbol spans x 19-384, y 60-348: centred on it
-    k = big / view
-    cx, cy = 201.5, 204
-    line_w = max(LINE_W * k, {16: 1.0, 20: 1.1, 24: 1.25, 32: 1.4, 40: 1.6, 48: 1.8}.get(size, 0) * ss)
-    node_r = max(NODE_R * k, {16: 1.25, 20: 1.4, 24: 1.6, 32: 1.95, 40: 2.25, 48: 2.6}.get(size, 0) * ss)
-    p = lambda pt: ((pt[0] - cx) * k + big / 2, (pt[1] - cy) * k + big / 2)
+    cx, cy = 201.5, 204                                         # the symbol spans x 19-384, y 60-348: centred on it
+    k = size / 400.0
+    if size in PIXEL:
+        node_d, line_w = PIXEL[size]
+        half = 0.0 if node_d % 2 == 0 else 0.5                  # even widths sit on pixel edges, odd ones on centres
+
+        def p(pt):
+            x, y = (pt[0] - cx) * k + size / 2, (pt[1] - cy) * k + size / 2
+            return ((round(x - half) + half) * ss, (round(y - half) + half) * ss)
+        node_r, line_w = node_d * ss / 2.0, line_w * ss
+        dot_r = (1 if size < 30 else 2) * ss / 2.0
+    else:
+        p = lambda pt: ((pt[0] - cx) * k * ss + big / 2, (pt[1] - cy) * k * ss + big / 2)
+        node_r, line_w, dot_r = NODE_R * k * ss, LINE_W * k * ss, DOT_R * k * ss
 
     img = Image.new("RGB", (big, big))
     px = img.load()
@@ -42,23 +51,31 @@ def render(size):
 
     def line(a, b, w):
         d.line([p(a), p(b)], fill=white, width=max(1, round(w)))
-        for q in (a, b):                                        # round ends
-            x, y = p(q); r = w / 2
-            d.ellipse([x - r, y - r, x + r, y + r], fill=white)
+        if size not in PIXEL:                                   # round ends (on whole pixels, square ends stay sharp)
+            for q in (a, b):
+                x, y = p(q); r = w / 2
+                d.ellipse([x - r, y - r, x + r, y + r], fill=white)
 
     for i, j in LINES:
         line(NODES[i], NODES[j], line_w)
-    line(WAND[0], WAND[1], line_w * 1.05)
+    line(WAND[0], WAND[1], line_w)
     if size >= 40:
         line(TICK[0], TICK[1], line_w * 0.8)
     for x, y in (p(n) for n in NODES):
         d.ellipse([x - node_r, y - node_r, x + node_r, y + node_r], fill=white)
-    # sparkles: all of them where there is room; a few, bigger, where there is not
+    # sparkles: all of them where there is room; a few where there is not
     dots = DOTS if size >= 48 else [DOTS[i] for i in (1, 5, 8, 10, 13)] if size >= 24 else [DOTS[i] for i in (1, 8, 13)]
-    dot_r = max(DOT_R * k, (0.75 if size < 24 else 0.8 if size < 48 else 0) * ss)
-    for x, y in (p(q) for q in dots):
-        d.ellipse([x - dot_r, y - dot_r, x + dot_r, y + dot_r], fill=white)
-    return img.resize((size, size), Image.LANCZOS)
+    for q in dots:
+        x, y = p(q)
+        if size in PIXEL:                                       # a whole-pixel square: a 1-2 px dot cannot be round
+            r = dot_r
+            off = 0.5 * ss if (2 * r / ss) % 2 == 1 else 0
+            x, y = x - off + (0.5 * ss if node_r * 2 / ss % 2 == 1 else 0), y - off + (0.5 * ss if node_r * 2 / ss % 2 == 1 else 0)
+            x, y = round(x / ss) * ss + off, round(y / ss) * ss + off
+            d.rectangle([x - r, y - r, x + r - 1, y + r - 1], fill=white)
+        else:
+            d.ellipse([x - dot_r, y - dot_r, x + dot_r, y + dot_r], fill=white)
+    return img.resize((size, size), Image.BOX)
 
 
 def main():

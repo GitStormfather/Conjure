@@ -1908,8 +1908,10 @@ def _exact_icons(root, ico):
         u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
         u.GetParent.restype = ctypes.c_void_p
         hwnd = u.GetParent(root.winfo_id()) or root.winfo_id()
-        for which, metric in ((0, 49), (1, 11)):         # ICON_SMALL: SM_CXSMICON; ICON_BIG: SM_CXICON
-            n = u.GetSystemMetrics(metric)
+        small = u.GetSystemMetrics(49)                   # SM_CXSMICON: the title bar size (16 at 100% scaling)
+        # the taskbar draws the big icon at 1.5x the small size (24 at 100%): a 32 px icon shrunk to 24 looks blurry,
+        # so it gets the icon drawn at that size
+        for which, n in ((0, small), (1, int(round(small * 1.5)))):
             h = u.LoadImageW(None, ico, 1, n, n, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
             if h:
                 u.SendMessageW(hwnd, 0x80, which, h)     # WM_SETICON
