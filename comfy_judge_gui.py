@@ -1892,9 +1892,30 @@ def main():
         root.iconbitmap(default=os.path.join(here, "conjure.ico"))     # title bar and taskbar, every Conjure window
     except Exception:
         pass
+    root.after(50, lambda: _exact_icons(root, os.path.join(here, "conjure.ico")))
     tk_editing.install(root)
     App(root)
     root.mainloop()
+
+
+def _exact_icons(root, ico):
+    """Give Windows the icon drawn at exactly the sizes it shows (title bar, taskbar), so none is resized."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        u.LoadImageW.restype = ctypes.c_void_p
+        u.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        u.GetParent.restype = ctypes.c_void_p
+        hwnd = u.GetParent(root.winfo_id()) or root.winfo_id()
+        for which, metric in ((0, 49), (1, 11)):         # ICON_SMALL: SM_CXSMICON; ICON_BIG: SM_CXICON
+            n = u.GetSystemMetrics(metric)
+            h = u.LoadImageW(None, ico, 1, n, n, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+            if h:
+                u.SendMessageW(hwnd, 0x80, which, h)     # WM_SETICON
+                setattr(root, "_icon_%d" % which, h)     # keep it alive with the window
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
