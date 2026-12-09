@@ -17,6 +17,7 @@ import html, ipaddress, socket
 import urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob
+import comfy_nodes
 import comfy_builder, comfy_agent, comfy_civitai, comfy_feedback, comfy_fit, comfy_notify, comfy_hf, comfy_models, comfy_profile, comfy_recipes, comfy_tags, comfy_templates
 
 # ================== DEFAULTS - do not edit, your settings go in ==================
@@ -52,6 +53,8 @@ CFG = {
     "notify": True,             # a Windows notification whenever the run needs you (a download, a finished run, a plan)
     "fit_headroom_mb": 3072,    # a suggested base model must fit in the graphics memory ComfyUI reports it can use for a model (no spill-over into system memory, which is very slow); this allowance for the picture is only used until ComfyUI has run once
     "search_other_models": True, # when stuck, also look for models of OTHER families that suit what keeps failing (the run builds a new workflow around one you download)
+    "suggest_nodes": True,      # when stuck and nothing installed fixes it, look for a custom node pack on the Comfy Registry that may help and offer to install it (only reviewed, active versions; installed only when you press Install)
+    "max_node_offers": 1,       # node packs offered per run
     "search_hf": True,          # also search Hugging Face (only files its security scan marks safe are ever offered)
     "hf_bases": {},             # extra {"Civitai base model name": ["owner/repo", ...]} for the Hugging Face search
     "suggest_models": True,     # scores stuck below the pass score: look on Civitai (and Hugging Face) for a LoRA or checkpoint made for what keeps failing and offer it (sends only a few search words and the base model name)
@@ -3055,6 +3058,80 @@ def unfinished_download(pick, folder):
     return ""
 
 
+def node_suggestions(goal, complaints, base, most=1):
+    """Custom node packs on the Comfy Registry that may fix what keeps failing (comfy_nodes applies the safety rules);
+    the loaded LM Studio model chooses the search words and then which pack really fits. Returns [{... "why"}]."""
+    q = ask_schema("A ComfyUI workflow keeps failing this request: %s\nWhat the judge says is wrong: %s\nThe installed "
+                   "nodes could not fix it. Give 1 to 3 search words for a ComfyUI custom node pack that adds a "
+                   "CAPABILITY that could fix what fails. Use the short, general words node packs use in their names "
+                   "(one or two words each, such as a technique: inpaint, pose, segment, detailer, depth, outpaint, "
+                   "upscale, regional prompt) - never the subject of the picture, never a product name. "
+                   "JSON {\"queries\": [...]}" % (goal, "; ".join(complaints)[:600] or "(scores are low)"), SEARCH_SCHEMA)
+    queries = [str(x).strip() for x in (q or {}).get("queries", []) if str(x).strip()][:3]
+    if not queries:
+        return []
+    have = comfy_nodes.installed(base)
+    cands, seen = [], set()
+    for query in queries:
+        for r in comfy_nodes.search(query, have, 5):
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                cands.append(r)
+    print("  searched the Comfy Registry (%s): %d node pack(s) that pass its review and fit this setup" % (
+        "; ".join(queries), len(cands)))
+    if not cands:
+        return []
+    listing = "\n".join("%d. %s [%d downloads, %d stars] %s%s" % (
+        i, c["name"], c["downloads"], c["stars"], c["about"][:260],
+        (" Nodes: " + ", ".join(c["nodes"][:10])) if c["nodes"] else "") for i, c in enumerate(cands[:15]))
+    p = ask_schema("Request: %s\nWhat keeps failing: %s\nWhich of these ComfyUI node packs clearly adds a capability that "
+                   "would fix what fails, in a picture-making workflow? Prefer well-known, much-used packs. Give up to %d "
+                   "numbers with a short reason; an empty list when none clearly fits.\n%s\n"
+                   "JSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
+                   % (goal, "; ".join(complaints)[:600], most, listing), PICK_SCHEMA)
+    out = []
+    for pick in (p or {}).get("picks", [])[:most]:
+        n = pick.get("number")
+        if isinstance(n, int) and 0 <= n < min(15, len(cands)) and cands[n] not in out:
+            out.append(dict(cands[n], why=str(pick.get("why") or "")[:300]))
+    return out
+
+
+def ask_user_node(run_dir, pack):
+    """Offer one node pack in the window (or console); wait up to suggest_wait_s. Returns "install", "deny" or "timeout"."""
+    req, resp = os.path.join(run_dir, "download_request.json"), os.path.join(run_dir, "download_response.json")
+    if os.path.isfile(resp):
+        os.remove(resp)
+    spec = dict({k: pack[k] for k in ("id", "name", "version", "about", "nodes", "downloads", "stars", "page",
+                                      "repository", "requirements", "why")}, node_pack=True, suggestion=True)
+    with open(req, "w", encoding="utf-8") as fh:
+        json.dump(spec, fh, indent=2, ensure_ascii=False)
+    if CFG["notify"]:
+        comfy_notify.engine_notify("Conjure: a node pack that may help", "%s - see the console to install it or skip it."
+                                   % pack["name"])
+    print("\n  A NODE PACK THAT MAY HELP: %s (version %s, %d downloads)\n    why: %s\n    page: %s\n    code: %s\n"
+          "  Installing adds code that runs inside ComfyUI. WAITING up to %d min for an answer (Install in the window, "
+          "or write {\"decision\": \"install\"} to download_response.json)" % (
+              pack["name"], pack["version"], pack["downloads"], pack["why"], pack["page"], pack["repository"],
+              CFG["suggest_wait_s"] // 60))
+    answer, t0 = "timeout", time.time()
+    while time.time() - t0 < CFG["suggest_wait_s"]:
+        if os.path.isfile(resp):
+            time.sleep(0.5)
+            try:
+                with open(resp, encoding="utf-8") as fh:
+                    answer = "install" if str(json.load(fh).get("decision", "")).lower() in ("install", "yes", "continue") else "deny"
+            except Exception:
+                answer = "deny"
+            break
+        time.sleep(1)
+    for f in (req, resp):
+        try: os.remove(f)
+        except OSError: pass
+    print("  answer: %s" % {"install": "install it", "deny": "not wanted", "timeout": "none in time - carrying on without it"}[answer])
+    return answer
+
+
 def find_download(pick, folder):
     """Where a suggested file the user says they downloaded actually is: the expected place, or a file with the same
     fingerprint (or, without one, the same name and size) in that folder, the other model folders or the user's
@@ -4288,6 +4365,7 @@ def main():
     kept_seed = None                      # set when the judge wants to reuse a seed
     trial = None                          # a graph change on test: {"wf" (the graph before), "best", "seed", "what"}
     pinned = set()                        # LoRAs the user downloaded during this run: the planner may not remove them
+    node_offers, new_pack = 0, False      # node packs offered this run; a pack just put to use
 
     def start_trial(old_wf, old_best, what):
         """Test a graph change fairly: the next round's first result remakes the best result's seed and prompt."""
@@ -5025,6 +5103,107 @@ def main():
                 adopt(wf)
                 active_prompt, active_negative = stage_best["prompt"], stage_best["negative"]
                 start_lms()          # the build step unloaded the judge model; the planning step below needs it
+            if (not done and build_mode and CFG["builder"] == "agent" and CFG["suggest_nodes"] and rnd < CFG["max_rounds"]
+                    and stage_best and CFG["improve_after"] and since_improve >= CFG["improve_after"]
+                    and (stage_best.get("area_tried") or stage_best.get("graph_skip_told"))
+                    and not stage_best.get("nodes_offered") and node_offers < CFG["max_node_offers"]):
+                # the installed nodes could not fix it: a node pack from the Comfy Registry may add what is missing
+                stage_best["nodes_offered"] = True
+                node_offers += 1
+                complaints = [str(x) for x in list(stage_best.get("missing") or []) + list(stage_best.get("wrong") or [])
+                              if not str(x).startswith("defect (")]
+                if comfy_proc is None or comfy_proc.poll() is not None:
+                    comfy_proc = start_comfy(gate)
+                if not comfy_nodes.manager(base):
+                    print("  no ComfyUI-Manager in this ComfyUI - cannot offer node packs")
+                    packs = []
+                else:
+                    try:
+                        packs = node_suggestions(goal, complaints, base)
+                    except Exception as e:
+                        packs = []
+                        print("  could not look for node packs: %s" % e)
+                for pack in packs[:1]:
+                    if ask_user_node(run_dir, pack) != "install":
+                        history.append({"round": rnd, "note": "the user did not install the suggested node pack %s" % pack["name"]})
+                        break
+                    old_classes = set(info or {})
+                    print("  installing %s %s through ComfyUI-Manager..." % (pack["id"], pack["version"]))
+                    ok, msg = comfy_nodes.install(base, pack, print)
+                    if not ok:
+                        print("  could not install %s: %s" % (pack["id"], msg))
+                        history.append({"round": rnd, "note": "installing the node pack %s failed: %s" % (pack["id"], msg)})
+                        break
+                    print("  installed %s - restarting ComfyUI to load it" % pack["id"])
+                    if isinstance(comfy_proc, _Running) and gate.server is None:
+                        # a ComfyUI the user started: never stopped by this script - ask for a restart instead
+                        if CFG["notify"]:
+                            comfy_notify.engine_notify("Conjure: please restart ComfyUI",
+                                                       "%s is installed. Restart ComfyUI to load it; the run waits." % pack["name"])
+                        print("  PLEASE RESTART ComfyUI to load %s - waiting up to %d min" % (pack["id"], CFG["suggest_wait_s"] // 60))
+                        t0, went_down = time.time(), False
+                        while time.time() - t0 < CFG["suggest_wait_s"]:
+                            up = is_up(base + "/system_stats")
+                            went_down = went_down or not up
+                            if went_down and up:
+                                break
+                            time.sleep(3)
+                        if not (went_down and is_up(base + "/system_stats")):
+                            print("  ComfyUI was not restarted - %s will be loaded at its next start" % pack["id"])
+                            break
+                    else:
+                        stop_comfy(gate, comfy_proc, baseline)
+                        comfy_proc = start_comfy(gate)
+                    info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
+                    catalog = {}
+                    added_nodes = sorted(set(info) - old_classes) if old_classes else pack["nodes"]
+                    err = comfy_nodes.load_error(base, pack["id"])
+                    if err or not added_nodes:
+                        print("  %s did not load (%s) - switching it off again" % (pack["id"], err[-300:] or "it added no nodes"))
+                        okd, dmsg = comfy_nodes.disable(base, pack["id"], print)
+                        print("  %s" % ("switched it off" if okd else "could not switch it off: %s - disable it in "
+                                                                      "ComfyUI-Manager" % dmsg))
+                        if okd and not (isinstance(comfy_proc, _Running) and gate.server is None):
+                            stop_comfy(gate, comfy_proc, baseline)
+                            comfy_proc = start_comfy(gate)
+                            info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
+                        history.append({"round": rnd, "note": "the node pack %s failed to load and was switched off" % pack["id"]})
+                        break
+                    print("  %s loaded: %d new node type(s): %s" % (pack["id"], len(added_nodes), ", ".join(added_nodes[:12])))
+                    complaint = ("The user just installed the custom node pack %s (%s). It adds these node types: %s.\n"
+                                 "Use them where they can fix what is still wrong in the %s this graph makes, for the "
+                                 "request: %s\nMissing: %s\nWrong: %s\nRead node_info for every new node you use. Keep "
+                                 "everything else that already works, and the graph's own sampler settings. If none of the "
+                                 "new nodes can help, call finish without changing anything."
+                                 % (pack["name"], pack["about"][:300], ", ".join(added_nodes[:40]),
+                                    "clip" if is_video_workflow(stage_wf) else "image", goal,
+                                    stage_best.get("missing") or "nothing", stage_best.get("wrong") or "nothing"))
+                    stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
+                    before = json.dumps(stage_wf, sort_keys=True)
+                    if build_phase(baseline, problem=complaint, start=copy.deepcopy(stage_wf),
+                                   title="THE GRAPH BELOW WORKS. A NODE PACK WAS JUST INSTALLED TO FIX WHAT IS WRONG. Use it:"):
+                        if structural_change(json.loads(before), wf):
+                            added = sorted({n.get("class_type") for k, n in wf.items() if k not in json.loads(before)})
+                            if comfy_agent.match_sampling(wf):
+                                adopt(wf)
+                            print("  [improve] the builder added: %s" % (", ".join(added) or "changes to existing nodes"))
+                            trial = start_trial(json.loads(before), stage_best,
+                                                "used the new node pack %s (%s)" % (pack["id"], ", ".join(added) or "changes"))
+                            if trial:
+                                trial["chosen"] = pack["id"]     # the user installed it: undone only if clearly worse
+                                active_prompt, active_negative = stage_best["prompt"], stage_best["negative"]
+                            stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
+                            made = {"note": "builder used the newly installed node pack %s" % pack["id"]}
+                            new_pack = True
+                            break
+                        print("  the builder did not use the new node pack")
+                    wf = copy.deepcopy(stage_wf)
+                    adopt(wf)
+                    active_prompt, active_negative = stage_best["prompt"], stage_best["negative"]
+                    start_lms()
+                if new_pack:
+                    new_pack = False
+                    continue
             # build mode: the current workflow has stopped improving, so build a different one from scratch
             if (not done and build_mode and rnd < CFG["max_rounds"] and CFG["rebuild_after"]
                     and (since_improve >= CFG["rebuild_after"] or relation_stuck >= CFG["rebuild_after"])):

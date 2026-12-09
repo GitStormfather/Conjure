@@ -266,6 +266,46 @@ class Download(threading.Thread):
             self.report("cancelled" if self.cancelled else "error", 0, 0, msg)
 
 
+class NodePackCard(tk.Frame):
+    """Shown when a custom node pack may help: what it is and what installing it means. The run installs it (through
+    ComfyUI-Manager) only after Install is pressed."""
+
+    def __init__(self, app, run_dir, req):
+        super().__init__(app.body, bg=CARD, highlightthickness=1, highlightbackground=WARN)
+        self.app, self.run_dir, self.req = app, run_dir, req
+        top = tk.Frame(self, bg=CARD)
+        top.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(top, text="A custom node pack that may help (scores are stuck below the pass score)", bg=CARD, fg=WARN,
+                 font=(FONT, 11, "bold")).pack(side="left")
+        tk.Label(self, text="%s  (version %s)" % (req.get("name") or req.get("id"), req.get("version") or "?"), bg=CARD,
+                 fg=TEXT, font=(FONT, 10, "bold"), anchor="w").pack(fill="x", padx=14)
+        info = []
+        if req.get("why"): info.append("Why: " + req["why"])
+        if req.get("about"): info.append("What it is: " + req["about"])
+        if req.get("nodes"): info.append("Adds nodes such as: " + ", ".join(req["nodes"][:8]))
+        info.append("Downloads: %s   GitHub stars: %s   Its newest version passed the Comfy Registry's review."
+                    % (req.get("downloads", "?"), req.get("stars", "?")))
+        if req.get("requirements"): info.append("Python packages it installs: " + ", ".join(req["requirements"][:10]))
+        info.append("Installing it adds code that runs inside ComfyUI, and ComfyUI restarts to load it. If it fails to "
+                    "load, the run switches it off again. The run carries on without it if you skip it.")
+        tk.Label(self, text="\n".join(info), bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
+                 wraplength=900).pack(fill="x", padx=14, pady=(2, 6))
+        btns = tk.Frame(self, bg=CARD)
+        btns.pack(fill="x", padx=12, pady=(0, 10))
+        Pill(btns, "Install", command=lambda: self._answer({"decision": "install"}), selected=True, bg=CARD).pack(side="left", padx=2)
+        for label, url in (("Open its page", req.get("page")), ("Open its code", req.get("repository"))):
+            if url:
+                Pill(btns, label, command=lambda u=url: webbrowser.open(u), bg=CARD).pack(side="left", padx=2)
+        Pill(btns, "Skip", command=lambda: self._answer({"decision": "deny"}), bg=CARD).pack(side="left", padx=2)
+
+    def _answer(self, data):
+        with open(os.path.join(self.run_dir, "download_response.json"), "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        self.app.log_line("[window] answered the node pack question: %s\n" % data["decision"])
+        self.app.download_card = None
+        self.destroy()
+
+
 class DownloadCard(tk.Frame):
     """Shown in the window when the builder needs a model that is not installed."""
 
@@ -1575,8 +1615,11 @@ class App:
                 try:
                     with open(req, encoding="utf-8") as fh:
                         q = json.load(fh)
-                    self.download_card = DownloadCard(self, self.run_dir, q)
-                    if q.get("suggestion"):
+                    self.download_card = (NodePackCard if q.get("node_pack") else DownloadCard)(self, self.run_dir, q)
+                    if q.get("node_pack"):
+                        self.notify("Conjure: a node pack that may help", "%s - see the window to install it or skip it."
+                                    % (q.get("name") or q.get("id")))
+                    elif q.get("suggestion"):
                         self.notify("Conjure: a model that may help", "%s (about %s MB). Download it or skip it - the run "
                                     "waits up to 15 minutes." % (q.get("filename") or "a model", q.get("size_mb") or "?"))
                     else:

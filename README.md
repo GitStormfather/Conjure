@@ -70,6 +70,14 @@ No account, no upload, no credits: everything runs on your own computer, with th
   (detectors, text-prompted segmenters) and redraw one (detailers) - found from what the nodes take and give, so any
   you install can be used. The redraw uses your model's own sampler settings. It can sharpen or correct an area, but
   it cannot change a pose; that stays the prompt's job.
+- **Offers custom nodes that may help.** When scores stay stuck and nothing installed can fix what is wrong, it searches
+  ComfyUI's own node registry (registry.comfy.org) for a node pack that adds what is missing, and offers the best one
+  in the window. Node packs are code that runs inside ComfyUI, so only a pack whose newest version passed the
+  registry's review (not flagged, not deprecated) is offered, and not one whose Python packages would change those
+  ComfyUI runs on (PyTorch, an old numpy...). Nothing is installed until you press **Install**; it is then installed
+  through ComfyUI-Manager, ComfyUI restarts (a ComfyUI you started yourself is never stopped - you are asked to
+  restart it), a pack that fails to load is switched off again, and the builder is asked to use the new nodes - a
+  change that is then tested on the same seed like any other (`"suggest_nodes": False` turns this off).
 - **Checks each part of your request.** Besides an overall score, the judge splits your request into its separate
   parts and checks each one by looking, with a second look before accepting any; a result missing a part cannot score
   above 7 (above 8.5 if a part is only partly there). `"check_each": False` turns this off.
@@ -185,6 +193,7 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
+| `comfy_nodes.py` | custom node packs from the Comfy Registry: search with its review status, Python requirement checks, install / switch off through ComfyUI-Manager |
 | `comfy_hf.py` | Hugging Face search, and the security-scan check every download goes through |
 | `comfy_fit.py` | whether a model runs well on this computer (graphics memory, format, disk space) |
 | `comfy_notify.py` | Windows notifications when a run needs you |
