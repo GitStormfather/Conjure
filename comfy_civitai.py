@@ -193,13 +193,25 @@ def lora_info(path, log=print, refresh=False):
         return None
 
 
+# Civitai files the same model family under more than one name (the Qwen Image 2.1 file itself says "Qwen 2", most
+# LoRAs for it say "Qwen 2.1"); a search for one also asks for the others.
+SAME_FAMILY = [("Qwen 2", "Qwen 2.1")]
+
+
+def family(base_model):
+    for group in SAME_FAMILY:
+        if base_model in group:
+            return list(group)
+    return [base_model] if base_model else []
+
+
 def search(query, kind="LORA", base_model="", limit=8, log=print):
     """Models on Civitai matching a few words, for one base model ("Pony", "Qwen 2.1"...): [{"name", "kind",
     "base_model", "file", "size_mb", "url" (its page), "download" (direct file link), "downloads", "tags", "about",
     "trigger_words"}], most downloaded first. Sends only the search words, the kind and the base model name."""
-    params = {"query": query, "types": kind, "sort": "Most Downloaded", "limit": limit}
-    if base_model:
-        params["baseModels"] = base_model
+    names = family(base_model)
+    params = [("query", query), ("types", kind), ("sort", "Most Downloaded"), ("limit", limit)] + \
+        [("baseModels", n) for n in names]
     try:
         data = _get("%s/models?%s" % (API, urllib.parse.urlencode(params)))
     except Exception as e:
@@ -207,14 +219,14 @@ def search(query, kind="LORA", base_model="", limit=8, log=print):
         return []
     out = []
     for m in data.get("items") or []:
-        versions = [v for v in m.get("modelVersions") or [] if not base_model or v.get("baseModel") == base_model]
+        versions = [v for v in m.get("modelVersions") or [] if not names or v.get("baseModel") in names]
         if not versions:
             continue
         v = versions[0]
         files = v.get("files") or []
         f = next((x for x in files if x.get("primary")), files[0] if files else {})
-        if not f.get("name"):
-            continue
+        if not f.get("name") or (f.get("pickleScanResult"), f.get("virusScanResult")) != ("Success", "Success"):
+            continue                                  # never offer a file Civitai's own scans have not cleared
         out.append({"name": m.get("name"), "kind": m.get("type"), "base_model": v.get("baseModel"),
                     "file": f["name"], "size_mb": round((f.get("sizeKB") or 0) / 1024),
                     "url": "https://civitai.com/models/%s?modelVersionId=%s" % (m.get("id"), v.get("id")),
@@ -222,5 +234,6 @@ def search(query, kind="LORA", base_model="", limit=8, log=print):
                     "downloads": (m.get("stats") or {}).get("downloadCount") or 0,
                     "tags": [t if isinstance(t, str) else t.get("name", "") for t in (m.get("tags") or [])][:8],
                     "about": _plain(m.get("description"), 300),
-                    "trigger_words": [w for w in (v.get("trainedWords") or []) if w][:6]})
+                    "trigger_words": [w for w in (v.get("trainedWords") or []) if w][:6],
+                    "sha256": ((f.get("hashes") or {}).get("SHA256") or "").lower() or None})
     return out

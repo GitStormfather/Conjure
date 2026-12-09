@@ -38,7 +38,8 @@ No account, no upload, no credits: everything runs on your own computer, with th
 - **Uses your LoRAs.** It reads what each installed LoRA was made for (its Civitai page, found by the file's fingerprint)
   and adds the ones that fit the chosen model and match what you asked for.
 - **Looks for help when it is stuck.** When the scores stay below the pass score and stop improving, it searches Civitai
-  for a LoRA (or checkpoint) made for what keeps failing and offers it - a download button, never automatic; the run
+  and Hugging Face for a LoRA made for what keeps failing - or a better version of the model itself (a more precise
+  quantization or a fine-tune on Hugging Face, a checkpoint on Civitai) - and offers it - a download button, never automatic; the run
   carries on without it if you skip it (only a few search words and the base model's name are sent). A run that ends
   below the pass score proposes a plan for the next run (another installed model, LoRAs, a download, other wording),
   which **Run this plan** starts.
@@ -52,6 +53,33 @@ No account, no upload, no credits: everything runs on your own computer, with th
   and say why, and the checker learns your standards.
 - **Asks before downloading.** If no installed model can do what you asked, it shows which model to get and a button
   that downloads it into the right ComfyUI folder - only when you press it.
+- **Only offers models that run well on your computer.** A model must fit in the part of your graphics card's memory
+  that ComfyUI itself reports it can use for a model (read from its log; until there is one, the card's memory less
+  `fit_headroom_mb`, 3 GB): one that would spill over into system memory runs many times slower, so it is left out. Formats your setup cannot load are left out too (Apple MLX/Core ML, ONNX, TensorRT,
+  models split into several files, Nunchaku and DFloat11 files, GGUF without the ComfyUI-GGUF nodes, NVFP4 on cards
+  older than RTX 50), and so is anything your disk has no room for. A file's header (a few MB) is read before it is
+  offered, to confirm it is a model that makes pictures and is stored in a way ComfyUI loads.
+- **Looks beyond the model you use.** When scores stay stuck, it also asks which *other* model families are likely to
+  do better at what keeps failing (for example one that follows exact poses or text better), and offers the best
+  version of such a model that fits your computer. If you download it, a new workflow is built around it, and its own
+  text encoder and VAE are asked for if you do not have them (`"search_other_models": False` turns this off).
+- **Redraws the part that is wrong.** When one area of the picture keeps failing (a hand, a face, an object), the
+  builder may add a stage that finds that area and redraws it, using whatever installed nodes can find an area
+  (detectors, text-prompted segmenters) and redraw one (detailers) - found from what the nodes take and give, so any
+  you install can be used. The redraw uses your model's own sampler settings. It can sharpen or correct an area, but
+  it cannot change a pose; that stays the prompt's job.
+- **Checks each part of your request.** Besides an overall score, the judge splits your request into its separate
+  parts and checks each one by looking, with a second look before accepting any; a result missing a part cannot score
+  above 7 (above 8.5 if a part is only partly there). `"check_each": False` turns this off.
+- **Tells you when it needs you.** A Windows notification appears when a model needs downloading, when a model that may
+  help is found, when a run finishes (with its plan, if it fell short) and when a run ends with a problem
+  (`"notify": False` in the settings turns them off).
+- **Only downloads files the site's security scan clears.** Hugging Face scans every file and marks it safe, caution or
+  unsafe: a file is offered or downloaded only when it is marked *safe* and nothing else in its repository is flagged
+  (a gated, private or not yet scanned repository is left out too). Civitai files need both of Civitai's scans
+  (pickle and virus) to have passed. From any other site only `.safetensors` and `.gguf` files are downloaded
+  automatically, as those formats cannot run code. Every download is checked against the fingerprint of the file that
+  was scanned and deleted if it does not match. A refused file can still be opened in your browser for you to decide.
 - **Live progress.** The window shows the current step: what the builder is doing, which picture is being made (with the
   sampler's step) and which one the judge is looking at.
 - **Library.** Earlier results, their scores and prompts, ready to reuse.
@@ -130,7 +158,11 @@ Images, videos, prompts and the judge all stay on your computer. The program con
   sent; results are kept in `civitai_cache.json`;
 - download Danbooru's public tag list once (`tags_danbooru.json`, about 1.5 MB), so prompts for anime models trained
   on Danbooru tags (Pony, Illustrious, NoobAI...) use tags that really exist. Only the list is fetched; your prompts
-  are not sent.
+  are not sent;
+- search Civitai and Hugging Face for a model when a run is stuck, and read Hugging Face's security scan of a file
+  before downloading it, and read the first few MB of a file it may offer (its header). Only a few search words and
+  model family names are sent (`"search_hf": False` in the
+  settings leaves Hugging Face out).
 
 Set `"research_syntax": "never"` in the settings to stay fully offline.
 
@@ -143,6 +175,9 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
+| `comfy_hf.py` | Hugging Face search, and the security-scan check every download goes through |
+| `comfy_fit.py` | whether a model runs well on this computer (graphics memory, format, disk space) |
+| `comfy_notify.py` | Windows notifications when a run needs you |
 | `comfy_tags.py` | turns plain words into real Danbooru tags for anime models |
 | `comfy_feedback.py` | your corrections of the judge's scores |
 | `comfy_recipes.py` | the workflows it learned to work (kept in `recipes.json`, which is yours and not shared) |

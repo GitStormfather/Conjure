@@ -3,17 +3,21 @@
 Runs comfy_judge_loop.py as a separate process (a crash or a stop never takes the window down) and reads its
 output line by line. Start it with Conjure.bat, or: venv\\Scripts\\pythonw.exe comfy_judge_gui.py
 """
-import json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
+import hashlib, json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import tk_editing                                # Ctrl+Backspace, Ctrl+Z and the other usual text shortcuts
 import comfy_recipes                            # the workflows Conjure learned (a Disagree takes back a recipe's win)
+import comfy_notify                               # Windows notifications when the run needs you
+import comfy_fit                                  # will a model run on this computer (memory, format, disk)
+import comfy_hf                                   # the security-scan check every download goes through
 import comfy_feedback                             # your corrections of the judge's scores (standard library only)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "comfy_judge_loop.py")
 RUNS = os.path.join(HERE, "runs")
+comfy_fit.SERVER_LOG = os.path.join(RUNS, "comfyui_server.log")   # ComfyUI reports there how much memory a model can use
 STATE_FILE = os.path.join(HERE, "gui_state.json")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -188,14 +192,25 @@ def dark_text(master, **kw):
 class Download(threading.Thread):
     """Fetch one model file into its ComfyUI folder: written as name.part, renamed when complete."""
 
-    def __init__(self, url, dest, report):
+    def __init__(self, url, dest, report, sha256=None):
         super().__init__(daemon=True)
         self.url, self.dest, self.report = url, dest, report
+        self.sha256 = (sha256 or "").lower() or None
         self.cancelled = False
 
     def run(self):
         part = self.dest + ".part"
         try:
+            # never fetch a file the site's security scan does not clear (Hugging Face: marked safe; Civitai: scans
+            # passed; elsewhere: only formats that cannot run code), and keep the fingerprint of the scanned file
+            self.report("progress", 0, 0, -1)
+            ok, why, sha = comfy_hf.safe_to_download(self.url, os.path.basename(self.dest))
+            if not ok:
+                raise PermissionError("not downloaded: " + why)
+            if sha and self.sha256 and sha.lower() != self.sha256:
+                raise PermissionError("not downloaded: the file on the site is not the one that was checked")
+            want = (sha or self.sha256 or "").lower() or None
+            digest = hashlib.sha256()
             os.makedirs(os.path.dirname(self.dest), exist_ok=True)
             headers = {"User-Agent": "ComfyJudge/1.0"}
             token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
@@ -207,6 +222,10 @@ class Download(threading.Thread):
             req = urllib.request.Request(self.url, headers=headers)
             with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
                 total = int(resp.headers.get("Content-Length") or 0)
+                why = comfy_fit.problem(os.path.basename(self.dest), total / 1048576.0,
+                                        comfy_fit.kind_of_folder(os.path.dirname(self.dest)), os.path.dirname(self.dest))
+                if why:                                       # too big for the card (would spill over), no disk room...
+                    raise PermissionError("not downloaded: " + why)
                 got, t0, last = 0, time.time(), 0.0
                 while True:
                     if self.cancelled:
@@ -215,12 +234,15 @@ class Download(threading.Thread):
                     if not chunk:
                         break
                     out.write(chunk)
+                    digest.update(chunk)
                     got += len(chunk)
                     if time.time() - last > 0.25:
                         last = time.time()
                         self.report("progress", got, total, got / max(time.time() - t0, 0.001))
             if total and got < total:
                 raise IOError("the download stopped early (%s of %s)" % (human(got), human(total)))
+            if want and digest.hexdigest() != want:
+                raise PermissionError("the downloaded file does not match the one the site scanned - deleted it")
             os.replace(part, self.dest)
             self.report("done", got, total, 0)
         except Exception as e:
@@ -229,7 +251,9 @@ class Download(threading.Thread):
             except OSError:
                 pass
             msg = str(e)
-            if "401" in msg or "403" in msg:
+            if isinstance(e, PermissionError):
+                msg += " - you can still look at it with Open download page and decide for yourself"
+            elif "401" in msg or "403" in msg:
                 msg += " - this model may need you to sign in and accept its licence on the website first " \
                        "(or set an HF_TOKEN or CIVITAI_TOKEN environment variable)"
             self.report("cancelled" if self.cancelled else "error", 0, 0, msg)
@@ -311,14 +335,16 @@ class DownloadCard(tk.Frame):
             return
         self.bar_row.pack(fill="x", padx=14, pady=(0, 8), before=self.btns)
         self.auto_btn.set(text="Cancel download", selected=False)
-        self.dl = Download(self.link, self.dest, lambda *a: self.app.ui.put(lambda: self.progress(*a)))
+        self.dl = Download(self.link, self.dest, lambda *a: self.app.ui.put(lambda: self.progress(*a)), self.req.get("sha256"))
         self.dl.start()
         self.app.log_line("[window] downloading %s -> %s\n" % (self.link, self.dest))
 
     def progress(self, kind, got, total, extra):
         if not self.winfo_exists():
             return
-        if kind == "progress":
+        if kind == "progress" and extra == -1:
+            self.bar_lbl.configure(text="checking the site's security scan...")
+        elif kind == "progress":
             if total:
                 self.bar.configure(mode="determinate")
                 self.bar["value"] = 1000 * got / total
@@ -403,7 +429,7 @@ class PlanCard(tk.Frame):
             if self.dl:
                 return
             self.bar_row.pack(fill="x", padx=14, pady=(0, 8), before=self.btns)
-            self.dl = Download(self.link, self.dest, lambda *a: self.app.ui.put(lambda: self.progress(*a)))
+            self.dl = Download(self.link, self.dest, lambda *a: self.app.ui.put(lambda: self.progress(*a)), (self.plan.get("download") or {}).get("sha256"))
             self.dl.start()
             self.app.log_line("[window] downloading %s -> %s\n" % (self.link, self.dest))
             return
@@ -412,7 +438,9 @@ class PlanCard(tk.Frame):
     def progress(self, kind, got, total, extra):
         if not self.winfo_exists():
             return
-        if kind == "progress":
+        if kind == "progress" and extra == -1:
+            self.bar_lbl.configure(text="checking the site's security scan...")
+        elif kind == "progress":
             if total:
                 self.bar["value"] = 1000 * got / total
                 self.bar_lbl.configure(text="%s of %s  -  %s/s" % (human(got), human(total), human(extra)))
@@ -1163,6 +1191,7 @@ class App:
         self.threshold.set(saved.get("threshold", cfg.get("pass_threshold", 8.0)))
         self.allow_dl.set(bool(cfg.get("ask_download", True)))
         self.cfg = cfg
+        comfy_fit.SERVER_URL = cfg.get("comfy_base_url") or "http://127.0.0.1:8188"   # its card and memory reports
 
     def _thr(self):
         try:
@@ -1365,7 +1394,8 @@ class App:
         self._save_state()
         self._reset()
         self.stop_file = os.path.join(tempfile.gettempdir(), "comfy_judge_stop_%d_%d" % (os.getpid(), int(time.time())))
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", JUDGE_STOP_FILE=self.stop_file)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", JUDGE_STOP_FILE=self.stop_file,
+                   CONJURE_WINDOW="1")                  # the window shows the notifications, not the engine
         try:
             self.proc = subprocess.Popen(self._command(check), cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL, env=env, creationflags=NO_WINDOW | NEW_GROUP)
@@ -1537,7 +1567,14 @@ class App:
                 self.asked.add(stamp)
                 try:
                     with open(req, encoding="utf-8") as fh:
-                        self.download_card = DownloadCard(self, self.run_dir, json.load(fh))
+                        q = json.load(fh)
+                    self.download_card = DownloadCard(self, self.run_dir, q)
+                    if q.get("suggestion"):
+                        self.notify("Conjure: a model that may help", "%s (about %s MB). Download it or skip it - the run "
+                                    "waits up to 15 minutes." % (q.get("filename") or "a model", q.get("size_mb") or "?"))
+                    else:
+                        self.notify("Conjure needs a model", "%s is not installed. Download it, or say what to do instead "
+                                    "- the run is waiting." % (q.get("filename") or q.get("file_kind") or "A model file"))
                     self.download_card.pack(side="bottom", fill="x", padx=18, pady=(0, 10), before=self.status)
                     self.root.deiconify()
                     self.root.lift()
@@ -1689,6 +1726,11 @@ class App:
             self.best_lbl.configure(text="Best so far %.1f/10" % eff(best), fg=GOOD if eff(best) >= self._thr() else TEXT)
             self.selected = best
 
+    def notify(self, title, text):
+        """A Windows notification (Settings: "notify": False turns them off)."""
+        if self.cfg.get("notify", True):
+            comfy_notify.notify(title, text)
+
     def _finished(self):
         code = self.proc.returncode if self.proc else None
         try:
@@ -1715,8 +1757,15 @@ class App:
                     self.plan_card = PlanCard(self, plan_path, json.load(fh))
                 self.plan_card.pack(side="bottom", fill="x", padx=18, pady=(0, 10), before=self.status)
                 self.set_stage("Finished below the pass score - see the plan for the next run")
+                self.notify("Conjure: run finished below the pass score",
+                            "Best %s/10. It proposes a plan for the next run - press Run this plan to try it."
+                            % self.plan_card.plan.get("best_score", "?"))
             except Exception as e:
                 self.log_line("[window] could not read the next plan: %s\n" % e)
+        if code == 0 and not self.plan_card:
+            self.notify("Conjure: finished", "Your results are ready to look at.")
+        elif code not in (0, 130, None) and not self.stage.startswith("Stop"):
+            self.notify("Conjure: the run ended with a problem", "See Activity in the window for what went wrong.")
         self.refresh_history()
         if self.best_file:
             for it in self.items:

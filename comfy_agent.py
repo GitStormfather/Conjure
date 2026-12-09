@@ -109,15 +109,8 @@ def _short(v, n=70):
     return s if len(s) <= n else s[:n] + "...(%d chars)" % len(v)
 
 
-# Standard files ComfyUI's own Impact Pack docs point at for an empty detector folder.
-# Used only to tell the user where to get a missing file, never to pretend it is installed.
-KNOWN_DETECTORS = {
-    "hand": ("hand_yolov8s.pt", "https://huggingface.co/Bingsu/adetailer/resolve/main/hand_yolov8s.pt", "bbox"),
-    "face": ("face_yolov8m.pt", "https://huggingface.co/Bingsu/adetailer/resolve/main/face_yolov8m.pt", "bbox"),
-    "person": ("person_yolov8m-seg.pt", "https://huggingface.co/Bingsu/adetailer/resolve/main/person_yolov8m-seg.pt", "segm"),
-}
 WHERE_BY_FOLDER = {
-    "ultralytics": "https://huggingface.co/Bingsu/adetailer (the face/hand/person detectors Impact Pack documents)",
+    "ultralytics": "Hugging Face: search for a detector (.pt) made to find what the stage has to find",
     "controlnet": "Hugging Face: search for a ControlNet made for this base model's architecture",
     "upscale_models": "https://openmodeldb.info/ (an upscaler .pth or .safetensors)",
     "sams": "a SAM checkpoint (.pth), from the SAM project page or Hugging Face",
@@ -148,15 +141,6 @@ def concrete_download(spec):
     folder = spec.get("folder_key") or ""
     sub = spec.get("subfolder") or ""
     url = spec.get("url") or ""
-    if not named:
-        for fam in DETECTOR_FAMILIES:
-            if words & set(fam):
-                key = next((w for w in ("hand", "face", "person", "foot") if w in fam), "")
-                known = KNOWN_DETECTORS.get(key)
-                if known:
-                    named, url, sub = known
-                    folder = folder or "ultralytics"
-                break
     if not named or not FILE_RE.search(str(named)):
         # "some file for this folder" only helps when there is nothing of that kind yet; otherwise the builder
         # wanted something the installed files do not do, and an unnamed download would not do it either
@@ -213,6 +197,12 @@ def wait_for_user(run_dir, spec, folder="", isatty=None, input_fn=None, sleep=ti
     with open(req, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
     log(format_download_ask(spec, folder))
+    try:
+        import comfy_notify
+        comfy_notify.engine_notify("Conjure needs a model", "%s is not installed - the run is waiting for you."
+                                   % (spec.get("filename") or spec.get("file_kind") or "A model file"))
+    except Exception:
+        pass
     if isatty if isatty is not None else sys_isatty():
         read = input_fn or input
         try:
@@ -711,67 +701,96 @@ def is_link(v):
     return isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)
 
 
-# Complaint words and detector filenames that mean the same body region. Not a prompt list:
-# any installed bbox file whose name shares a region with the judge's complaint can be used.
-DETECTOR_FAMILIES = (
-    ("hand", "hands", "finger", "fingers", "palm", "wrist"),
-    ("face", "faces", "eye", "eyes", "mouth", "teeth", "ear", "ears", "nose"),
-    ("person", "people", "body", "bodies", "human"),
-    ("foot", "feet", "toe", "toes"),
-)
+FIND_TYPES = {"MASK", "BOUNDING_BOX", "BBOX", "SEGS", "BBOX_DETECTOR", "SEGM_DETECTOR"}
+AREA_INPUTS = {"MASK", "SEGS", "BBOX_DETECTOR", "SEGM_DETECTOR", "BOUNDING_BOX", "BBOX"}
+SAMPLING_INPUTS = {"MODEL", "BASIC_PIPE", "DETAILER_PIPE"}
 
 
-def detector_files(info):
-    meta = info.get("UltralyticsDetectorProvider") or {}
-    spec = ((meta.get("input") or {}).get("required") or {}).get("model_name")
-    opts = spec[0] if isinstance(spec, list) and spec and isinstance(spec[0], list) else []
-    return [x for x in opts if isinstance(x, str) and x.replace("\\", "/").startswith("bbox/")]
+def _file_options(meta):
+    files = []
+    for f, (sp, _req) in node_inputs(meta).items():
+        opts = spec_options(sp) if isinstance(sp, list) and sp else None
+        if opts and any(isinstance(o, str) and FILE_RE.search(o) for o in opts):
+            files += [o for o in opts if isinstance(o, str) and FILE_RE.search(o)]
+    return files
 
 
-def best_detector(text, files):
-    """The installed bbox detector whose filename shares a body region with the complaint, or None.
-    A tie goes to the larger region, so a relation between two parts is cropped with both in frame."""
-    words = set(re.findall(r"[a-z0-9]+", str(text or "").lower()))
-    rank_of = {"person": 4, "face": 3, "hand": 2, "foot": 1}
-    best, score, rank = None, 0, -1
-    for name in files:
-        fwords = set(re.findall(r"[a-z0-9]+", name.lower()))
-        hits, fam_rank = 0, 0
-        for fam in DETECTOR_FAMILIES:
-            famset = set(fam)
-            if (words & famset) and (fwords & famset):
-                hits += len(words & famset)
-                fam_rank = max(fam_rank, rank_of.get(fam[0], 0))
-        if hits > score or (hits == score and hits and fam_rank > rank):
-            best, score, rank = name, hits, fam_rank
-    return best
-
-
-def _fill_required(info, cls, inputs):
-    for f, (spec, req) in node_inputs(info[cls]).items():
-        if f in inputs or not req:
+def area_tools(info, most=16):
+    """What is installed to fix one area of a picture, found only from each node's input and output types (no node
+    is known by name): (finders, redrawers), each a list of "Class (inputs -> outputs)" lines.
+    A finder locates an area of a picture (it takes a picture, or makes a detector, and puts out a mask, boxes or
+    regions); those that take a text description come first. A redrawer takes a picture, an area and a model and
+    puts out a picture."""
+    finders, redrawers = [], []
+    for cls, meta in (info or {}).items():
+        if not isinstance(meta, dict) or meta.get("deprecated") or str(meta.get("python_module", "")).startswith("comfy_api_nodes"):
             continue
-        d = default_for(spec, f)
-        if d is not None:
-            inputs[f] = d
-        elif spec_type(spec) == "STRING":
-            inputs[f] = ""
+        outs = {str(o) for o in meta.get("output") or []}
+        ins = node_inputs(meta)
+        req_types = {spec_type(sp) for sp, req in ins.values() if req and isinstance(sp, list) and sp}
+        all_types = {spec_type(sp) for sp, _ in ins.values() if isinstance(sp, list) and sp}
+        files = _file_options(meta)
+        needs_file = any(isinstance(sp, list) and sp and spec_options(sp) is not None and req and not spec_options(sp)
+                         for sp, req in ins.values())
+        if needs_file:
+            continue                                  # its model list is empty: nothing installed for it
+        sig = "%s (takes %s -> gives %s)%s" % (cls, ", ".join(sorted(t for t in all_types if t != "COMBO")) or "settings",
+                                               ", ".join(sorted(outs)) or "nothing",
+                                               ("; files: " + ", ".join(files[:4])) if files else "")
+        # a description in words: a free-text input named like one, or text conditioning
+        text = "CONDITIONING" in all_types or any(
+            isinstance(sp, list) and sp and spec_type(sp) == "STRING" and re.search(r"text|query|prompt|label|class|caption|word", f, re.I)
+            for f, (sp, _r) in ins.items())
+        if (outs & FIND_TYPES and not (all_types & {"MASK", "SEGS"})
+                and ("IMAGE" in req_types or outs & {"BBOX_DETECTOR", "SEGM_DETECTOR"})):
+            finders.append((not text, "comfy_extras" not in str(meta.get("python_module")), sig + (" [takes a text description]" if text else "")))
+        if "IMAGE" in outs and "IMAGE" in req_types and req_types & AREA_INPUTS and all_types & SAMPLING_INPUTS:
+            redrawers.append(("comfy_extras" not in str(meta.get("python_module")), sig))
+    return [x[-1] for x in sorted(finders)[:most]], [x[-1] for x in sorted(redrawers)[:most]]
 
 
-def _sampler_feeding(wf, start):
-    seen = set()
-    stack = [start]
-    while stack:
-        nid = stack.pop()
-        if nid in seen or nid not in wf:
-            continue
-        seen.add(nid)
-        n = wf[nid]
-        ins = n.get("inputs") or {}
-        if re.search(r"Sampler", n.get("class_type", "")) and all(is_link(ins.get(k)) for k in ("model", "positive", "negative")):
-            return nid
-        stack += [v[0] for v in ins.values() if is_link(v)]
-    return None
+def area_fix_note(info, what):
+    """Instructions for the builder to redraw the one area of the picture that is still wrong, with whatever finder
+    and redrawer nodes are installed. "" when nothing installed can find an area or redraw it."""
+    finders, redrawers = area_tools(info)
+    if not finders or not redrawers:
+        return ""
+    return ("STILL WRONG IN THE PICTURE: %s\n"
+            "If this is about one area of the picture (a part of the subject, an object, a region), add a stage AFTER the "
+            "picture is decoded that (1) FINDS that area with one of the installed area finders below - one that takes a "
+            "text description is best, given a few words naming the area (for example the body parts or objects "
+            "involved) - and (2) REDRAWS only that area with one of the installed area redrawers below, using the same "
+            "model and a prompt that describes how that area should look. Give the redrawer the SAME sampler, scheduler, "
+            "cfg and steps as the graph's own sampler (a redrawer's defaults suit other models), and a denoise of about "
+            "0.4-0.6. The redrawn picture must go to the save node. "
+            "Read node_info for each node you use. Keep everything else. If the problem is not about one area, or no "
+            "finder below can locate it, call finish without changing anything.\n"
+            "AREA FINDERS:\n- %s\nAREA REDRAWERS:\n- %s" % (what, "\n- ".join(finders), "\n- ".join(redrawers)))
+
+
+def match_sampling(wf):
+    """Give every stage that redraws the decoded picture (an area redrawer) the sampler, scheduler, cfg and steps
+    of the graph's first sampler - the one that starts from an empty latent - since node defaults suit other models.
+    Only literal values are changed. Returns the node ids changed."""
+    def literal(n, k):
+        v = n.get("inputs", {}).get(k)
+        return v is not None and not isinstance(v, list)
+    keys = ("sampler_name", "scheduler", "cfg", "steps")
+    samplers = [k for k, n in wf.items() if all(literal(n, x) for x in keys)]
+    first = next((k for k in samplers if isinstance(wf[k]["inputs"].get("latent_image"), list)
+                  and "Empty" in str(wf.get(wf[k]["inputs"]["latent_image"][0], {}).get("class_type", ""))), None)
+    if not first:
+        return []
+    changed = []
+    for k in samplers:
+        n = wf[k]["inputs"]
+        if k == first or "latent_image" in n or not any(isinstance(v, list) and "image" in x.lower() for x, v in n.items()):
+            continue                                 # a latent stage (two-stage models may differ on purpose)
+        if any(n.get(x) != wf[first]["inputs"][x] for x in keys):
+            for x in keys:
+                n[x] = wf[first]["inputs"][x]
+            changed.append(k)
+    return changed
 
 
 _LOADER_HINTS = ((r"upscal|esrgan|ultrasharp|swinir|\b[248]x[-_]|[-_][248]x\b|^[248]x", "UpscaleModelLoader"),
@@ -829,84 +848,6 @@ def attach_hires(wf, info, scale=None, denoise=0.5, max_pixels=2_400_000):
         g[o]["inputs"][k] = [k2, 0]
     return g, ("added a hires pass: node %s enlarges the latent %.2fx (%s), node %s re-samples it at denoise %.2f with "
                "the same model, prompt and settings as node %s" % (up, scale, method, k2, denoise, src)), [up, k2]
-
-
-def attach_detailer(wf, info, complaint, focus=None):
-    """Splice a FaceDetailer in front of the save node when an installed detector matches the complaint.
-    focus is the requested relation that is still missing. It chooses the detector, and the crop is
-    resampled with that text rather than the prompt that already failed to draw it.
-    Returns (new_graph, note) or (None, reason). Does not invent a detector file."""
-    if "FaceDetailer" not in info or "UltralyticsDetectorProvider" not in info:
-        return None, "no detailer node is installed"
-    match = best_detector(focus or complaint, detector_files(info))
-    if not match:
-        return None, "no installed detector matches the complaint"
-    used = [str((n.get("inputs") or {}).get("model_name") or "")
-            for n in wf.values() if n.get("class_type") == "UltralyticsDetectorProvider"]
-    if match in used:
-        if not focus:
-            return None, "that region already has a detailer"
-        g = copy.deepcopy(wf)
-        changed = False
-        for n in g.values():
-            if n.get("class_type") != "FaceDetailer":
-                continue
-            n["inputs"]["wildcard"] = focus[:200]
-            n["inputs"]["denoise"] = 0.7
-            n["inputs"]["bbox_crop_factor"] = 4.0
-            changed = True
-        if not changed:
-            return None, "that region already has a detailer"
-        return g, "retargeted the existing detailer at the missed relation"
-    saves = []
-    for i, n in wf.items():
-        if not re.search(r"Save", n.get("class_type", "")) or re.search(r"Preview", n.get("class_type", "")):
-            continue
-        meta = info.get(n.get("class_type")) or {}
-        for f, (sp, _) in node_inputs(meta).items():
-            if spec_type(sp) == "IMAGE" and is_link((n.get("inputs") or {}).get(f)):
-                saves.append((i, f))
-                break
-    if len(saves) != 1:
-        return None, "the graph does not have exactly one save node"
-    save, save_field = saves[0]
-    img_src, img_slot = wf[save]["inputs"][save_field]
-    sampler = _sampler_feeding(wf, img_src)
-    if not sampler:
-        return None, "could not find the sampler that produced the saved image"
-    sins = wf[sampler]["inputs"]
-    decode = wf.get(img_src) or {}
-    vae = decode.get("inputs", {}).get("vae") if is_link(decode.get("inputs", {}).get("vae")) else None
-    pos = sins["positive"][0]
-    clip = (wf.get(pos) or {}).get("inputs", {}).get("clip")
-    if not (vae and is_link(clip)):
-        return None, "could not find the CLIP and VAE this image was made with"
-    g = copy.deepcopy(wf)
-    nums = [int(i) for i in g if str(i).isdigit()]
-    det_id = str((max(nums) if nums else 1) + 1)
-    face_id = str(int(det_id) + 1)
-    g[det_id] = {"class_type": "UltralyticsDetectorProvider", "inputs": {"model_name": match}}
-    inputs = {
-        "image": [img_src, img_slot],
-        "model": sins["model"],
-        "clip": clip,
-        "vae": vae,
-        "positive": sins["positive"],
-        "negative": sins["negative"],
-        "bbox_detector": [det_id, 0],
-        "seed": int(sins.get("seed") or 0),
-        "steps": int(sins.get("steps") or 20),
-        "cfg": float(sins.get("cfg") if isinstance(sins.get("cfg"), (int, float)) else 5),
-        "sampler_name": sins.get("sampler_name") or "euler",
-        "scheduler": sins.get("scheduler") or "normal",
-        "denoise": 0.7 if focus else 0.5,
-        "wildcard": (focus or "")[:200],
-        "bbox_crop_factor": 4.0 if focus else 3.0,
-    }
-    _fill_required(info, "FaceDetailer", inputs)
-    g[face_id] = {"class_type": "FaceDetailer", "inputs": inputs}
-    g[save]["inputs"][save_field] = [face_id, 0]
-    return g, "added a detailer using the installed detector %s" % match
 
 
 class Graph:

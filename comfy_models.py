@@ -161,7 +161,7 @@ def _gguf_arch(path):
         version = struct.unpack("<I", f.read(4))[0]
         if version < 2:
             return ""
-        f.read(8)                                   # tensor count
+        tensors = struct.unpack("<Q", f.read(8))[0]
         kv = struct.unpack("<Q", f.read(8))[0]
 
         def rstr():
@@ -185,6 +185,19 @@ def _gguf_arch(path):
             if key == "general.architecture" and t == 8:
                 return rstr()
             skip(t)
+        if kv > 256:
+            return ""
+        # no architecture written (many picture-model GGUFs): tell it from the tensor names, as for .safetensors
+        names = []
+        for _ in range(min(tensors, 4000)):
+            names.append(_PREFIX.sub("", rstr()))
+            dims = struct.unpack("<I", f.read(4))[0]
+            f.read(8 * dims + 4 + 8)                # shape, type, offset
+        for arch, pats in ARCH_KEYS:
+            if all(any(re.search(p, k) for k in names) for p in pats):
+                return arch
+        if any(k.startswith(("blk.", "token_embd", "enc.blk.")) for k in names):
+            return "llama"                          # a language (text encoder) model
     return ""
 
 
@@ -196,6 +209,7 @@ ARCH_KEYS = [
     ("chroma", (r"^distilled_guidance_layer\.",)),
     ("flux", (r"^double_blocks\.\d+\.img_attn", r"^single_blocks\.")),
     ("qwen_image", (r"^transformer_blocks\.\d+\.img_mod", r"^txt_norm\.")),
+    ("qwen_image", (r"^txt_in\.text_norm\.", r"^transformer_blocks\.\d+\.img_mlp\.")),     # Qwen Image 2.x
     ("zimage", (r"^context_refiner\.", r"^noise_refiner\.")),
     ("sd3", (r"^joint_blocks\.\d+\.",)),
     ("sdxl", (r"^label_emb\.", r"^input_blocks\.")),
@@ -240,7 +254,8 @@ def inspect(path):
         if low.endswith(".gguf"):
             a = _gguf_arch(path)
             out["arch"] = {"lumina2": "zimage", "hyvid": "hunyuan_video", "sd1": "sd15"}.get(a, a)
-            out["kind"] = "diffusion" if out["arch"] and out["arch"] not in ("t5", "t5encoder", "llama", "qwen2", "qwen3", "qwen2vl", "qwen3vl") else "text_encoder"
+            out["kind"] = "" if not out["arch"] else "diffusion" if out["arch"] not in (
+                "t5", "t5encoder", "llama", "qwen2", "qwen3", "qwen2vl", "qwen3vl", "gemma2", "gemma3", "umt5") else "text_encoder"
             out["has_clip"] = out["has_vae"] = False
         elif low.endswith((".safetensors", ".sft")):
             got = _safetensors_keys(path)

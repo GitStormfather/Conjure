@@ -12,12 +12,12 @@ Usage:
 Only internet needed EVER: installing ComfyUI + downloading model weights once.
 """
 import argparse, base64, copy, hashlib, json, math, os, random, re, shutil, subprocess, sys, tempfile, time
-import ast, atexit, runpy, signal
+import ast, atexit, runpy, signal, traceback
 import html, ipaddress, socket
 import urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob
-import comfy_builder, comfy_agent, comfy_civitai, comfy_feedback, comfy_models, comfy_profile, comfy_recipes, comfy_tags, comfy_templates
+import comfy_builder, comfy_agent, comfy_civitai, comfy_feedback, comfy_fit, comfy_notify, comfy_hf, comfy_models, comfy_profile, comfy_recipes, comfy_tags, comfy_templates
 
 # ================== DEFAULTS - do not edit, your settings go in ==================
 # ================== comfy_judge_settings.py (created on first run) ===============
@@ -49,7 +49,12 @@ CFG = {
     "max_improves":   2,        # most graph changes of this kind per workflow
     "turbo_min_quality": 6.0,   # a speed LoRA (turbo / lightning / hyper / LCM ...) whose pictures the judge rates below this quality is removed and not suggested for that model again (0 = never)
     "speed_tries":    1,        # build mode: most times one run drops a workflow for another proven model that was measured to be several times faster (0 = never)
-    "suggest_models": True,     # scores stuck below the pass score: look on Civitai for a LoRA or checkpoint made for what keeps failing and offer it (sends only a few search words and the base model name)
+    "notify": True,             # a Windows notification whenever the run needs you (a download, a finished run, a plan)
+    "fit_headroom_mb": 3072,    # a suggested base model must fit in the graphics memory ComfyUI reports it can use for a model (no spill-over into system memory, which is very slow); this allowance for the picture is only used until ComfyUI has run once
+    "search_other_models": True, # when stuck, also look for models of OTHER families that suit what keeps failing (the run builds a new workflow around one you download)
+    "search_hf": True,          # also search Hugging Face (only files its security scan marks safe are ever offered)
+    "hf_bases": {},             # extra {"Civitai base model name": ["owner/repo", ...]} for the Hugging Face search
+    "suggest_models": True,     # scores stuck below the pass score: look on Civitai (and Hugging Face) for a LoRA or checkpoint made for what keeps failing and offer it (sends only a few search words and the base model name)
     "suggest_after":  2,        # rounds in a row without a better score before models are suggested
     "suggest_wait_s": 900,      # how long a run waits for your answer to a suggested model before carrying on without it
     "next_plan":      True,     # a run that ends below the pass score proposes a new plan you can start with one click
@@ -109,6 +114,7 @@ CFG = {
     "lora_choices":   {},     # {"file.safetensors": "what it does, trigger words"}; empty = all installed
     "max_loras":      4,      # most LoRA nodes the workflow may end up with
     "tune_negative":  True,   # let the judge add/remove negative prompt terms
+    "check_each":    True,    # also check each thing the request asks for on its own (with a second look at every "yes"): one overall score is too generous
     "inspect_quality": True,  # second look at every image, independent of the request: counts visible defects and caps the score
     "verify_defects":  False, # re-check each claimed defect with a second look (small judge models reject real defects too, so off by default)
     "confirm_majors":  True,  # re-check only MAJOR defects; an unconfirmed one is counted as moderate instead of capping the score
@@ -2340,6 +2346,90 @@ def user_corrections(results):
     return changed
 
 
+ITEMS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["items"],
+                "properties": {"items": {"type": "array", "items": {"type": "string"}}}}
+SEEN_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["checks"], "properties": {"checks": {
+    "type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["item", "seen", "answer"],
+                               "properties": {"item": {"type": "integer"}, "seen": {"type": "string"},
+                                              "answer": {"type": "string", "enum": ["yes", "partly", "no"]}}}}}}
+CHECKLISTS = {}
+
+
+def request_checklist(goal):
+    """The separate things a request asks for, each a short statement a viewer can check by looking (cached)."""
+    if goal not in CHECKLISTS:
+        r = ask_schema("Split this request for a picture into the separate things someone can check just by looking at "
+                       "the result. Each item: one short statement that is plainly true or false of a picture, keeping "
+                       "every detail the request gives (who, how old, how many, which body part touches what, where, "
+                       "what kind of picture). One item per detail; at most 8; leave out nothing the request asks for "
+                       "and add nothing it does not. Keep each action together with what it acts on in ONE item - never "
+                       "make a separate item from one word of a phrase (a verb, an adjective) - and add no count of "
+                       "people or things unless the request states one.\nREQUEST: %s\nJSON {\"items\": [...]}" % goal,
+                       ITEMS_SCHEMA)
+        CHECKLISTS[goal] = [str(x).strip() for x in (r or {}).get("items", []) if str(x).strip()][:8]
+        if CHECKLISTS[goal]:
+            print("  checking each part of the request: %s" % "; ".join(CHECKLISTS[goal]))
+    return CHECKLISTS[goal]
+
+
+def check_items(media, items):
+    """The vision model's answer for each item: [(item, "yes"|"partly"|"no", what it saw)]."""
+    pictures, is_video = media
+    listing = "\n".join("%d. %s" % (i, t) for i, t in enumerate(items))
+    text = ("Check this %s against each statement below, one at a time. For each, first write in a few words what the "
+            "%s actually shows for it, then answer: yes only if it clearly and fully shows it, partly if only some of "
+            "it, no if not. Do not give the benefit of the doubt: if you would have to guess, the answer is not yes.\n%s\n"
+            "JSON {\"checks\": [{\"item\": n, \"seen\": \"...\", \"answer\": \"yes|partly|no\"}]}" % (
+                "video (frames in order)" if is_video else "picture", "video" if is_video else "picture", listing))
+    content = [{"type": "text", "text": text}]
+    for b64 in pictures:
+        mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
+        content.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}})
+    payload = {"model": JUDGE_ID, "temperature": 0, "max_tokens": 1500, "reasoning_effort": "none",
+               "response_format": {"type": "json_schema", "json_schema": {"name": "checks", "strict": True, "schema": SEEN_SCHEMA}},
+               "messages": [{"role": "user", "content": content}]}
+    msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"], payload, timeout=300)["choices"][0]["message"]
+    got = {c.get("item"): c for c in json.loads(msg.get("content") or "{}").get("checks", []) if isinstance(c, dict)}
+    out = []
+    for i, t in enumerate(items):
+        c = got.get(i) or {}
+        out.append((t, c.get("answer") if c.get("answer") in ("yes", "partly", "no") else "no", str(c.get("seen") or "")[:200]))
+    return out
+
+
+def check_request(media, goal, v):
+    """Check each part of the request on its own and lower the score for what is missing: the overall score alone
+    lets a picture through that shows most of the request. A "yes" gets a second, closer look."""
+    items = request_checklist(goal)
+    if not items:
+        return
+    try:
+        answers = check_items(media, items)
+    except Exception as e:
+        print("    could not check the request item by item: %s" % e)
+        return
+    final = []
+    for item, answer, seen in answers:
+        first = answer
+        if answer == "yes" and not _yes(media, "Look closely at the %s. Is this true of it: %s"
+                                        % ("video" if media[1] else "picture", item)):
+            answer = "partly"                         # the closer look did not confirm it
+        final.append({"item": item, "answer": answer, "seen": seen, "first": first})
+    v["checklist"] = final
+    misses = [c for c in final if c["answer"] != "yes"]
+    if not misses:
+        return
+    have = " ".join(str(x).lower() for x in list(v.get("missing") or []) + list(v.get("wrong") or []))
+    for c in misses:
+        if c["item"].lower() not in have:
+            v.setdefault("missing", []).append(c["item"] if c["answer"] == "no" else "%s (only partly)" % c["item"])
+    cap = 7.0 if any(c["answer"] == "no" for c in misses) else 8.5
+    if v["score"] > cap:
+        print("    not every part of the request is there (%s) - score %.1f -> %.1f" % (
+            "; ".join("%s: %s" % (c["item"], c["answer"]) for c in misses)[:300], v["score"], cap))
+        v["score"] = cap
+
+
 def judge_image(path, goal, used, negative=""):
     try:
         media = load_media(path)
@@ -2375,6 +2465,8 @@ def judge_image(path, goal, used, negative=""):
                                   if not str(w).startswith("defect (")]
                 if request_misses:
                     v["score"] = min(float(v["score"]), 7.0)
+                if CFG["check_each"]:
+                    check_request(media, goal, v)
                 if audio: v["audio_analysis"] = audio
                 if CFG["inspect_quality"]:
                     q = inspect_quality(media, goal)
@@ -2784,6 +2876,9 @@ def plan_note(plan):
     return "\n".join(parts)
 
 
+FAMILY_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["families"], "properties": {"families": {
+    "type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["name", "why"],
+                               "properties": {"name": {"type": "string"}, "why": {"type": "string"}}}}}}
 SEARCH_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["queries"],
                  "properties": {"queries": {"type": "array", "items": {"type": "string"}}}}
 PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["picks"], "properties": {"picks": {
@@ -2804,7 +2899,8 @@ def base_files(info):
 
 
 def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
-    """Models on Civitai that may fix what keeps failing: LoRAs (and checkpoints) made for the base model in use.
+    """Models on Civitai and Hugging Face that may fix what keeps failing: LoRAs (and, from Civitai, checkpoints) made
+    for the base model in use. Hugging Face results are only files its security scan marks safe (comfy_hf).
     Asks the loaded LM Studio model for search words and then which results really fit. Returns [{... "why"}]."""
     if CFG["research_syntax"] == "never" or not CFG["suggest_models"]:
         return []
@@ -2814,32 +2910,97 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
         print("  cannot look for models that may help: Civitai does not know which base model %s is" % base)
         return []
     q = ask_schema("A picture generator (base model %s) keeps failing this request: %s\nWhat the judge says is wrong: "
-                   "%s\nGive 1 to 3 short Civitai search phrases (1-3 words each) for a LoRA or model made to draw what "
+                   "%s\nGive 1 to 3 short model-site search phrases (1-3 words each) for a LoRA or model made to draw what "
                    "fails (the action, pose, object or style), most specific first. JSON {\"queries\": [...]}."
                    % (bm, goal, "; ".join(complaints)[:600] or "(scores are low)"), SEARCH_SCHEMA)
     queries = [str(x).strip() for x in (q or {}).get("queries", []) if str(x).strip()][:3]
     if not queries:
         return []
     have = {os.path.basename(str(n).replace("\\", "/")).lower() for n in installed_loras(info) + base_files(info)}
-    cands, seen = [], set(skip)
+    cands, seen = [], set(skip) | set(comfy_civitai._load().get("hashes", {}).values())   # + fingerprints of files you have
     for query in queries:
         # a checkpoint can only replace a checkpoint loader's file (a separate diffusion model + encoders is another graph)
         for kind in ("LORA", "Checkpoint") if any("ckpt_name" in n.get("inputs", {}) for n in wf.values()) else ("LORA",):
             for r in comfy_civitai.search(query, kind, bm, 6):
-                if r["file"].lower() in have or r["url"] in seen:
-                    continue
-                seen.add(r["url"])
+                if r["file"].lower() in have or r["url"] in seen or (r.get("sha256") and r["sha256"] in seen):
+                    continue                          # installed, or the same file already found (on either site)
+                seen.update([r["url"], r.get("sha256") or r["url"]])
+                cands.append(dict(r, source="Civitai"))
+        if CFG["search_hf"]:
+            for r in comfy_hf.search(query, bm, 6, CFG.get("hf_bases")):
+                if r["file"].lower() in have or r["url"] in seen or (r.get("sha256") and r["sha256"] in seen):
+                    continue                          # installed, or the same file already found (on either site)
+                seen.update([r["url"], r.get("sha256") or r["url"]])
                 cands.append(r)
-    print("  searched Civitai (%s, for %s): %d model(s) not installed yet" % ("; ".join(queries), bm, len(cands)))
+    comfy_fit.HEADROOM_MB = CFG["fit_headroom_mb"]
+    comfy_fit.SERVER_LOG = os.path.join(CFG["run_root"], "comfyui_server.log")
+    comfy_fit.SERVER_URL = CFG["comfy_base_url"]
+    unet = next((n["inputs"]["unet_name"] for n in wf.values() if isinstance(n.get("inputs", {}).get("unet_name"), str)), "")
+    if CFG["search_hf"] and unet:
+        # quantized versions and fine-tunes of the diffusion model in use, the best one that fits this graphics card
+        path = comfy_profile.find_file(unet, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
+        for r in comfy_hf.search_models(bm, unet, list(info or {}), CFG.get("hf_bases"), 8, suggest_folder("DiffusionModel"),
+                                        want_arch=comfy_models.arch_of(unet, path),
+                                        current_mb=(os.path.getsize(path) / 1048576.0) if path and os.path.isfile(path) else 0):
+            if r["file"].lower() not in have and r["url"] not in seen and r["sha256"] not in seen:
+                seen.update([r["url"], r["sha256"]])
+                cands.append(r)
+    if CFG["search_other_models"]:
+        # the model in use keeps failing: other families may simply be better at it (another architecture, another
+        # text encoder) - a different model needs a new workflow, which the run builds around the one you download
+        kind = "video" if is_video_workflow(wf) else ("edit" if CFG.get("start_image") else "image")
+        options = [f for f in comfy_hf.families(kind, CFG.get("hf_bases")) if f not in comfy_civitai.family(bm)]
+        fam = ask_schema("A %s generator using the %s model family keeps failing this request: %s\nWhat the judge says is "
+                         "wrong: %s\nWhich of these other model families would most likely do better at exactly what fails%s? "
+                         "Families with a large language-model text encoder (Qwen, Flux, Chroma, Z-Image) follow long, "
+                         "exact descriptions, text, counts and poses better than SDXL-based ones (SDXL, Pony, Illustrious, "
+                         "NoobAI), which follow short tag lists and have a large range of styles. Choose at most 2, best "
+                         "first, only ones clearly better for this; none if the current family is as good.\nFAMILIES: %s\n"
+                         "JSON {\"families\": [{\"name\": \"...\", \"why\": \"...\"}]}"
+                         % (kind, bm, goal, "; ".join(complaints)[:500] or "(scores are low)",
+                            " (it must be able to EDIT a given picture)" if kind == "edit" else "", ", ".join(options)),
+                         FAMILY_SCHEMA)
+        chosen = [(f.get("name"), str(f.get("why") or "")[:200]) for f in (fam or {}).get("families", [])
+                  if f.get("name") in options][:2]
+        if chosen:
+            print("  other model families that may do better: %s" % "; ".join("%s (%s)" % c for c in chosen))
+        for name, why_fam in chosen:
+            found = []
+            if CFG["search_hf"]:
+                found += comfy_hf.search_models(name, "", list(info or {}), CFG.get("hf_bases"), 6,
+                                                suggest_folder("DiffusionModel"), edit=(kind == "edit"), same_release=False)
+            found += [dict(r, source="Civitai") for r in comfy_civitai.search("", "Checkpoint", name, 4)]
+            for r in found:
+                if r["file"].lower() in have or r["url"] in seen or (r.get("sha256") and r["sha256"] in seen):
+                    continue
+                seen.update([r["url"], r.get("sha256") or r["url"]])
+                cands.append(dict(r, other_family=name, about="A model of the %s family (%s). %s" % (
+                    name, why_fam, r.get("about") or "")))
+    fits = []
+    for c in cands:
+        why = comfy_fit.problem(c["file"], c["size_mb"], c["kind"], suggest_folder(c["kind"]), list(info or {}),
+                                headroom=CFG["fit_headroom_mb"])
+        if not why and c["kind"] != "LORA" and c.get("source") == "Civitai" and c.get("download"):
+            why = comfy_fit.header_problem(c["download"], c["file"])     # Hugging Face ones were read when found
+        if why:
+            print("  left out %s: %s" % (c["name"], why))
+        else:
+            fits.append(c)
+    cands = fits
+    print("  searched %s (%s, for %s): %d model(s) not installed yet" % (
+        "Civitai and Hugging Face" if CFG["search_hf"] else "Civitai", "; ".join(queries), bm, len(cands)))
     if not cands:
         return []
-    listing = "\n".join("%d. %s [%s, %d MB, %d downloads] tags: %s. %s%s" % (
-        i, c["name"], c["kind"], c["size_mb"], c["downloads"], ", ".join(c["tags"]), c["about"][:220],
+    listing = "\n".join("%d. %s [%s on %s%s, %d MB, %d downloads] tags: %s. %s%s" % (
+        i, c["name"], c["kind"], c.get("source", "Civitai"),
+        (", ANOTHER MODEL FAMILY: " + c["other_family"]) if c.get("other_family") else ", for the model in use", c["size_mb"], c["downloads"], ", ".join(c["tags"]), c["about"][:220],
         (" Trigger words: " + ", ".join(c["trigger_words"])) if c["trigger_words"] else "") for i, c in enumerate(cands[:20]))
-    p = ask_schema("Request: %s\nWhat keeps failing: %s\nThese models on Civitai fit the base model in use. Which of them "
-                   "are clearly MADE FOR what fails (judge by name, tags and description; a character, a costume or an "
-                   "unrelated style does not help)? Give up to %d numbers, best first, each with a short reason; an empty "
-                   "list when none fits.\n%s\nJSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
+    p = ask_schema("Request: %s\nWhat keeps failing: %s\nThese models were found. Those for the model in use (LoRAs, "
+                   "better versions) help only if clearly MADE FOR what fails (judge by name, tags and description; a "
+                   "character, a costume or an unrelated style does not help). Those of ANOTHER MODEL FAMILY replace the "
+                   "model in use: pick one only if that family is clearly better at what fails, preferring well-known, "
+                   "much-downloaded general models. Give up to %d numbers, best first, each with a short reason; an "
+                   "empty list when none fits.\n%s\nJSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
                    % (goal, "; ".join(complaints)[:600], most, listing), PICK_SCHEMA)
     out = []
     for pick in (p or {}).get("picks", [])[:most]:
@@ -2856,10 +3017,16 @@ def ask_user_model(run_dir, pick, folder):
     for f in (resp,):
         if os.path.isfile(f): os.remove(f)
     spec = {"suggestion": True, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
-            "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"],
-            "why": "%s - %s" % (pick["name"], pick.get("why") or "made for what keeps failing")}
+            "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"], "sha256": pick.get("sha256"),
+            "why": "%s - %s%s" % (pick["name"], pick.get("why") or "made for what keeps failing",
+                                  (" (a different model family: the run builds a new workflow for it, and asks for its own "
+                                   "text encoder and VAE if they are not installed, each checked to fit this computer)")
+                                  if pick.get("other_family") else "")}
     with open(req, "w", encoding="utf-8") as fh:
         json.dump(spec, fh, indent=2, ensure_ascii=False)
+    if CFG["notify"]:
+        comfy_notify.engine_notify("Conjure: a model that may help", "%s (about %d MB) - see the console to download "
+                                   "it or skip it." % (pick["name"], pick["size_mb"]))
     print("\n  A MODEL THAT MAY HELP: %s (%s, %d MB)\n    why: %s\n    page: %s\n    save it as: %s\n  WAITING up to %d min "
           "for an answer (Download in the window, or write download_response.json)" % (
               pick["name"], pick["kind"], pick["size_mb"], spec["why"], pick["url"], os.path.join(folder, pick["file"]),
@@ -2882,7 +3049,16 @@ def ask_user_model(run_dir, pick, folder):
     return answer
 
 
-def use_new_model(wf, pick, prompt):
+def suggest_folder(kind):
+    """The ComfyUI folder a suggested model of this kind is saved in."""
+    keys = {"LORA": ("loras",), "Checkpoint": ("checkpoints",), "DiffusionModel": ("diffusion_models", "unet")}.get(kind, ("checkpoints",))
+    for k in keys:
+        if FILE_DIRS["folders"].get(k):
+            return FILE_DIRS["folders"][k][0]
+    return ""
+
+
+def use_new_model(wf, pick, prompt, info=None):
     """Put a model the user just downloaded into the graph: a LoRA right after the model loader (strength 0.8, its
     trigger words added to the prompt), a checkpoint in place of the current one. Returns (prompt, note) or None."""
     name = pick["file"]
@@ -2894,6 +3070,23 @@ def use_new_model(wf, pick, prompt):
         words = [w for w in pick.get("trigger_words") or [] if w.lower() not in prompt.lower()][:3]
         return (prompt.rstrip(" ,") + (", " + ", ".join(words) if words else ""),
                 "added the downloaded LoRA %s (strength 0.8)%s" % (name, (" with its trigger words " + ", ".join(words)) if words else ""))
+    if pick["kind"] == "DiffusionModel":
+        gguf = name.lower().endswith(".gguf")
+        for n in wf.values():
+            if not isinstance(n.get("inputs", {}).get("unet_name"), str):
+                continue
+            was = n["inputs"]["unet_name"]
+            cls = n.get("class_type", "")
+            if gguf and "gguf" not in cls.lower():          # a GGUF file needs the GGUF loader
+                if info and "UnetLoaderGGUF" not in info:
+                    return None
+                n["class_type"], n["inputs"] = "UnetLoaderGGUF", {"unet_name": name}
+            elif not gguf and "gguf" in cls.lower():
+                n["class_type"], n["inputs"] = "UNETLoader", {"unet_name": name, "weight_dtype": "default"}
+            else:
+                n["inputs"]["unet_name"] = name
+            return prompt, "switched the model from %s to the downloaded %s" % (was, name)
+        return None
     for n in wf.values():
         for k, v in n.get("inputs", {}).items():
             if k == "ckpt_name" and isinstance(v, str):
@@ -2946,7 +3139,7 @@ def propose_next(goal, history, best, wf, info, picks, task):
                        for i, p in enumerate(picks)) or "(none found)"
     text = ("A run did not reach the pass score. Plan the NEXT run so it does better.\nREQUEST: %s\nMODEL USED: %s\n"
             "BEST SCORE: %.1f/10; what was still wrong: %s\nROUNDS:\n%s\nINSTALLED BASE MODELS:\n%s\n"
-            "INSTALLED LORAS THAT FIT %s:\n%s\nMODELS ON CIVITAI THAT MAY HELP (not installed):\n%s\n"
+            "INSTALLED LORAS THAT FIT %s:\n%s\nMODELS ON CIVITAI / HUGGING FACE THAT MAY HELP (not installed):\n%s\n"
             "Architectures differ: those with a large language-model text encoder (qwen_image, flux, chroma, zimage) follow "
             "long instructions, exact text, numbers, counts and spatial layouts far better than tag-trained ones (sdxl - "
             "Pony, Illustrious - and sd15); when the failure is of that kind, another installed model is usually the fix, "
@@ -2954,7 +3147,7 @@ def propose_next(goal, history, best, wf, info, picks, task):
             "Answer with JSON: why_it_failed = one or two plain sentences; steps = 2 to 5 short concrete steps for the next "
             "run; use_model = the installed base model file to use (the same one, or another installed one that is "
             "likely to do better), exactly as listed; add_loras = installed LoRA file names to add (only ones made for "
-            "what fails), exactly as listed; download = the number of the Civitai model to download first, or -1; "
+            "what fails), exactly as listed; download = the number of the listed model to download first, or -1; "
             "prompt_idea = how to word the prompt differently, or an empty string." % (
                 goal, used, best["score"], "; ".join(str(x) for x in list(best.get("missing") or []) + list(best.get("wrong") or []))[:500],
                 "\n".join(rounds)[:3000] or "(none)", "\n".join(models) or "(unknown)", used, "\n".join(loras) or "(none)", offers))
@@ -3866,6 +4059,8 @@ def main():
         write_settings(a.settings, {})
         sys.exit("Created %s\nFill in the first three settings, then run again." % a.settings)
     load_settings(a.settings)
+    if not CFG["notify"]:
+        os.environ["CONJURE_NO_NOTIFY"] = "1"            # also silences the builder's download notifications
     for item in a.set:
         key, _, raw = item.partition("=")
         key = key.strip()
@@ -3964,6 +4159,7 @@ def main():
     relation_stuck = 0                                    # rounds the requested relation is still missing
     stuck_relation = ""
     history, info, catalog = [], {}, {}
+    new_model_note = ""                                   # a model of another family the user downloaded mid-run
     library = {}                                          # ComfyUI's example workflows fitted to this computer
     tried, current_option = [], []                        # build mode: base model files already given up on
     last_built, repairs, fallback, last_error, improves = {}, 0, None, "", 0
@@ -4262,7 +4458,7 @@ def main():
         for rnd in range(1, CFG["max_rounds"] + 1):
             if wf is None:
                 repairs = 0
-                if not build_phase(baseline, notes=stuck_relation):
+                if not build_phase(baseline, notes=" ".join(x for x in (stuck_relation, new_model_note) if x)):
                     if fallback is None: sys.exit("Could not build a workflow.")
                     print("  keeping the previous workflow")
                     CFG["rebuild_after"] = 0
@@ -4545,16 +4741,32 @@ def main():
                 offered.extend(picks or [{"url": "-"}])
                 for pick in picks[:1]:
                     suggested.append(pick["url"])
-                    folders = FILE_DIRS["folders"].get("loras" if pick["kind"] == "LORA" else "checkpoints") or []
-                    if not folders:
+                    folders = [suggest_folder(pick["kind"])]
+                    if not folders[0]:
                         print("  no %s folder known - cannot offer %s" % (pick["kind"], pick["name"])); break
                     if ask_user_model(run_dir, pick, folders[0]) != "continue":
                         history.append({"round": rnd, "note": "the user did not download the suggested %s" % pick["name"]})
                         break
                     if not os.path.isfile(os.path.join(folders[0], pick["file"])):
                         print("  %s is not in %s - carrying on without it" % (pick["file"], folders[0])); break
+                    if pick.get("other_family"):
+                        # a model of another family needs its own workflow (loader, text encoder, VAE): build one
+                        note = "switching to the downloaded %s (%s family) - building a new workflow for it" % (
+                            pick["file"], pick["other_family"])
+                        print("  " + note)
+                        new_model_note = ("Build the workflow around the base model %s (the %s family), which the user "
+                                          "just downloaded for this request. It needs the loader, text encoder and VAE "
+                                          "that belong to it: use installed ones made for it, or request_download what is "
+                                          "missing." % (pick["file"], pick["other_family"]))
+                        fallback = (wf, stage_best, stage_wf, since_improve)
+                        info, catalog = None, {}
+                        stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
+                        wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
+                        made = {"note": note}
+                        offered.append({"used": True})
+                        break
                     try:
-                        used = use_new_model(wf, pick, active_prompt)
+                        used = use_new_model(wf, pick, active_prompt, info)
                     except Exception as e:
                         used = None
                         print("  could not add %s to the workflow: %s" % (pick["file"], e))
@@ -4574,54 +4786,54 @@ def main():
                     r"grain\w*|artifact\w*|distort\w*|deform\w*|mangled|morph\w*|flicker\w*|pixel\w*|jagged|plastic|waxy|melt\w*",
                     " ".join(str(x) for k in ("missing", "wrong") for x in (stage_best.get(k) or [])) + " " +
                     " ".join(str(d.get("what", "")) for d in stage_best.get("defects", []) if not d.get("unconfirmed")), re.I)))
-            if (not done and build_mode and CFG["builder"] == "agent" and rnd < CFG["max_rounds"] and CFG["improve_after"]
-                    and since_improve >= CFG["improve_after"] and improves < CFG["max_improves"] and stage_best
-                    and not graph_fixable and not stage_best.get("graph_skip_told")):
+            stuck = (not done and build_mode and CFG["builder"] == "agent" and rnd < CFG["max_rounds"] and CFG["improve_after"]
+                     and since_improve >= CFG["improve_after"] and improves < CFG["max_improves"] and stage_best)
+            focus = "; ".join(str(x) for k in ("missing", "wrong") for x in ((stage_best or {}).get(k) or [])
+                              if not str(x).startswith("defect ("))[:300]
+            defects = "; ".join("%s at %s: %s" % (d["severity"], d["where"], d["what"]) for d in (stage_best or {}).get("defects", [])
+                                if not d.get("unconfirmed"))
+            # what is still wrong may be one area of the picture (a hand, a face, an object): any installed node that can
+            # find an area and any that can redraw one are offered to the builder, found from their types, not by name
+            area = comfy_agent.area_fix_note(info, focus or defects) if stuck and info and (focus or defects) else ""
+            if stuck and not graph_fixable and not area and not stage_best.get("graph_skip_told"):
                 stage_best["graph_skip_told"] = True
                 print("  scores are stuck at %.1f, but the complaints are about content (what is shown or heard), which the "
-                      "prompt controls - not changing the graph" % stage_best["score"])
-            if (not done and build_mode and CFG["builder"] == "agent" and rnd < CFG["max_rounds"] and CFG["improve_after"]
-                    and since_improve >= CFG["improve_after"] and improves < CFG["max_improves"] and stage_best
-                    and graph_fixable):
+                      "prompt controls, and nothing installed can find and redraw one area - not changing the graph"
+                      % stage_best["score"])
+            if stuck and (graph_fixable or area) and not stage_best.get("area_tried"):
+                stage_best["area_tried"] = True
                 improves += 1
                 stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
                 what = "clip" if is_video_workflow(stage_wf) else "image"
                 complaint = ("The %s this graph makes was scored %.0f/10 by a judge looking at it, for the request: %s\n"
                              "Missing from the %s: %s\nWrong in the %s: %s\nDefects found in the picture (confirmed on a second look): %s\n"
-                             "Change the GRAPH itself (add, replace or re-wire nodes, or load a different installed model file) "
-                             "ONLY if a graph change can fix this. Rewriting the prompt does not count: that has already been tried. "
-                             "What the subject does, which way it faces or moves, the weather, the mood and the sounds are set by the "
-                             "prompt and the seed, not by steps, resolution or sampler: if every problem above is of that kind, call "
-                             "finish without changing anything. Do not lower the steps or switch off what the starting graph had on. "
-                             "A LoRA made for a different model cannot be used and must not be retried. "
-                             "Keep everything that already works. Use only installed nodes and model files." % (
-                                 what, stage_best["score"], goal, what, stage_best.get("missing") or "nothing", what,
-                                 stage_best.get("wrong") or "nothing",
-                                 "; ".join("%s at %s: %s" % (d["severity"], d["where"], d["what"]) for d in stage_best.get("defects", [])
-                                           if not d.get("unconfirmed")) or "none"))
-                request_bits = []
-                for key in ("missing", "wrong"):
-                    for item in stage_best.get(key) or []:
-                        if not str(item).startswith("defect ("):
-                            request_bits.append(str(item))
-                focus = "; ".join(request_bits)[:240]
-                print("  scores are stuck at %.1f - asking the builder to change the graph itself (%d/%d)" % (
-                    stage_best["score"], improves, CFG["max_improves"]))
-                detailed, why = comfy_agent.attach_detailer(stage_wf, info, focus or complaint, focus or None)
-                if detailed:
-                    print("  [improve] " + why)
-                    wf = detailed
-                    adopt(wf)
-                    stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
-                    made = {"note": why}
-                    continue
-                print("  [improve] no matching installed detector (%s) - asking the builder" % why)
+                             % (what, stage_best["score"], goal, what, stage_best.get("missing") or "nothing", what,
+                                stage_best.get("wrong") or "nothing", defects or "none"))
+                if graph_fixable:
+                    complaint += ("Change the GRAPH itself (add, replace or re-wire nodes, or load a different installed model file) "
+                                  "ONLY if a graph change can fix this. Rewriting the prompt does not count: that has already been tried. "
+                                  "What the subject does, which way it faces or moves, the weather, the mood and the sounds are set by the "
+                                  "prompt and the seed, not by steps, resolution or sampler. Do not lower the steps or switch off what "
+                                  "the starting graph had on. A LoRA made for a different model cannot be used and must not be retried. ")
+                complaint += "Keep everything that already works. Use only installed nodes and model files."
+                if area:
+                    complaint += "\n\n" + area
+                print("  scores are stuck at %.1f - asking the builder to change the graph%s (%d/%d)" % (
+                    stage_best["score"], " (it may add a stage that finds and redraws the area that is wrong)" if area else "",
+                    improves, CFG["max_improves"]))
                 before = json.dumps(stage_wf, sort_keys=True)
                 if build_phase(baseline, problem=complaint, start=copy.deepcopy(stage_wf),
-                               title="THE GRAPH BELOW WORKS BUT ITS IMAGES ARE NOT GOOD ENOUGH. Improve it:"):
+                               title="THE GRAPH BELOW WORKS BUT ITS %sS ARE NOT GOOD ENOUGH. Improve it:" % what.upper()):
                     if structural_change(json.loads(before), wf):
+                        added = sorted({n.get("class_type") for k, n in wf.items() if k not in json.loads(before)})
+                        fixed = comfy_agent.match_sampling(wf)
+                        if fixed:
+                            adopt(wf)
+                            print("  [improve] gave %s the sampler settings of the graph's own sampler" % ", ".join(
+                                wf[k]["class_type"] for k in fixed))
+                        print("  [improve] the builder added: %s" % (", ".join(added) or "changes to existing nodes"))
                         stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
-                        made = {"note": "builder changed the graph after scores stalled"}
+                        made = {"note": "builder changed the graph after scores stalled (added %s)" % ", ".join(added)}
                         continue
                     print("  the builder did not change the graph (a prompt rewrite does not count)")
                 wf = copy.deepcopy(stage_wf)
@@ -4748,8 +4960,7 @@ def main():
                 nxt = propose_next(goal, history, best, best_wf, info, picks, comfy_recipes.task_of(best_wf))
                 if nxt:
                     if nxt.get("download"):
-                        where = FILE_DIRS["folders"].get("loras" if nxt["download"]["kind"] == "LORA" else "checkpoints") or [""]
-                        nxt["download"]["folder"] = where[0]
+                        nxt["download"]["folder"] = suggest_folder(nxt["download"]["kind"])
                     nxt.update(request=goal, run=os.path.basename(run_dir), best_score=best["score"],
                                start_image=CFG.get("start_image") or "", media=CFG.get("media") or "")
                     with open(os.path.join(run_dir, "next_plan.json"), "w", encoding="utf-8") as fh:
@@ -4766,6 +4977,12 @@ def main():
                     print("  no usable plan came back")
             except Exception as e:
                 print("  could not plan the next run: %s" % e)
+                traceback.print_exc(file=sys.stdout)
+        if CFG["notify"]:
+            passed = best and best["score"] >= CFG["pass_threshold"]
+            comfy_notify.engine_notify("Conjure: finished" if passed or not best else "Conjure: finished below the pass score",
+                                       ("Best %.1f/10. " % best["score"] if best else "") +
+                                       ("Your results are ready." if passed or not best else "A plan for the next run is in next_plan.json."))
     finally:
         gate.kill_all()
         run_lms(["unload", "--all"])
