@@ -3039,6 +3039,22 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
     return out
 
 
+def unfinished_download(pick, folder):
+    """A browser download of this file still in progress (Chrome/Edge .crdownload, Firefox .part), or ""."""
+    stem = os.path.splitext(pick["file"])[0].lower()
+    downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+    for place in (folder, downloads):
+        try:
+            names = os.listdir(place)
+        except OSError:
+            continue
+        for n in names:
+            if n.lower().endswith((".crdownload", ".part", ".download")) and (
+                    n.lower().startswith(stem[:12]) or n.lower().startswith("unconfirmed")):
+                return os.path.join(place, n)
+    return ""
+
+
 def find_download(pick, folder):
     """Where a suggested file the user says they downloaded actually is: the expected place, or a file with the same
     fingerprint (or, without one, the same name and size) in that folder, the other model folders or the user's
@@ -3132,6 +3148,7 @@ def suggest_folder(kind):
 
 
 def use_new_model(wf, pick, prompt, info=None):
+    learn_loaders(info)
     """Put a model the user just downloaded into the graph: a LoRA right after the model loader (strength 0.8, its
     trigger words added to the prompt), a checkpoint in place of the current one. Returns (prompt, note) or None."""
     name = pick["file"]
@@ -3146,9 +3163,10 @@ def use_new_model(wf, pick, prompt, info=None):
     if pick["kind"] == "DiffusionModel":
         gguf = name.lower().endswith(".gguf")
         for n in wf.values():
-            if not isinstance(n.get("inputs", {}).get("unet_name"), str):
+            key = "unet_name" if isinstance(n.get("inputs", {}).get("unet_name"), str) else                 "model_name" if n.get("class_type") in MODEL_LOADERS and isinstance(n.get("inputs", {}).get("model_name"), str)                 and "ckpt_name" not in n.get("inputs", {}) else ""
+            if not key:
                 continue
-            was = n["inputs"]["unet_name"]
+            was = n["inputs"][key]
             cls = n.get("class_type", "")
             if gguf and "gguf" not in cls.lower():          # a GGUF file needs the GGUF loader
                 if info and "UnetLoaderGGUF" not in info:
@@ -3157,7 +3175,7 @@ def use_new_model(wf, pick, prompt, info=None):
             elif not gguf and "gguf" in cls.lower():
                 n["class_type"], n["inputs"] = "UNETLoader", {"unet_name": name, "weight_dtype": "default"}
             else:
-                n["inputs"]["unet_name"] = name
+                n["inputs"][key] = name
             return prompt, "switched the model from %s to the downloaded %s" % (was, name)
         return None
     for n in wf.values():
@@ -3444,6 +3462,31 @@ CLIP_LOADERS = {"CheckpointLoaderSimple": 1, "CheckpointLoader": 1, "CLIPLoader"
 
 def used_loras(wf):
     return {nid: n["inputs"].get("lora_name") for nid, n in wf.items() if n.get("class_type") in LORA_NODES}
+
+_MODEL_FILE = re.compile(r"\.(safetensors|sft|gguf|ckpt|pt|pth|bin)$", re.I)
+
+
+def learn_loaders(info):
+    """Add every installed node that loads a model file to MODEL_LOADERS / CLIP_LOADERS (with the output slot of its
+    MODEL / CLIP), recognised from what it takes and gives - so a LoRA can be attached after any loader, not only the
+    few built-in ones. A loader takes a model file (a *_name list of model files) and no picture, latent, model or
+    conditioning, and gives a MODEL."""
+    for cls, meta in (info or {}).items():
+        outs = list(meta.get("output") or [])
+        if "MODEL" not in outs or cls in MODEL_LOADERS or {"IMAGE", "LATENT"} & {str(o) for o in outs}:
+            continue                                  # a loader gives no picture or latent (that is a sampler)
+        req = (meta.get("input") or {}).get("required") or {}
+        types = {v[0] for v in req.values() if isinstance(v, (list, tuple)) and v and isinstance(v[0], str)}
+        if types & {"MODEL", "IMAGE", "LATENT", "CONDITIONING", "CLIP", "VAE"}:
+            continue
+        files = [v[0] if isinstance(v[0], list) else (v[1] if len(v) > 1 and isinstance(v[1], dict) else {}).get("options", [])
+                 for k, v in req.items() if k.endswith("_name") and isinstance(v, (list, tuple)) and v]
+        if not any(_MODEL_FILE.search(str(f)) for opts in files for f in (opts or [])):
+            continue
+        MODEL_LOADERS[cls] = outs.index("MODEL")
+        if "CLIP" in outs:
+            CLIP_LOADERS.setdefault(cls, outs.index("CLIP"))
+
 
 def model_targets(wf):
     """Model loaders a LoRA can be attached to (some workflows have two, e.g. high/low noise)."""
@@ -4330,7 +4373,7 @@ def main():
             start_image_upload(base)          # before the node list is read, so LoadImage lists the picture
             info = {}
         if not info:
-            info = http_json(base + "/object_info", timeout=120)
+            info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
         if not FILE_DIRS["models"]:
             find_dirs(base)
         if CFG["tune_loras"] and not catalog:
@@ -4369,7 +4412,7 @@ def main():
                 stop_comfy(gate, comfy_proc, baseline)
                 comfy_proc = None
             comfy_proc = start_comfy(gate)
-            info = http_json(base + "/object_info", timeout=120)
+            info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
             find_dirs(base)
             comfy_proc = release_comfy(gate, comfy_proc, baseline)
             start_lms(CFG["builder_model"] or None, CFG["builder_context"] if CFG["builder_model"] else None)
@@ -4577,7 +4620,7 @@ def main():
             if comfy_proc is None or comfy_proc.poll() is not None:
                 comfy_proc = start_comfy(gate)
             if not info:
-                info = http_json(base + "/object_info", timeout=120)
+                info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
                 find_dirs(base)
                 if CFG["tune_loras"]:
                     catalog = lora_catalog(base, info)
@@ -4858,12 +4901,19 @@ def main():
                         history.append({"round": rnd, "note": "the user did not download the suggested %s" % pick["name"]})
                         break
                     got = find_download(pick, folders[0])
-                    if not got:
-                        print("  %s is not in %s - asking again" % (pick["file"], folders[0]))
-                        if ask_user_model(run_dir, pick, folders[0], note=(
-                                "COULD NOT FIND %s in %s (or in your Downloads folder). Press Download and use it, or save "
-                                "the file in that folder and press I downloaded it. " % (pick["file"], folders[0]))) == "continue":
-                            got = find_download(pick, folders[0])
+                    for _ in range(2):
+                        if got:
+                            break
+                        busy = unfinished_download(pick, folders[0])
+                        print("  %s is not in %s%s - asking again" % (
+                            pick["file"], folders[0], (" (still downloading: %s)" % busy) if busy else ""))
+                        note = ("STILL DOWNLOADING (%s): press I downloaded it once the browser has finished. " % busy
+                                if busy else
+                                "COULD NOT FIND %s in %s (or in your Downloads folder). Save the file in that folder and "
+                                "press I downloaded it. " % (pick["file"], folders[0]))
+                        if ask_user_model(run_dir, pick, folders[0], note=note) != "continue":
+                            break
+                        got = find_download(pick, folders[0])
                     if not got:
                         print("  %s is still not in %s - carrying on without it" % (pick["file"], folders[0]))
                         history.append({"round": rnd, "note": "the suggested %s could not be found after the user said it "
@@ -4892,6 +4942,10 @@ def main():
                     except Exception as e:
                         used = None
                         print("  could not add %s to the workflow: %s" % (pick["file"], e))
+                    if not used:
+                        print("  could not add %s: the workflow has no %s" % (pick["file"], "model loader a LoRA can follow"
+                              if pick["kind"] == "LORA" else "loader for this kind of model file"))
+                        history.append({"round": rnd, "note": "the downloaded %s could not be added to the workflow" % pick["file"]})
                     if used:
                         active_prompt, note = used
                         print("  " + note)
@@ -5082,7 +5136,7 @@ def main():
                 if comfy_proc is None or comfy_proc.poll() is not None:
                     comfy_proc = start_comfy(gate)          # the planner needs the list of installed files
                 if not info:
-                    info = http_json(base + "/object_info", timeout=120)
+                    info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
                     find_dirs(base)
                 comfy_proc = release_comfy(gate, comfy_proc, baseline)
                 start_lms()

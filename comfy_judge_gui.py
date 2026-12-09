@@ -221,6 +221,13 @@ class Download(threading.Thread):
                 headers["Authorization"] = "Bearer " + civ        # only sent to Civitai (some models need a sign-in)
             req = urllib.request.Request(self.url, headers=headers)
             with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+                if "text/html" in (resp.headers.get("Content-Type") or "").lower() or \
+                        re.search(r"(^|\.)auth\.|/login", resp.geturl() or ""):
+                    # the site sent its sign-in page instead of the file
+                    raise PermissionError(
+                        "the site only lets signed-in accounts download this file. Sign in on the download page, save "
+                        "the file in %s and press I downloaded it - or set a CIVITAI_TOKEN (or HF_TOKEN) environment "
+                        "variable so Download and use it works" % os.path.dirname(self.dest))
                 total = int(resp.headers.get("Content-Length") or 0)
                 why = comfy_fit.problem(os.path.basename(self.dest), total / 1048576.0,
                                         comfy_fit.kind_of_folder(os.path.dirname(self.dest)), os.path.dirname(self.dest))
@@ -251,7 +258,7 @@ class Download(threading.Thread):
             except OSError:
                 pass
             msg = str(e)
-            if isinstance(e, PermissionError):
+            if isinstance(e, PermissionError) and "signed-in" not in msg:
                 msg += " - you can still look at it with Open download page and decide for yourself"
             elif "401" in msg or "403" in msg:
                 msg += " - this model may need you to sign in and accept its licence on the website first " \
