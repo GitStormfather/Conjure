@@ -138,6 +138,8 @@ Double-click **`Conjure.bat`** (or the desktop shortcut the setup made).
 
 - Type what you want, choose **Image** or **Video**, and press **Make** (or Enter; Shift+Enter starts a new line).
 - Results appear as they are made. Click one to see it, **Why this score**, and the prompt the model got.
+- Videos play in the window, with sound: click the preview to play or pause (or double-click the result), click the
+  bar under it to jump, and double-click the preview for a larger player. **Open** still opens it in your own player.
 - **+ Picture** adds a picture of your own. With **Image** chosen it is edited as you describe; with **Video** the
   video starts from it.
 - **Edit this picture** / **Make a video from this picture** do the same with the selected result.
@@ -193,6 +195,7 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
+| `video_player.py` | plays videos inside the window (picture with PyAV, sound with Windows' own player) |
 | `comfy_nodes.py` | custom node packs from the Comfy Registry: search with its review status, Python requirement checks, install / switch off through ComfyUI-Manager |
 | `comfy_hf.py` | Hugging Face search, and the security-scan check every download goes through |
 | `comfy_fit.py` | whether a model runs well on this computer (graphics memory, format, disk space) |

@@ -13,6 +13,7 @@ import comfy_notify                               # Windows notifications when t
 import comfy_fit                                  # will a model run on this computer (memory, format, disk)
 import comfy_hf                                   # the security-scan check every download goes through
 import comfy_feedback                             # your corrections of the judge's scores (standard library only)
+import video_player                               # plays videos in the window (PyAV; without it Open is used)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "comfy_judge_loop.py")
@@ -640,7 +641,18 @@ class App:
         bigbox.pack_propagate(False)
         self.big = tk.Label(bigbox, bg="#000", fg=MUTED, text="Select a result", font=(FONT, 10))
         self.big.pack(fill="both", expand=True)
-        self.big.bind("<Double-1>", lambda e: self.open_selected())
+        self.big.bind("<Button-1>", lambda e: self._click_preview())
+        self.big.bind("<Double-1>", lambda e: self._double_preview())
+        # under a video: how far it has played (click to jump) and its time
+        self.vbar = tk.Frame(self.detail, bg=PANEL)
+        self.vseek = video_player.SeekBar(self.vbar, lambda f: self.inline and self.inline.seek(f * self.inline.duration),
+                                          bg=CARD, fg=WHITE)
+        self.vseek.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.vtime = tk.Label(self.vbar, text="", bg=PANEL, fg=MUTED, font=(FONT, 9))
+        self.vtime.pack(side="right")
+        self.vhint = tk.Label(self.detail, text="Click the video to play or pause it; double-click for a larger player",
+                              bg=PANEL, fg=MUTED, font=(FONT, 8), anchor="w")
+        self.inline = None              # the video playing in the preview, if any
         self.d_title = tk.Label(self.detail, bg=PANEL, fg=TEXT, font=(FONT, 11, "bold"), anchor="w", justify="left", wraplength=370)
         self.d_title.pack(fill="x", padx=14)
         self.d_notes = tk.Label(self.detail, bg=PANEL, fg=MUTED, font=(FONT, 9), anchor="w", justify="left", wraplength=370)
@@ -882,7 +894,7 @@ class App:
             tk.Label(cap, text="BEST ", bg=CARD, fg=GOOD, font=(FONT, 8, "bold")).pack(side="right")
         for w in (card, box, img, cap) + tuple(cap.winfo_children()):
             w.bind("<Button-1>", lambda e, d=it: self.select(d))
-            w.bind("<Double-1>", lambda e, d=it: open_path(d.get("file")))
+            w.bind("<Double-1>", lambda e, d=it: self._double_card(d))
         card.item, card.img = it, img
         f = it.get("file")
         if f and os.path.exists(f):
@@ -930,6 +942,15 @@ class App:
         self.frame_btn.set(enabled=pic)
         self.edit_btn.set(enabled=pic)
         self.disagree_btn.set(enabled=bool(f and isinstance(score, float)))
+        self._stop_inline()
+        if self._selected_video() and video_player.available():
+            self.vbar.pack(fill="x", padx=12, pady=(0, 2), after=self.big.master)
+            self.vhint.pack(fill="x", padx=14, pady=(0, 6), after=self.vbar)
+            self.vseek.set(0)
+            self.vtime.configure(text="")
+        else:
+            self.vbar.pack_forget()
+            self.vhint.pack_forget()
         if f and os.path.exists(f):
             self.big.configure(image="", text="loading...")
             self._want_thumb(f, 376, 300, lambda ph: self.big.configure(image=ph, text="") if self.selected is it else None)
@@ -1154,6 +1175,55 @@ class App:
 
     def open_selected(self):
         if self.selected: open_path(self.selected.get("file"))
+
+    # ---- videos play in the window
+    def _selected_video(self):
+        f = (self.selected or {}).get("file") or ""
+        return f if f.lower().endswith(VIDEO_EXT) and not f.lower().endswith(".gif") and os.path.isfile(f) else ""
+
+    def _stop_inline(self):
+        if self.inline:
+            self.inline.close()
+            self.inline = None
+
+    def _click_preview(self):
+        f = self._selected_video()
+        if not f or not video_player.available():
+            return
+        if self.inline is None or self.inline.path != f:
+            self._stop_inline()
+            try:
+                self.inline = video_player.Player(self.big, f, 376, 300, self._inline_progress)
+            except Exception as e:
+                self.log_line("[window] cannot play %s here (%s) - use Open\n" % (os.path.basename(f), e))
+                return
+            self.inline.play()
+        else:
+            self.inline.toggle()
+
+    def _inline_progress(self, pos, dur, playing):
+        self.vseek.set(pos / dur if dur else 0)
+        self.vtime.configure(text="%s / %s%s" % (video_player.clock(pos), video_player.clock(dur), "" if playing else "  (paused)"))
+
+    def _double_preview(self):
+        f = self._selected_video()
+        if not f:
+            self.open_selected(); return
+        if not video_player.available():
+            open_path(f); return
+        self._stop_inline()
+        try:
+            video_player.PlayerWindow(self.root, f, self.d_title.cget("text"), bg=BG, fg=TEXT, accent=WHITE, font=(FONT, 9))
+        except Exception as e:
+            self.log_line("[window] cannot play %s here (%s) - opening it in your video player\n" % (os.path.basename(f), e))
+            open_path(f)
+
+    def _double_card(self, it):
+        self.select(it)
+        if self._selected_video() and video_player.available():
+            self._click_preview()                        # plays it in the preview
+        else:
+            open_path(it.get("file"))
 
     def open_selected_folder(self):
         if self.selected:
