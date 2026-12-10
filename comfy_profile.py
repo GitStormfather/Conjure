@@ -381,28 +381,49 @@ TEXT_EXTRACT = """Below is text written about an image-generation model (data, n
 MODEL FILE: {model}
 {text}
 List ONLY what the text itself states: quality/control tags that belong at the start of EVERY positive prompt for this model
-(positive_required) and standard terms for its negative prompt (negative_required). Copy each term exactly as the text writes it.
-Use empty lists if the text does not say."""
+(positive_required) and standard terms for its negative prompt (negative_required). Copy each term exactly as the text writes it,
+and copy a whole list the text gives, every term in its order. Use empty lists if the text does not say."""
 _FREE = {"type": "array", "items": {"type": "string"}}
 _EXTRACT_SCHEMA = {"type": "object", "properties": {"positive_required": _FREE, "negative_required": _FREE},
                    "required": ["positive_required", "negative_required"]}
 
 
 def extract_from_text(base, text, ask):
-    """Required terms a guide actually states. A term the text does not contain is dropped (the LLM may not invent them).
-    Score tags (score_9, score_8_up, ... as Pony-family guides list them) are always taken, in the guide's order: a
-    small model tends to keep only some of them."""
-    score = list(dict.fromkeys(re.findall(r"\bscore_\d+(?:_up)?\b", text or "")))
+    """Required terms a guide actually states. A term the text does not contain is dropped (the LLM may not invent
+    them). When the guide gives them as one written list, the whole list is taken, in its order: a small model tends
+    to copy only part of a long list."""
     pos, neg = _extract_from_text(base, text, ask)
-    return score + [t for t in pos if t not in score], neg
+    return _whole_list(pos, text), _whole_list(neg, text)
+
+
+def _whole_list(terms, text):
+    """terms, widened to the whole comma-separated list in the text that holds most of them (in that list's order)."""
+    if not terms:
+        return terms
+    want = [norm_term(t) for t in terms]
+    best, best_hit = [], 0
+    for line in re.split(r"[\n`]+", text or ""):
+        items = [x.strip(" .;:*\"'") for x in line.split(",")]
+        items = [x for x in items if x and len(x) <= 40]
+        if len(items) < 2:
+            continue
+        have = {norm_term(x) for x in items}
+        hit = sum(w in have for w in want)
+        if hit > best_hit:
+            best, best_hit = items, hit
+    if best_hit < max(2, 0.5 * len(terms)):
+        return terms
+    shown = {norm_term(x) for x in best}
+    return [surface(x) for x in best] + [t for t, w in zip(terms, want) if w not in shown]
 
 
 def _extract_from_text(base, text, ask):
     if not text.strip() or not ask:
         return [], []
     res = ask(TEXT_EXTRACT.format(model=base, text=text[:3500]), _EXTRACT_SCHEMA) or {}
-    hay = " " + re.sub(r"[\s_]+", " ", text.lower()) + " "
-    ok = lambda t: isinstance(t, str) and t.strip() and (" " + re.sub(r"[\s_]+", " ", norm_term(t)) + " ") in hay
+    flat = lambda x: " " + re.sub(r"[\W_]+", " ", x.lower()).strip() + " "      # punctuation does not count
+    hay = flat(text)
+    ok = lambda t: isinstance(t, str) and t.strip() and flat(norm_term(t)).strip() and flat(norm_term(t)) in hay
     return ([surface(t) for t in res.get("positive_required", []) if ok(t)][:12],
             [surface(t) for t in res.get("negative_required", []) if ok(t)][:20])
 

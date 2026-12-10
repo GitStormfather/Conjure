@@ -591,7 +591,74 @@ def protected(term):
     """A term a rewrite must keep as written: LoRA / embedding syntax, or one of the terms the model's own prompts
     always start with (its community prompts or prompting guide)."""
     n = comfy_tags.norm(term)
-    return bool(re.search(PROTECTED, term)) or any(n == comfy_tags.norm(x) for x in SYNTAX.get("lead") or [])
+    if re.search(PROTECTED, term) or any(n == comfy_tags.norm(x) for x in SYNTAX.get("lead") or []):
+        return True
+    # written exactly like this in the model's own guide or example prompts: already the model's syntax
+    t = term.strip()
+    return len(t) >= 3 and "_" in t and bool(re.search(r"(?<![\w])%s(?![\w])" % re.escape(t),
+                                                         "%s\n%s" % (SYNTAX.get("guide") or "", SYNTAX.get("example") or "")))
+
+
+def with_required(positive, negative, nn=True):
+    """The prompts with every term the model's guide (or its community prompts) says they always need: the positive
+    prompt's leading terms first, in their order, and the negative prompt's standard terms. (positive, negative, added)"""
+    added = []
+    want = SYNTAX.get("lead") or []
+    lead = [x for x in want if not comfy_profile.contains_term(positive, x)]
+    if lead:
+        added += lead
+        if "\n" not in positive.strip():
+            # a one-line prompt: the leading terms all first, in the guide's order
+            norms = [comfy_tags.norm(x) for x in want]
+            rest = [(t, w) for t, w in comfy_tags.split_prompt(positive) if comfy_tags.norm(t) not in norms]
+            positive = comfy_tags.join_prompt([(x, None) for x in want] + rest)
+        else:
+            positive = ", ".join(lead) + ", " + positive
+    if nn:
+        gone = {comfy_tags.norm(x) for x in SYNTAX.get("neg_dropped") or []}
+        need = [x for x in SYNTAX.get("neg_required") or [] if not comfy_profile.contains_term(negative, x)
+                and comfy_tags.norm(x) not in gone]
+        if need:
+            negative = ", ".join([negative.strip(" ,")] + need) if negative.strip(" ,") else ", ".join(need)
+            added += ["(negative) " + x for x in need]
+    return positive, negative, added
+
+
+def guide_required(wf, guide):
+    """(positive start terms, negative terms) the model's prompting guide states, asked of the loaded LM Studio model
+    once and remembered with the guide in syntax_guides.json."""
+    key = " + ".join(sorted(model_names(wf, False)))
+    entry = _guide_cache().get(key)
+    if not entry or not guide:
+        return [], []
+    if "required" not in entry:
+        mains = comfy_agent.main_models(wf)
+        pos, neg = comfy_profile.extract_from_text(mains[0] if mains else key, guide, ask_schema)
+        entry["required"] = {"positive": pos, "negative": neg}
+        try:
+            cache = _guide_cache()
+            cache[key] = entry
+            with open(guide_file(), "w", encoding="utf-8") as f:
+                json.dump(cache, f, indent=1, ensure_ascii=False)
+        except Exception as e:
+            print("  could not save the guide's required terms: %s" % e)
+    req = entry.get("required") or {}
+    return [str(x) for x in req.get("positive") or []], [str(x) for x in req.get("negative") or []]
+
+
+def use_guide_required(wf, guide):
+    """Make the guide's required terms the ones every round keeps (they come before the community prompts' ones)."""
+    pos, neg = guide_required(wf, guide)
+    if pos:
+        SYNTAX["lead"] = pos + [x for x in SYNTAX.get("lead") or [] if comfy_tags.norm(x) not in
+                                {comfy_tags.norm(p) for p in pos}]
+        comfy_tags.LEAD[:] = SYNTAX["lead"]
+    if neg:
+        SYNTAX["neg_required"] = neg + [x for x in SYNTAX.get("neg_required") or [] if comfy_tags.norm(x) not in
+                                        {comfy_tags.norm(n) for n in neg}]
+    if pos or neg:
+        print("  the guide says every prompt needs: %s%s" % (", ".join(pos) or "-",
+                                                            (" | negative: " + ", ".join(neg)) if neg else ""))
 
 
 def keep_protected(new, old):
@@ -2978,6 +3045,27 @@ def next_prompts(plan, stage_best, goal, nn, check=True):
     return prompt, negative
 
 
+NEG_CONFLICT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["keeps_out_requested"],
+                       "properties": {"keeps_out_requested": {"type": "array", "maxItems": 30, "items": {"type": "integer"}}}}
+
+
+def negative_conflicts(goal, terms):
+    """Of the negative terms a review wants removed, the ones that really keep out something the request asks for (a
+    second, narrower question: the review also removes terms that keep out a look the request did NOT ask for, which
+    help)."""
+    r = ask_schema("A negative prompt lists what must be kept OUT of a generated picture.\nUSER REQUEST: %s\n"
+                   "NEGATIVE TERMS:\n%s\nWhich of these terms would keep out something the USER REQUEST itself asks for "
+                   "(its subject, action, setting or look)? A term for a different look, medium or quality than the "
+                   "request asks for keeps out something unwanted: do not list it. JSON {\"keeps_out_requested\": [numbers]}"
+                   % (goal, "\n".join("%d. %s" % (i, t) for i, t in enumerate(terms))), NEG_CONFLICT_SCHEMA) or {}
+    pick = {i for i in r.get("keeps_out_requested") or [] if isinstance(i, int) and 0 <= i < len(terms)}
+    kept = [t for i, t in enumerate(terms) if i not in pick]
+    if kept:
+        print("  kept in the negative prompt (they keep out a look or flaw the request does not ask for): %s"
+              % ", ".join(kept))
+    return [t for i, t in enumerate(terms) if i in pick]
+
+
 def review_prompts(goal, positive, negative="", has_negative=True):
     """(positive, negative) checked by the loaded LM Studio model against the request and the model's prompting guide:
     terms working against the request removed, and what the prompt lost or the guide says to add, added."""
@@ -2996,6 +3084,13 @@ def review_prompts(goal, positive, negative="", has_negative=True):
         for t in terms:                                  # a phrase inside a sentence prompt
             text = re.sub(r"\s*,?\s*" + re.escape(t), "", text, count=1)
         return text.strip(" ,")
+    pos_rm = [t for t in pos_rm if not protected(t)]
+    if neg_rm:
+        neg_rm = negative_conflicts(goal, neg_rm)
+        # a standard negative term of the model that keeps out what this request asks for (text, for a sign that
+        # must read something) stays out for the rest of the run
+        need = {comfy_tags.norm(x) for x in SYNTAX.get("neg_required") or []}
+        SYNTAX.setdefault("neg_dropped", []).extend(t for t in neg_rm if comfy_tags.norm(t) in need)
     if pos_rm:
         print("  removed from the prompt (works against the request): %s" % ", ".join(pos_rm))
         positive = cut(positive, set(pos_rm)) or positive
@@ -3532,6 +3627,7 @@ def apply_community(wf):
     if prof["style"] in ("tags", "sentences") and SYNTAX.get("name") != prof["style"]:
         SYNTAX.update(name=prof["style"], guide=PROMPT_STYLES[prof["style"]] + COMMUNITY_NOTE % prof["notes"])
     SYNTAX["lead"] = [str(x) for x in prof.get("positive_required") or []]
+    SYNTAX["neg_required"] = [str(x) for x in prof.get("negative_required") or []][:8]
     comfy_tags.LEAD[:] = SYNTAX["lead"]
     SYNTAX["booru"] = booru_share(x["prompt"] for x in (entry or {}).get("prompts") or []) >= BOORU_SHARE
     print("  prompt format from %s" % prof["sources"][0])
@@ -4639,7 +4735,7 @@ def main():
         ex_text = (example or str(wf[pn]["inputs"][field_of(wf, pn, "positive")]))[:1500]
         style = detect_style(wf, ex_text)
         SYNTAX.update(name=style, guide=CFG["prompt_guide"] or PROMPT_STYLES[style], example=ex_text or "(none)",
-                      lead=[], booru=is_booru(wf, ex_text))
+                      lead=[], neg_required=[], neg_dropped=[], booru=is_booru(wf, ex_text))
         comfy_tags.LEAD[:] = []
         if example and style != "keep" and not CFG["prompt_guide"]:
             SYNTAX["guide"] += " Keep the layout of the EXAMPLE PROMPT (its sections, labels and closing exclusions)."
@@ -4677,19 +4773,6 @@ def main():
                        "IMAGE output to the video model's first-frame / start-image input (e.g. first_frame, start_image, "
                        "image). Load an example workflow that already has a LoadImage if there is one" % START["name"])
         return out
-
-    def tag_prompt(g):
-        """A freshly built graph for a tag-trained model: its positive prompt becomes real Danbooru tags."""
-        if not g:
-            return
-        try:
-            if not is_booru(g):
-                return
-            p_, _, _ = detect_nodes(g)
-            f_ = field_of(g, p_, "positive")
-            g[p_]["inputs"][f_] = tagify(str(g[p_]["inputs"][f_]), goal)
-        except Exception as e:
-            print("  could not check the prompt's tags: %s" % e)
 
     def build_phase(baseline, problem="", start=None, title=None, notes="", may_switch=False):
         """Build (or repair) a workflow. ComfyUI answers what is installed, then only LM Studio runs.
@@ -4833,7 +4916,6 @@ def main():
                         print("  could not build a workflow: the builder failed and no ComfyUI example workflow runs with "
                               "the installed files%s." % (" (an image will NOT be made instead)" if media == "video" else ""))
                     return False
-            tag_prompt(built["workflow"])                     # LM Studio is still loaded here
             if START["name"] and not start_loaders(built["workflow"]):
                 print("  the built workflow does not use your picture - not using it")
                 return False
@@ -4868,16 +4950,26 @@ def main():
         adopt(built["workflow"], fresh=True, example=built.get("example_prompt") or "")
         if CFG["prompt_style"] == "auto" and not CFG["prompt_guide"]:
             apply_community(built["workflow"])
+        guide = None
         if wants_research(built["workflow"]):
             guide = lookup_guide(built["workflow"], baseline)
             if guide:
                 SYNTAX["guide"] += RESEARCH_NOTE % guide
-        if CFG["research_syntax"] != "never":
-            # the new model's guide is known now: check the builder's prompt against the request and that guide
+        if CFG["research_syntax"] != "never" or SYNTAX.get("booru"):
+            # the new model's guide is known now: its required terms, the prompt in the model's tags (only now, so
+            # the guide's own terms are kept as written), and the builder's prompt checked against the request
             start_lms()
             try:
-                active_prompt, reviewed = review_prompts(goal, active_prompt, active_negative if nn else "", bool(nn))
-                if nn: active_negative = reviewed
+                if guide:
+                    use_guide_required(built["workflow"], guide)
+                if SYNTAX.get("booru"):
+                    try:
+                        active_prompt = tagify(active_prompt, goal)
+                    except Exception as e:
+                        print("  could not check the prompt's tags: %s" % e)
+                if CFG["research_syntax"] != "never":
+                    active_prompt, reviewed = review_prompts(goal, active_prompt, active_negative if nn else "", bool(nn))
+                    if nn: active_negative = reviewed
             finally:
                 stop_lms(baseline)
         last_built.update(option=built["option"], why=built["why"])
@@ -4918,7 +5010,13 @@ def main():
             apply_community(wf)
         if wf is not None and wants_research(wf):
             guide = lookup_guide(wf, baseline)
-            if guide: SYNTAX["guide"] += RESEARCH_NOTE % guide
+            if guide:
+                SYNTAX["guide"] += RESEARCH_NOTE % guide
+                start_lms()
+                try:
+                    use_guide_required(wf, guide)
+                finally:
+                    stop_lms(baseline)
         for rnd in range(1, CFG["max_rounds"] + 1):
             if wf is None:
                 repairs = 0
@@ -4939,6 +5037,9 @@ def main():
                 active_negative, gone = comfy_tags.tidy_negative(active_negative, goal)
                 if gone:
                     print("  shortened the negative prompt (repeated terms, or a list that ran on): %s" % ", ".join(gone))
+            active_prompt, active_negative, put = with_required(active_prompt, active_negative, bool(nn))
+            if put:
+                print("  added what the model's guide says every prompt needs: %s" % ", ".join(put))
             print("\n=== ROUND %d/%d | prompt: %s" % (rnd, CFG["max_rounds"], active_prompt))
             if nn: print("    negative: %s" % (active_negative or "(empty)"))
             # ---- Phase A: ComfyUI only ----

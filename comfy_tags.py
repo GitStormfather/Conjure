@@ -237,6 +237,9 @@ def tidy_negative(negative, goal=""):
     keep, drop, seen = [], [], set()
     for t, w in split_prompt(negative):
         n = norm(t).replace("_", " ")
+        if len(n.strip()) < 2 or not re.search(r"\w", n):
+            drop.append(t or "(empty)")                # a stray character (a model's output glitch) is not a term
+            continue
         if n in seen:
             continue                                   # the same term twice adds nothing
         seen.add(n)
