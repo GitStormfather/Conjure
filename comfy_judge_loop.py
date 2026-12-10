@@ -2959,6 +2959,29 @@ def base_files(info):
     return out
 
 
+def family_from_file(base, video=False):
+    """The model-site family name (as Civitai names it) of a base model file, read from its architecture, or "".
+    Families on the same architecture are told apart by the words in the file name, then by video or picture."""
+    path = comfy_profile.find_file(base, FILE_DIRS["models"]) if base and FILE_DIRS["models"] else None
+    arch = comfy_models.arch_of(base, path) if base else ""
+    if not arch:
+        return ""
+    try:
+        fams = [f for f in comfy_hf.families(CFG.get("hf_bases"))
+                if comfy_models.arch_from_name(f) == arch or any(comfy_models.arch_from_name(b) == arch
+                                                                for b in comfy_hf.bases_for(f))]
+    except Exception:
+        return ""
+    name = re.sub(r"[^a-z0-9]", "", os.path.basename(base.replace("\\", "/")).lower())
+
+    def score(f):
+        # family words found anywhere in the file name ("pony" in prefectponyxl), one-letter words aside
+        fw = set(re.findall(r"[a-z0-9]+", f.lower()))
+        kind = ("video" in fw) - ("image" in fw) if video else ("image" in fw) - ("video" in fw)
+        return (sum(1 for w in fw if (len(w) > 1 or w.isdigit()) and w in name), kind)
+    return max(fams, key=score) if fams else ""
+
+
 def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
     """Models on Civitai and Hugging Face that may fix what keeps failing: LoRAs (and, from Civitai, checkpoints) made
     for the base model in use. Hugging Face results are only files its security scan marks safe (comfy_hf).
@@ -2968,7 +2991,13 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
     base = (comfy_agent.main_models(wf) or [""])[0]
     bm = (civitai_entry(base) or {}).get("base_model")
     if not bm:
-        print("  cannot look for models that may help: Civitai does not know which base model %s is" % base)
+        # a file Civitai does not have (re-quantized, pruned, merged locally): its family from the file itself
+        bm = family_from_file(base, is_video_workflow(wf))
+        if bm:
+            print("  Civitai does not list %s itself - it is a %s model (read from the file)" % (base, bm))
+    if not bm:
+        print("  cannot look for models that may help: neither Civitai nor the file itself says which model family %s "
+              "belongs to" % base)
         return []
     q = ask_schema("A picture generator (base model %s) keeps failing this request: %s\nWhat the judge says is wrong: "
                    "%s\nGive 1 to 3 short model-site search phrases (1-3 words each) for a LoRA or model made to draw what "
