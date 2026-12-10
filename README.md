@@ -1,19 +1,38 @@
 # Conjure
 
-**Say what you want in plain words. Get a good picture or video. All on your own PC.**
+**Say what you want in plain words. Conjure builds the ComfyUI workflow, runs it, checks the result, and keeps
+improving it until the result is good - no work on your part.**
 
 Conjure is a simple, local alternative to online image and video makers such as Grok Imagine. You type an ordinary
-request ("a lighthouse at dusk, waves crashing", "make the fox yawn"), choose Image or Video, and press Make.
-Conjure does the expert part for you:
+request ("a lighthouse at dusk, waves crashing", "make the fox yawn"), choose Image or Video, and press Make. Then
+you can walk away: you never touch a node, a model setting or a prompt format. Conjure does the expert part for you:
 
-- it picks a suitable model from the ones you have in ComfyUI and builds the workflow itself - there are no
+- it picks a suitable model from the ones you have in ComfyUI and **makes the workflow itself** - there are no
   built-in workflows; it learns what works on your computer and reuses it;
 - it turns your words into a proper prompt in the exact style that model needs (tags, sentences, special quality
   tags), learned from real prompts people wrote for that exact model;
-- a local AI checks every result against what you asked for and for flaws, and Conjure improves the prompt and the
-  settings and tries again until the result is good.
+- it **runs the workflow, and a local AI checks every result** against what you asked for and for flaws; Conjure then
+  improves the prompt, the settings or the workflow itself and **runs it again, round after round, until the result
+  is good** (or it runs out of rounds and gives you the best it made).
 
 No account, no upload, no credits: everything runs on your own computer, with the models you choose.
+
+## Limitations - read this first
+
+- **A lot to download if you are starting from nothing.** Conjure needs ComfyUI (which makes the pictures), LM Studio
+  (which runs the AI that builds and judges) and their models. If you have none of them yet, expect to download
+  **tens of gigabytes** before the first result: as a guide, the AI that judges is about 8 GB, the AI that builds
+  workflows 13-15 GB, a picture model 6-12 GB, and a video model 12 GB or more plus its helper files. The setup asks
+  before every download, but it all has to come down once, and it needs that much free disk space.
+- **Much slower than doing it yourself, if you already know ComfyUI.** Conjure works things out by trying: building a
+  new workflow can take 10-20 minutes before the first picture, and each round then makes several results, judges
+  them and changes something. A picture an experienced ComfyUI user would make in a minute or two can take Conjure
+  half an hour or more, and videos take longer still. It gets faster as it learns (a workflow that worked is reused
+  next time), but it trades speed for not needing any knowledge or work from you.
+- **It can only be as good as your models.** It picks the best of what you have installed (and can suggest
+  downloads), but a request your models cannot draw well stays hard: the AI judge then keeps it from calling a weak
+  result good, and you get the best attempt.
+- **A strong graphics card is needed.** See *What you need* below.
 
 ## What it does
 
@@ -106,7 +125,8 @@ No account, no upload, no credits: everything runs on your own computer, with th
 - A graphics card with enough memory for the models you use. NVIDIA works best; 12-16 GB is comfortable for video.
   It has so far been tested only on an NVIDIA card. With other cards (AMD, Intel, Apple) the card's memory is read from
   ComfyUI itself; the NVFP4 check (RTX 50-series only) needs an NVIDIA card to know the card's generation.
-- Disk space: the program itself is small; ComfyUI, LM Studio and the AI models are several GB each.
+- Disk space: the program itself is small, but ComfyUI, LM Studio and the AI models need tens of GB in all (see
+  *Limitations* above).
 
 You do **not** need ComfyUI, LM Studio or Python installed beforehand: the setup finds what you already have and
 installs only what is missing.
