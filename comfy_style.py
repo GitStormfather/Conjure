@@ -6,21 +6,37 @@ community prompts, web search results, the request itself): no word lists, so it
 any request. `ask(text, schema)` is the caller's LM Studio question function (it returns a dict or None).
 Standard library only.
 """
+import re
 
-DESCRIBE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["makes", "not_picture"], "properties": {
+DESCRIBE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["makes", "edits", "not_picture"],
+                   "properties": {
     "makes": {"type": "string", "maxLength": 200},
+    "edits": {"type": "boolean"},
     "not_picture": {"type": "array", "items": {"type": "integer"}, "maxItems": 40}}}
 
-UNFIT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["cannot"], "properties": {
+UNFIT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["request_look", "cannot"], "properties": {
+    "request_look": {"type": "string", "maxLength": 160},
     "cannot": {"type": "array", "maxItems": 40, "items": {
         "type": "object", "additionalProperties": False, "required": ["model", "why"],
         "properties": {"model": {"type": "string", "maxLength": 200}, "why": {"type": "string", "maxLength": 160}}}}}}
 
-REVIEW_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["positive_remove", "negative_remove"],
-                 "properties": {"positive_remove": {"type": "array", "items": {"type": "string", "maxLength": 80},
-                                                    "maxItems": 30},
-                                "negative_remove": {"type": "array", "items": {"type": "string", "maxLength": 80},
-                                                    "maxItems": 60}}}
+LOOK_DEF = ("the look, art style or medium the request's own words name or clearly imply (for example a photo, an "
+            "anime picture, an oil painting, a 3D render), in a few words, or \"not stated\" - a subject or a "
+            "scene alone never implies a look")
+_TERMS = {"type": "array", "items": {"type": "string", "maxLength": 120}, "maxItems": 30}
+REVIEW_SCHEMA = {"type": "object", "additionalProperties": False,
+                 "required": ["request_look", "look_terms_against", "negative_terms_against", "unrequested_parts",
+                              "lost_from_request"],
+                 "properties": {
+                     "request_look": {"type": "string", "maxLength": 160},
+                     "look_terms_against": _TERMS,
+                     "negative_terms_against": _TERMS,
+                     "unrequested_parts": {"type": "array", "maxItems": 6, "items": {
+                         "type": "object", "additionalProperties": False,
+                         "required": ["part", "prompt_terms", "guide_syntax"],
+                         "properties": {"part": {"type": "string", "maxLength": 120}, "prompt_terms": _TERMS,
+                                        "guide_syntax": {"type": "string", "maxLength": 300}}}},
+                     "lost_from_request": _TERMS}}
 
 
 def describe_model(ask, name, prompts=(), found=()):
@@ -36,52 +52,89 @@ def describe_model(ask, name, prompts=(), found=()):
     else:
         return None
     r = ask("A picture or video model file: %s.\n%s\n\nAnswer from this evidence only, with JSON:\n"
-            "makes = one short line on what this model's pictures look like (their look or art style, and what they "
-            "usually show), or \"unknown\" if the evidence does not say;\n"
+            "makes = one short line on what this model's pictures look like: FIRST the main look or art style that "
+            "most of them share (say \"mostly ...\"), then other looks only if many of them have those, then what they "
+            "usually show; or \"unknown\" if the evidence does not say;\n"
+            "edits = true only if the evidence shows it is made to CHANGE a given picture from an instruction (an "
+            "editing model), else false;\n"
             "not_picture = the numbers of the prompts that contain words which do not describe a picture at all (for "
             "example messages to the site's viewers, or contest or site tags), or [] (always [] for web results)."
             % (name, evidence), DESCRIBE_SCHEMA)
     if not r:
         return None
     makes = str(r.get("makes") or "").strip()
-    return {"makes": "" if makes.lower().startswith("unknown") else makes,
+    return {"makes": "" if makes.lower().startswith("unknown") else makes, "edits": r.get("edits") is True,
             "not_picture": sorted({i for i in r.get("not_picture") or [] if isinstance(i, int) and 0 <= i < len(prompts)})}
 
 
 def unfit_models(ask, goal, makes):
-    """{model: why} for the models (of makes = {model: what it makes}) that cannot make what the request asks for:
-    the look or art style it names, or what it must show. Models with no description are never named."""
+    """{model: why} for the models (of makes = {model: what it makes}) whose main look is not the look the request
+    asks for. Models with no description, and every model when the request names no look, are never named."""
     known = {m: d for m, d in makes.items() if d}
     if not known:
         return {}
-    r = ask("REQUEST: %s\nMODELS AND WHAT THEIR PICTURES LOOK LIKE:\n%s\n\nWhich of these models clearly CANNOT make "
-            "what this request asks for (for example a look or art style it asks for that the model does not make)? "
-            "Name a model only when the request and the description really clash; when unsure, leave it out. JSON: "
-            "cannot = [{model: the model exactly as listed, why: one short reason}], or []."
+    r = ask(("REQUEST: %s\nMODELS AND WHAT THEIR PICTURES LOOK LIKE:\n%s\n\nJSON:\n"
+            "request_look = " + LOOK_DEF + ";\n"
+            "cannot = the models whose pictures rarely or never have request_look (judge from its description: a model "
+            "whose description includes that look among the looks it makes CAN make it), each {model: exactly as "
+            "listed, why: one short reason}. [] when request_look is \"not stated\".")
             % (goal, "\n".join("- %s: %s" % (m, d) for m, d in known.items())), UNFIT_SCHEMA)
+    if not r or str(r.get("request_look", "")).strip().lower().startswith("not stated"):
+        return {}
     out = {}
-    for x in (r or {}).get("cannot") or []:
+    for x in r.get("cannot") or []:
         if isinstance(x, dict) and x.get("model") in known:
             out[x["model"]] = str(x.get("why") or "")
+    if len(out) >= len(known):
+        return {}            # no described model fits: the answer cannot be used to choose between them
     return out
 
 
-def review_prompt(ask, goal, positive, negative=""):
-    """(positive terms to remove, negative terms to remove): positive terms that ask for something the request
-    contradicts or that do not describe the picture; negative terms that would suppress something the request asks
-    for. Terms are returned as they are written in the prompt."""
-    if not str(positive or "").strip() and not str(negative or "").strip():
-        return [], []
-    r = ask("REQUEST: %s\nPOSITIVE PROMPT: %s\nNEGATIVE PROMPT: %s\n\nCheck these prompts against the request. JSON:\n"
-            "positive_remove = terms of the positive prompt (copied exactly as written there) that ask for something "
-            "the request contradicts (for example a different look or art style than the request asks for), or words "
-            "that do not describe a picture at all (messages to viewers, site or contest tags);\n"
-            "negative_remove = terms of the negative prompt (copied exactly as written there) that would suppress "
-            "something the request asks for, including the look or art style it asks for.\n"
-            "Leave everything else alone: quality terms and details that fit the request stay. Use [] when nothing "
-            "has to go." % (goal, str(positive)[:2500], str(negative)[:2500]), REVIEW_SCHEMA)
+def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True):
+    """(positive terms to remove, negative terms to remove, pieces to add to the positive), checked against the request
+    and the model's own prompting guide: terms asking for another look than the request, negative terms suppressing
+    what it asks for, whole parts of the output the request did not ask for (removed, and switched off with the
+    guide's own syntax when the guide documents one), and what the request asks for that the prompt lost."""
+    if not str(positive or "").strip():
+        return [], [], []
+    r = ask(("REQUEST: %s\nMODEL'S PROMPTING GUIDE (its documentation): %s\nPOSITIVE PROMPT:\n%s\nNEGATIVE PROMPT: %s\n\n"
+            "Check the prompt against the request, step by step. JSON:\n"
+            "request_look = " + LOOK_DEF + ";\n"
+            "look_terms_against = terms of the positive prompt, copied exactly, that NAME a different look, art style "
+            "or medium than request_look ([] if not stated). Quality and detail terms (resolution, sharpness, "
+            "detail, masterpiece and the like) are not looks: never list them;\n"
+            "negative_terms_against = terms of the negative prompt, copied exactly, that name request_look itself or "
+            "something the request explicitly asks for. Terms for flaws (low quality, bad anatomy, blur, watermark "
+            "and the like) suppress flaws, not the request: never list them;\n"
+            "unrequested_parts = whole parts of the output the prompt asks for that the request did not ask for and "
+            "that are separate elements, not details of or things that naturally come with what it asks for (for "
+            "example a music score, speech, on-screen text, extra subjects, extra shots; NOT lighting, camera, setting "
+            "or pose details), each {part, prompt_terms: the prompt's words for it copied exactly, guide_syntax: the "
+            "exact text to WRITE INTO THE PROMPT that the guide documents for leaving that part out (for example "
+            "\"field_name: value\"), never a sentence of instructions; \"\" if the guide documents none};\n"
+            "lost_from_request = things the request asks for that the prompt does not say, written as the prompt would "
+            "say them.")
+            % (goal, str(guide or "(none found)")[:3000], str(positive)[:3500],
+               str(negative)[:2500] if has_negative else "(this model has no negative prompt)"), REVIEW_SCHEMA)
     if not r:
-        return [], []
-    pos = [str(t).strip() for t in r.get("positive_remove") or [] if str(t).strip() and str(t).strip() in str(positive)]
-    neg = [str(t).strip() for t in r.get("negative_remove") or [] if str(t).strip() and str(t).strip() in str(negative)]
-    return pos, neg
+        return [], [], []
+    inside = lambda t, text: str(t).strip() and str(t).strip() in str(text)
+    pos = [str(t).strip() for t in r.get("look_terms_against") or [] if inside(t, positive)]
+    neg = [str(t).strip() for t in r.get("negative_terms_against") or [] if inside(t, negative)]
+    add = []
+    for part in r.get("unrequested_parts") or []:
+        if not isinstance(part, dict):
+            continue
+        pos += [str(t).strip() for t in part.get("prompt_terms") or [] if inside(t, positive)]
+        syntax = str(part.get("guide_syntax") or "").strip()
+        words = re.findall(r"[^\s:=,]+", syntax)
+        if words and syntax not in str(positive) and all(w.lower() in str(guide or "").lower() for w in words):
+            add.append(syntax)                       # only syntax the guide really documents
+    add += [str(t).strip() for t in r.get("lost_from_request") or [] if str(t).strip() and not inside(t, positive)]
+    pos, neg, add = list(dict.fromkeys(pos)), list(dict.fromkeys(neg)), list(dict.fromkeys(add))
+    # an answer that would remove most of a prompt is a misreading, not a fix
+    if sum(len(t) for t in pos) > 0.5 * len(str(positive)):
+        pos = []
+    if negative and sum(len(t) for t in neg) > 0.5 * len(str(negative)):
+        neg = []
+    return pos, neg, add

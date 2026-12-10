@@ -21,31 +21,35 @@ import copy, json, os, re, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILE = os.path.join(HERE, "recipes.json")
-EDIT_CLASS = re.compile(r"Edit|Kontext|ReferenceLatent|InstructPix|Omni|TextEncode|Conditioning", re.I)
 
 
 def picture_guides(g):
     """True when the loaded picture reaches the model's conditioning (a text encoder or reference node that reads the
-    picture: an edit model), not only a VAE encoder (plain image-to-image). Followed through the graph's links, so it
-    works for any node names."""
+    picture: an edit model), not only a sampler's starting latent (plain image-to-image). Followed through the graph's
+    links by what each node's output is used as - a node whose output goes into a positive / negative / conditioning
+    input makes conditioning - so it works for any node names."""
     users = {}
     for nid, n in g.items():
-        for v in _links(n):
-            users.setdefault(str(v[0]), []).append(str(nid))
+        for k, v in (n.get("inputs") or {}).items():
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[1], int):
+                users.setdefault(str(v[0]), []).append((str(nid), k))
+    makes_cond = {src for src, us in users.items() if any(k in ("positive", "negative", "conditioning") for _u, k in us)}
+    sampler = lambda n: any(k in (n.get("inputs") or {}) for k in ("positive", "guider", "sigmas"))
     todo = [str(nid) for nid, n in g.items() if re.search(r"^LoadImage", n.get("class_type", ""))]
     seen = set(todo)
     while todo:
-        for u in users.get(todo.pop(), []):
+        for u, _k in users.get(todo.pop(), []):
             if u in seen:
                 continue
             seen.add(u)
-            c = g[u].get("class_type", "")
-            if re.search(r"VAEEncode|Sampler|Save|Preview|Compare", c):
+            if sampler(g[u]) or re.search(r"Save|Preview", g[u].get("class_type", "")):
                 continue                    # the image-to-image start, or the end of the graph
-            if EDIT_CLASS.search(c):
+            if u in makes_cond:
                 return True
             todo.append(u)
     return False
+
+
 LOADER_CLASS = re.compile(r"UNETLoader|UnetLoaderGGUF|CheckpointLoader|ImageOnlyCheckpointLoader", re.I)
 FILE_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|gguf|bin|sft)$", re.I)
 KEEP_SCORES = 12

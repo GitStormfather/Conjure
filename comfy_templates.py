@@ -389,6 +389,23 @@ def load_index(dirs, base_url=None, cache_dir=None):
     return out
 
 
+NOTES = {}     # model file -> the text of the Note nodes in ComfyUI's example workflows that use it (prompting tips)
+
+
+def note_texts(ui):
+    """The text of a UI workflow's Note / MarkdownNote nodes, its subgraphs included."""
+    nodes = list(ui.get("nodes") or [])
+    for sg in ((ui.get("definitions") or {}).get("subgraphs") or []):
+        nodes += sg.get("nodes") or []
+    out = []
+    for n in nodes:
+        if n.get("type") in ("Note", "MarkdownNote"):
+            for v in n.get("widgets_values") or []:
+                if isinstance(v, str) and v.strip():
+                    out.append(v.strip())
+    return out
+
+
 def load_template(name, dirs, base_url=None, cache_dir=None):
     for d in dirs:
         p = os.path.join(d, name + ".json")
@@ -630,6 +647,14 @@ class Library:
                                      "needs_input": needs_input_media(fitted), "graph": fitted, "swaps": swaps,
                                      "missing": missing, "missing_nodes": bad_classes})
                 comfy_profile.add_template_prompts(t["name"], fitted)
+                notes = note_texts(ui)
+                if notes:
+                    for n in fitted.values():
+                        for v in n.get("inputs", {}).values():
+                            if isinstance(v, str) and re.search(r"\.(safetensors|gguf|ckpt|sft|pt|pth)$", v, re.I):
+                                key = os.path.basename(v.replace("\\", "/"))
+                                NOTES.setdefault(key, [])
+                                NOTES[key] += [x for x in notes if x not in NOTES[key]]
         out = [e for e in self.entries if not want_media or e["media"] == want_media]
         return out[:limit] if limit else out
 

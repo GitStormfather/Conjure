@@ -537,10 +537,6 @@ def takes_picture(g):
     return any(re.search(r"^LoadImage", n.get("class_type", "")) and str(nid) in used for nid, n in g.items())
 
 
-# models made to edit a picture from an instruction (Qwen-Image-Edit, Flux Kontext...): they keep the picture's style
-
-
-EDIT_NAME = re.compile(r"edit|kontext|instruct", re.I)     # a model file whose name says it edits pictures
 
 
 def edits_picture(g):
@@ -1098,12 +1094,13 @@ class Agent:
                  problem_title="THE GRAPH BELOW FAILED when ComfyUI tried to run it. Fix it. ComfyUI said:",
                  profiles=None, model_dirs=(), lora_dirs=(), research=None, history_dirs=(), template_dirs=(),
                  on_download=None, media=None, library=None, start_image=None, community=None, research_wiring=None,
-                 speed_hint=None, may_switch=False, makes_of=None, unfit_of=None):
+                 speed_hint=None, may_switch=False, makes_of=None, unfit_of=None, edits_of=None):
         self.info, self.goal, self.ask, self.guides = info, goal, ask, guides
         # the starting graph was rejected by ComfyUI: the builder may replace it with another working example
         self.may_switch = may_switch
         self.makes_of = makes_of      # base model file -> one line on what its pictures look like ("" = unknown)
         self.unfit_of = unfit_of      # (request, [models]) -> {model: why it cannot make what the request asks}
+        self.edits_of = edits_of      # base model file -> True when it is made to edit a given picture
         self.cat = Catalog(info)
         self.notes = lora_notes or {}
         self.media = media                  # "video" / "image" / None (anything)
@@ -1473,13 +1470,20 @@ class Agent:
         self.pending += notes
         return notes
 
+    def is_edit_model(self, base):
+        """True when what is known about this model file says it edits a given picture from an instruction."""
+        try:
+            return bool(self.edits_of and self.edits_of(base))
+        except Exception:
+            return False
+
     def has_own_parts(self, ckpt):
         """False when the checkpoint file's header shows it holds no text encoder or VAE (only diffusion weights)."""
         facts = comfy_models.inspect(self.index.path(ckpt, ("checkpoints",)))
         if facts.get("has_clip") is not None:
             return bool(facts.get("has_clip") or facts.get("has_vae"))
-        # header unreadable: SD1.5/SDXL checkpoints carry their own parts; other families saved as checkpoints usually do not
-        return comfy_models.arch_from_name(ckpt) in ("", "sdxl", "sd15")
+        # header unreadable: assume it does (a checkpoint loader that gets no text encoder or VAE says so when run)
+        return True
 
     def load_profile(self):
         """Prompting profile of the base model the graph uses (mined from your own workflows, notes and past images)."""
@@ -2350,7 +2354,7 @@ class Agent:
             ex = "\n".join("- " + example_summary(n, g)[:200] for n, g in self.ordered_examples()[:14])
             bases = self.media_bases()
         if (bases and self.start_image and not self.picture_ready() and self.media == "image"
-                and not any(EDIT_NAME.search(comfy_models.base(b)) for b in self.unwired_bases())):
+                and not any(self.is_edit_model(b) for b in self.unwired_bases())):
             # no installed edit model: offer one (it keeps the picture's style); else any image model can change the
             # picture as image-to-image
             if self.get_media_model(picture=True):
@@ -2375,7 +2379,7 @@ class Agent:
         if self.start_image and self.media == "image":
             # a model made for editing (a working edit example, or a file named as an edit model) beats image-to-image
             edit_bases = {m for g in self.examples.values() if edits_picture(g) and graph_media(g) == "image" for m in main_models(g)}
-            edit_bases |= {b for b in unwired if EDIT_NAME.search(comfy_models.base(b))}
+            edit_bases |= {b for b in unwired if self.is_edit_model(b)}
             if edit_bases & set(choices):
                 choices = [b for b in choices if b in edit_bases]
         makes = {}
@@ -2412,7 +2416,7 @@ class Agent:
                       + "; ".join(told) + ". Pick one whose pictures can look like what the request asks for.")
         if unwired:
             known += ("\nINSTALLED BUT NO WORKING EXAMPLE YET (you would build the graph yourself): " + ", ".join(unwired)
-                      + ". A file whose name says edit/kontext/instruct is a model made for editing a picture.")
+                      + ".")
         r = self.ask(PLAN_TEXT.format(goal=self.goal, media=(self.media or "image or video, whichever the request needs").upper(),
                                       extra=("NOTES: " + self.extra) if self.extra else "",
                                       models=self.overview + known,

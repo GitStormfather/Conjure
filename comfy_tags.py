@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-comfy_tags.py - Danbooru's tag dictionary, so prompts for tag-trained models (Pony, Illustrious, NoobAI, Animagine...)
+comfy_tags.py - Danbooru's tag dictionary, so prompts for models trained on Danbooru tags
 use tags that really exist.
 
 Those models learned from pictures labelled with Danbooru tags. A tag like "bent over" moves the picture; the same
@@ -17,8 +17,6 @@ TAG_PAGES = 30          # x1000 general tags, most used first (the last page sti
 ALIAS_PAGES = 15
 _BOOK = {}
 
-# Pony's own control tags: kept as written, never looked up
-CONTROL = re.compile(r"^(score_\d+(_up)?|source_\w+|rating_\w+)$", re.I)
 WEIGHT = re.compile(r"^\((.+?)(?::\s*([\d.]+))?\)$")
 CONTROL_IN = re.compile(r"(?<![\w])(score_\d+(?:_up)?|source_[a-z]+|rating_[a-z]+)(?![\w])", re.I)
 
@@ -284,24 +282,6 @@ def join_prompt(terms):
     for t, w in terms:
         parts.append("(%s:%s)" % (t, ("%.2f" % w).rstrip("0").rstrip(".")) if w and abs(w - 1.0) > 0.01 else t)
     return ", ".join(dict.fromkeys(parts))
-
-
-def allowed_control(tag, goal):
-    """Pony's source_/rating_ tags change WHAT is drawn (source_pony means My Little Pony art; rating_ sets how
-    explicit it is): only kept when the request asks for that. Score tags are always fine."""
-    t = norm(tag)
-    if t.startswith("score_"):
-        return True
-    g = (goal or "").lower()
-    if t.startswith("source_"):
-        kind = t[len("source_"):]
-        return bool(re.search(r"\b%s\w*" % re.escape(kind[:5]), g))
-    if t.startswith("rating_"):
-        kind = t[len("rating_"):]
-        words = {"safe": r"\b(safe|sfw|wholesome|family)\b", "questionable": r"\b(questionable)\b",
-                 "explicit": r"\b(explicit)\b"}.get(kind, re.escape(kind))
-        return bool(re.search(words, g))
-    return True
 
 
 _FEMALE = re.compile(r"\b(girls?|wom[ae]n|females?|lady|ladies|she|her|hers|herself|queens?|princess(es)?|mother|sisters?|"
