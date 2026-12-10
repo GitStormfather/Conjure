@@ -17,10 +17,15 @@ you can walk away: you never touch a node, a model setting or a prompt format. C
 
 No account, no upload, no credits: everything runs on your own computer, with the models you choose.
 
+**Already have ComfyUI or LM Studio?** Conjure uses them as they are - your existing install (ComfyUI Desktop,
+Portable or your own; LM Studio wherever you put it), with the models, custom nodes and workflows you already have.
+The setup finds them (or you point at them) and only installs what is missing.
+
 ## Limitations - read this first
 
 - **A lot to download if you are starting from nothing.** Conjure needs ComfyUI (which makes the pictures), LM Studio
-  (which runs the AI that builds and judges) and their models. If you have none of them yet, expect to download
+  (which runs the AI that builds and judges) and their models. If you already have any of them, your own copies and
+  models are used and nothing is downloaded again. If you have none of them yet, expect to download
   **tens of gigabytes** before the first result: as a guide, the AI that judges is about 8 GB, the AI that builds
   workflows 13-15 GB, a picture model 6-12 GB, and a video model 12 GB or more plus its helper files. The setup asks
   before every download, but it all has to come down once, and it needs that much free disk space.
@@ -128,8 +133,8 @@ No account, no upload, no credits: everything runs on your own computer, with th
 - Disk space: the program itself is small, but ComfyUI, LM Studio and the AI models need tens of GB in all (see
   *Limitations* above).
 
-You do **not** need ComfyUI, LM Studio or Python installed beforehand: the setup finds what you already have and
-installs only what is missing.
+You do **not** need ComfyUI, LM Studio or Python installed beforehand - but if you already have them, your own installs
+are used: the setup finds what you already have (or asks you to point at it) and installs only what is missing.
 
 ## Install
 
