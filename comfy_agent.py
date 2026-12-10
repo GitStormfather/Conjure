@@ -2508,10 +2508,13 @@ class Agent:
                     if prof.get("positive_required") else "",
                     ("Its current negative prompt: %s\n" % neg_now[:600]) if neg else "",
                     ("NOTES: " + self.extra[:3000]) if self.extra else "",
-                    "generic quality terms only (no subject words), or empty" if neg else "an empty string (this graph has "
+                    "a SHORT list (at most about 20 terms) of generic quality and defect terms only - no subject "
+                    "words, no art styles (the request decides the style), nothing the request does not risk - or empty"
+                    if neg else "an empty string (this graph has "
                     "no negative prompt)"))
         schema = {"type": "object", "additionalProperties": False, "required": ["positive", "negative"],
-                  "properties": {"positive": {"type": "string"}, "negative": {"type": "string"}}}
+                  "properties": {"positive": {"type": "string", "maxLength": 1500},
+                                 "negative": {"type": "string", "maxLength": 400}}}
         t0 = time.time()
         r = self.ask(text, schema)
         if not r or len(str(r.get("positive", "")).strip()) < 3:

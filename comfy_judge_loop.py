@@ -563,6 +563,21 @@ def strip_unasked_control(prompt, goal):
     return comfy_tags.join_prompt(keep)
 
 
+def drop_wrong_style(prompt, goal):
+    """The prompt without short terms asking for the style the request does not want ("photorealistic" in a request
+    for an anime picture) - copied from the model's community prompts, they fight the request."""
+    want = comfy_style.request_style(goal)
+    if not want:
+        return prompt
+    terms = comfy_tags.split_prompt(prompt)
+    keep = [(t, w) for t, w in terms if not comfy_style.against(t, want)]
+    if len(keep) == len(terms) or not keep:
+        return prompt
+    print("  removed from the prompt (the request asks for a %s picture): %s" % (
+        "drawn" if want == "drawn" else "photographic", ", ".join(t for t, w in terms if (t, w) not in keep)))
+    return comfy_tags.join_prompt(keep)
+
+
 def tidy_tags(prompt, goal):
     """Last pass over a tag prompt: no source_/rating_ or girl/boy tags the request did not ask for, each tag once."""
     prompt = strip_unasked_control(prompt, goal)
@@ -4164,8 +4179,8 @@ PLAN_SCHEMA = {"type": "object", "properties": {
         "required": ["action", "lora", "strength", "target", "reason"]}},
     "seed_action": {"type": "string", "enum": ["keep", "new"]}, "seed_reason": {"type": "string"},
     "diagnosis": {"type": "string"}, "prompt": {"type": "string"},
-    "negative_add": {"type": "array", "items": {"type": "string"}},
-    "negative_remove": {"type": "array", "items": {"type": "string"}},
+    "negative_add": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 8},
+    "negative_remove": {"type": "array", "items": {"type": "string", "maxLength": 60}, "maxItems": 20},
     "changes": {"type": "array", "items": {"type": "object", "properties": {
         "setting": {"type": "string"}, "value": {"type": ["string", "number", "boolean"]},
         "reason": {"type": "string"}}, "required": ["setting", "value", "reason"]}}},
@@ -4882,6 +4897,7 @@ def main():
                     active_prompt = exclude_sounds(active_prompt, goal, h3)
             if SYNTAX.get("name") in TAG_STYLES:
                 active_prompt = tidy_tags(active_prompt, goal)
+            active_prompt = drop_wrong_style(active_prompt, goal)
             if nn and active_negative:
                 active_negative, gone = comfy_tags.tidy_negative(active_negative, goal)
                 if gone:
@@ -5478,6 +5494,7 @@ def main():
                 active_prompt = strip_unasked_control(active_prompt, goal)
             if SYNTAX.get("name") in TAG_STYLES:
                 active_prompt = tidy_tags(active_prompt, goal)
+            active_prompt = drop_wrong_style(active_prompt, goal)
             if nn:
                 active_negative = edit_negative(stage_best["negative"], _terms(plan.get("negative_add")),
                                                 _terms(plan.get("negative_remove")), goal)

@@ -331,17 +331,33 @@ _MONO_ASK = re.compile(r"monochrome|greyscale|grayscale|black and white|black-an
                        r"sketch|pencil|ink drawing|manga panel", re.I)
 
 
+MAX_NEGATIVE = 40          # terms; past this a negative prompt dilutes itself
+
+
 def tidy_negative(negative, goal):
     """(negative, dropped): negative terms that would fight the request - a colour word when the request does not ask
     for a black-and-white picture (it turns everything grey), or anything the request itself names."""
-    keep, drop = [], []
+    import comfy_style
+    want = comfy_style.request_style(goal)
+    keep, drop, seen = [], [], set()
     for t, w in split_prompt(negative):
         n = norm(t).replace("_", " ")
-        if _COLOUR_WORDS.match(n) and not _MONO_ASK.search(goal or ""):
+        if n in seen:
+            continue                                   # the same term twice adds nothing
+        seen.add(n)
+        if comfy_style.wanted(n, want):
+            drop.append(t)                             # the style the request asks for
+        elif _COLOUR_WORDS.match(n) and not _MONO_ASK.search(goal or ""):
             drop.append(t)
         elif len(n) > 2 and not re.search(r"\b(bad|low|worst|extra|missing|deformed|ugly|blurry|lowres|watermark|"
                                           r"signature|text|jpeg|artifact|mutated|poorly|cropped)\b", n) and relevant(n, goal):
             drop.append(t)
         else:
             keep.append((t, w))
+    if len(keep) > MAX_NEGATIVE:
+        # a list this long is a model that did not stop: its first terms are the ones chosen with care, and the last
+        # ones are what the judge added for problems it saw - the middle goes
+        cut = keep[MAX_NEGATIVE - 10:len(keep) - 10]
+        drop += [t for t, _w in cut[:3]] + (["... %d more" % (len(cut) - 3)] if len(cut) > 3 else [])
+        keep = keep[:MAX_NEGATIVE - 10] + keep[len(keep) - 10:]
     return join_prompt(keep), drop

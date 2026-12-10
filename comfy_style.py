@@ -14,11 +14,11 @@ PHOTO = re.compile(r"\b(photo\w*|raw photo|realistic|realism|real life|dslr|35 ?
                    r"canon|nikon|sony a\d|f/\d)\b", re.I)
 DRAWN = re.compile(r"\b(anime|manga|cartoon|toon|illustration|illustrated|2d|cel[ -]?shad\w*|comic|chibi|"
                    r"source_(anime|cartoon|furry)|lineart|line art|flat colou?rs?|digital painting|painting|drawing|"
-                   r"sketch|watercolou?r|pixel art|vector art|ghibli|disney|pixar|3d render|cgi)\b", re.I)
+                   r"sketch|watercolou?r|pixel art|vector art|ghibli|disney)\b", re.I)
 # a request that says what it wants
 WANT_DRAWN = re.compile(r"\b(anime|manga|cartoon|toon|illustration|illustrated|drawn|drawing|2d|cel[ -]?shad\w*|"
                         r"comic|chibi|painting|painted|watercolou?r|sketch|pixel art|lineart|line art|ghibli|"
-                        r"disney|pixar|3d render|cgi|stylized|stylised)\b", re.I)
+                        r"disney|stylized|stylised)\b", re.I)
 WANT_PHOTO = re.compile(r"\b(photo\w*|realistic|realism|real life|real-life|live[ -]action|dslr|documentary|"
                         r"film still|candid|selfie|raw)\b", re.I)
 
@@ -59,3 +59,20 @@ def model_style(entry=None, name=""):
 def clashes(want, style):
     """True when a model of this style cannot make what the request wants."""
     return bool(want) and style in ("photo", "drawn") and style != want
+
+
+def against(term, want):
+    """True when a short prompt term asks for the style the request does NOT want (e.g. "photorealistic" for an
+    anime request); such a term fights the request in a positive prompt."""
+    t = re.sub(r"[()_:\d.]+", " ", str(term or "")).strip()
+    if not want or len(t.split()) > 3:
+        return False
+    return bool((PHOTO if want == "drawn" else DRAWN).search(t))
+
+
+def wanted(term, want):
+    """True when a short negative-prompt term names the style the request asks for (negating it fights the request)."""
+    t = re.sub(r"[()_:\d.]+", " ", str(term or "")).strip()
+    if not want or len(t.split()) > 3:
+        return False
+    return bool((DRAWN if want == "drawn" else PHOTO).search(t))
