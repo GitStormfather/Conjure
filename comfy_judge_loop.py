@@ -17,7 +17,7 @@ import html, ipaddress, socket
 import urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob
-import comfy_nodes
+import comfy_nodes, comfy_style
 import comfy_builder, comfy_agent, comfy_civitai, comfy_feedback, comfy_fit, comfy_notify, comfy_hf, comfy_models, comfy_profile, comfy_recipes, comfy_tags, comfy_templates
 
 # ================== DEFAULTS - do not edit, your settings go in ==================
@@ -2959,6 +2959,73 @@ def base_files(info):
     return out
 
 
+STYLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_styles.json")
+STYLE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "why"], "properties": {
+    "style": {"type": "string", "enum": ["photo", "drawn", "both", "unknown"]}, "why": {"type": "string"}}}
+
+
+def model_style(base, search=True):
+    """("photo" | "drawn" | "both" | "", why) for an installed base model. From its Civitai page and the prompts of its
+    most-liked pictures; for a file Civitai does not have, Conjure searches the web for the model and the loaded
+    LM Studio model reads what it finds. Kept in model_styles.json, so each model is looked up once."""
+    path = comfy_profile.find_file(base, FILE_DIRS["models"]) if base and FILE_DIRS["models"] else None
+    if not base or not comfy_models.arch_of(base, path):
+        return "", ""                    # not a known picture or video generator (an encoder, a 3D or sound model...)
+    try:
+        style, why = comfy_style.model_style(civitai_entry(base), base)
+    except Exception:
+        style, why = "", ""
+    if style or CFG["research_syntax"] == "never":
+        return style, why
+    try:
+        with open(STYLE_FILE, encoding="utf-8") as fh:
+            known = json.load(fh)
+    except Exception:
+        known = {}
+    k = os.path.basename(base.replace("\\", "/"))
+    hit = known.get(k)
+    if hit and (hit.get("style") or time.time() - hit.get("at", 0) < 30 * 86400):
+        return hit.get("style", ""), hit.get("why", "")
+    if not search:
+        return "", ""
+    name = re.sub(r"\.(safetensors|gguf|ckpt|pt|bin)$", "", k, flags=re.I)
+    words = re.sub(r"[_\-.]+", " ", name)
+    family = family_from_file(base, False)
+    found = []
+    # the file's own name first; a re-quantized or renamed file has no page of its own, so then its family's name
+    for q in ["%s model" % words] + (["%s model photorealistic or anime" % family, "%s model" % family] if family else []):
+        try:
+            found += web_search(q)
+        except Exception:
+            continue                    # nothing for this wording: try the next
+        if len(found) >= 6:
+            break
+    if not found:
+        return "", ""
+    listing = "\n".join("- %s: %s" % (t, sn) for _u, t, sn in found[:8])
+    try:
+        r = ask_schema("Search results about the picture model file %s%s:\n%s\n\nFrom these results only: does this "
+                       "model make photographic (realistic photo) pictures, drawn pictures (anime, illustration, "
+                       "cartoon, painting), or both well? Answer unknown if the results do not say. "
+                       "JSON {\"style\": \"photo|drawn|both|unknown\", \"why\": \"one short sentence\"}"
+                       % (k, (" (a %s model)" % family) if family else "", listing), STYLE_SCHEMA)
+    except Exception:
+        r = None
+    if not r:
+        return "", ""
+    style = "" if r.get("style") == "unknown" else r.get("style", "")
+    why = "from a web search: %s" % str(r.get("why") or "")[:160] if style else ""
+    known[k] = {"style": style, "why": why, "at": time.time()}
+    try:
+        with open(STYLE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(known, fh, indent=1, ensure_ascii=False)
+    except OSError:
+        pass
+    print("  %s makes %s pictures (%s)" % (k, {"photo": "photographic", "drawn": "drawn", "both": "photographic and "
+                                                "drawn"}.get(style, "(unknown)"), why or "the web did not say"))
+    return style, why
+
+
 def family_from_file(base, video=False):
     """The model-site family name (as Civitai names it) of a base model file, read from its architecture, or "".
     Families on the same architecture are told apart by the words in the file name, then by video or picture."""
@@ -3337,11 +3404,15 @@ NEXT_SCHEMA = {"type": "object", "additionalProperties": False,
 
 def propose_next(goal, history, best, wf, info, picks, task):
     """After a run that missed the pass score: a new plan for the next run (saved as next_plan.json by the caller)."""
-    rounds = []
+    rounds, per_model = [], {}
     for h in history:
         if "best_score" in h:
-            rounds.append("round %d: best %.1f; problems %s; LoRAs %s; %s" % (
-                h["round"], h["best_score"], json.dumps(h.get("problems_seen") or {}, ensure_ascii=False)[:300],
+            if h.get("model"):
+                pm = per_model.setdefault(h["model"], {"rounds": [], "best": 0.0})
+                pm["rounds"].append(h["round"])
+                pm["best"] = max(pm["best"], h["best_score"])
+            rounds.append("round %d (%s): best %.1f; problems %s; LoRAs %s; %s" % (
+                h["round"], h.get("model") or "model not recorded", h["best_score"], json.dumps(h.get("problems_seen") or {}, ensure_ascii=False)[:300],
                 ", ".join(str(x) for x in h.get("loras") or []) or "none",
                 h.get("note") or "; ".join(str(x) for x in h.get("changes_made") or [])[:200]))
         elif h.get("user_corrections"):
@@ -3356,11 +3427,23 @@ def propose_next(goal, history, best, wf, info, picks, task):
     installed = base_files(info)
     models = []
     video = task.startswith("video") or (CFG.get("media") == "video")
+    want = comfy_style.request_style(goal)
+    # a model already tried in this run that never reached the run's best is not proposed again
+    failed = {m for m, pm in per_model.items() if pm["best"] < best["score"]}
     for m in installed[:60]:
         arch = comfy_models.arch_of(m, comfy_profile.find_file(m, FILE_DIRS["models"]))
         if arch and comfy_models.is_video_arch(arch) != video:
             continue                                  # a video model cannot make this picture (and the reverse)
+        style, _why = model_style(m) if arch and not video else ("", "")
+        if comfy_style.clashes(want, style) or m in failed:
+            continue                                  # the wrong style for the request, or it already did worse here
         tag = ["architecture " + arch] if arch else []
+        if style:
+            tag.append({"photo": "makes photographic pictures", "drawn": "makes drawn pictures",
+                        "both": "makes photographic and drawn pictures"}[style])
+        if m in per_model:
+            tag.append("tried in this run: rounds %s, best %.1f" % (", ".join(map(str, per_model[m]["rounds"])),
+                                                                    per_model[m]["best"]))
         if m in proven: tag.append("passed this kind of job before")
         if m in times: tag.append("about %d s per output" % times[m])
         models.append(m + (" (%s)" % ", ".join(tag) if tag else ""))
@@ -3370,7 +3453,11 @@ def propose_next(goal, history, best, wf, info, picks, task):
     loras = ["%s: %s" % (n, json.dumps(lora_about(n), ensure_ascii=False)[:250]) for n in fits[:20]]
     offers = "\n".join("%d. %s [%s, %d MB] - %s" % (i, p["name"], p["kind"], p["size_mb"], p.get("why", ""))
                        for i, p in enumerate(picks)) or "(none found)"
-    text = ("A run did not reach the pass score. Plan the NEXT run so it does better.\nREQUEST: %s\nMODEL USED: %s\n"
+    tried_text = "\n".join("- %s: rounds %s, best score %.1f%s" % (
+        m, ", ".join(map(str, pm["rounds"])), pm["best"], " (did worse than the best: do not use it again)" if m in failed else "")
+        for m, pm in per_model.items()) or "(not recorded)"
+    text = ("A run did not reach the pass score. Plan the NEXT run so it does better.\nREQUEST: %s\nMODEL USED: %s "
+            "(the one that made the best result)\nMODELS TRIED IN THIS RUN:\n%s\n"
             "BEST SCORE: %.1f/10; what was still wrong: %s\nROUNDS:\n%s\nINSTALLED BASE MODELS:\n%s\n"
             "INSTALLED LORAS THAT FIT %s:\n%s\nMODELS ON CIVITAI / HUGGING FACE THAT MAY HELP (not installed):\n%s\n"
             "Architectures differ: those with a large language-model text encoder (qwen_image, flux, chroma, zimage) follow "
@@ -3379,16 +3466,52 @@ def propose_next(goal, history, best, wf, info, picks, task):
             "not more steps or other wording.\n"
             "Answer with JSON: why_it_failed = one or two plain sentences; steps = 2 to 5 short concrete steps for the next "
             "run; use_model = the installed base model file to use (the same one, or another installed one that is "
-            "likely to do better), exactly as listed; add_loras = installed LoRA file names to add (only ones made for "
+            "likely to do better, makes the style the request asks for and was not already tried in this run with a "
+            "worse result), exactly as listed; add_loras = installed LoRA file names to add (only ones made for "
             "what fails), exactly as listed; download = the number of the listed model to download first, or -1; "
             "prompt_idea = how to word the prompt differently, or an empty string." % (
-                goal, used, best["score"], "; ".join(str(x) for x in list(best.get("missing") or []) + list(best.get("wrong") or []))[:500],
+                goal, used, tried_text, best["score"], "; ".join(str(x) for x in list(best.get("missing") or []) + list(best.get("wrong") or []))[:500],
                 "\n".join(rounds)[:3000] or "(none)", "\n".join(models) or "(unknown)", used, "\n".join(loras) or "(none)", offers))
-    r = ask_schema(text, NEXT_SCHEMA)
-    if not r:
-        return None
-    r["use_model"] = r["use_model"] if r.get("use_model") in installed else ""
-    r["add_loras"] = [x for x in r.get("add_loras") or [] if x in fits]
+    listed = {m.split(" (")[0] for m in models} | {used}
+    all_loras = installed_loras(info)
+
+    def fits_model(lora, model):
+        return lora in all_loras and comfy_profile.lora_fit(comfy_profile.find_file(model, FILE_DIRS["models"]),
+                                                            comfy_profile.find_file(lora, FILE_DIRS["loras"]))[0] == "ok"
+
+    r = None
+    for attempt in range(3):
+        r = ask_schema(text, NEXT_SCHEMA)
+        if not r:
+            return None
+        pick = str(r.get("use_model") or "").strip()
+        if pick and pick not in listed:
+            # a model that is not offered (it did worse in this run, makes the wrong style, or is not installed):
+            # the steps were written around it, so the whole plan is asked for again
+            why = ("it was already tried in this run with a worse result" if pick in failed else
+                   "it makes the wrong style for this request" if pick in installed else "it is not one of the listed models")
+            print("  the plan wanted %s, but %s - asking again" % (pick, why))
+            text += ("\nNOT ALLOWED: %s (%s). Choose use_model only from INSTALLED BASE MODELS above, or keep %s, and "
+                     "write the steps for that model." % (pick, why, used))
+            continue
+        model = pick or used
+        bad = [x for x in r.get("add_loras") or [] if not fits_model(x, model)]
+        if not bad:
+            break
+        # LoRAs must fit the model the next run will use: the steps lean on them, so the plan is asked for again
+        ok = [n for n in all_loras if fits_model(n, model)][:20]
+        print("  the plan added LoRAs that do not fit %s (%s) - asking again" % (model, ", ".join(bad)))
+        text += ("\nNOT ALLOWED: the LoRAs %s do not work with %s (made for another base model). LoRAs that do: %s. "
+                 "Write the steps without the others." % (", ".join(bad), model, ", ".join(ok) or "none"))
+    r["use_model"] = r["use_model"] if r.get("use_model") in listed else ""
+    model = r["use_model"] or used
+    kept = [x for x in r.get("add_loras") or [] if fits_model(x, model)]
+    dropped = [x for x in r.get("add_loras") or [] if x not in kept]
+    if dropped:
+        print("  left out the LoRAs %s from the plan: they do not fit %s" % (", ".join(dropped), model))
+        stems = [os.path.splitext(os.path.basename(x.replace("\\", "/")))[0].lower() for x in dropped]
+        r["steps"] = [st for st in r.get("steps") or [] if not any(t in str(st).lower() for t in stems)]
+    r["add_loras"] = kept
     d = r.get("download")
     r["download"] = picks[d] if isinstance(d, int) and 0 <= d < len(picks) else None
     r["steps"] = [str(s) for s in r.get("steps") or []][:5]
@@ -4605,7 +4728,7 @@ def main():
                     agent = comfy_agent.Agent(
                         info, goal, ask_schema, PROMPT_STYLES, catalog if CFG["tune_loras"] else {}, example_dirs=dirs,
                         compat=graph_problems, start_graph=start, problem=problem, avoid_models=tried,
-                        may_switch=may_switch,
+                        may_switch=may_switch, style_of=model_style,
                         max_steps=CFG["agent_steps"], log=print,
                         profiles=comfy_profile.Profiles(os.path.join(os.path.dirname(os.path.abspath(__file__)), CFG["profiles_file"])),
                         model_dirs=FILE_DIRS["models"], lora_dirs=FILE_DIRS["loras"], history_dirs=FILE_DIRS["history"],
@@ -4967,6 +5090,7 @@ def main():
             save_state()
             history.append({"round": rnd, "prompt": active_prompt, "negative": active_negative,
                             "settings": tunable_settings(wf), "loras": list(used_loras(wf).values()), "seeds": [c["seed"] for c in batch], "best_score": rnd_best["score"],
+                            "model": (comfy_agent.main_models(wf) or [""])[0],
                             "problems_seen": {k: rnd_best.get(k) for k in ("missing", "wrong", "audio_problems")
                                               if rnd_best.get(k)}, **made})
             done = best["score"] >= CFG["pass_threshold"]

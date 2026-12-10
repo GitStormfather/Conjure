@@ -20,6 +20,7 @@ gui_state.json
 judge_feedback.json
 tags_danbooru.json
 civitai_cache.json
+model_styles.json
 
 # Leftovers from an earlier version (not used by the program)
 old_script.py
