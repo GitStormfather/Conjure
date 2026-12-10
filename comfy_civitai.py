@@ -95,26 +95,7 @@ def lookup(path, log=print, refresh=False):
         entry = {"version_id": v.get("id"), "model": (v.get("model") or {}).get("name"), "version": v.get("name"),
                  "base_model": v.get("baseModel"), "trained_words": v.get("trainedWords") or [], "prompts": [],
                  "fetched": time.time()}
-        url = "%s/images?%s" % (API, urllib.parse.urlencode({"modelVersionId": entry["version_id"], "sort": "Most Reactions",
-                                                            "period": "AllTime", "browsingLevel": 31, "withMeta": "true", "limit": 100}))
-        # every rating ("X" = up to and including X): Civitai shows only safe-rated pictures unless asked, which would
-        # leave many models with few or no prompts to learn from
-        seen = set()
-        for _ in range(3):                                   # up to 300 images, until enough prompts are found
-            data = _get(url)
-            for it in data.get("items") or []:
-                m = it.get("meta") or {}
-                p = clean_prompt(m.get("prompt"))
-                if len(p) < 8 or p.lower() in seen:
-                    continue
-                seen.add(p.lower())
-                entry["prompts"].append({"prompt": p[:1500], "negative": clean_prompt(m.get("negativePrompt"))[:800],
-                                         "sampler": m.get("sampler"), "cfg": m.get("cfgScale"), "steps": m.get("steps")})
-            url = (data.get("metadata") or {}).get("nextPage")
-            if len(entry["prompts"]) >= MAX_PROMPTS or not url:
-                break
-            time.sleep(0.5)
-        entry["prompts"] = entry["prompts"][:MAX_PROMPTS]
+        entry["prompts"] = version_prompts(entry["version_id"], MAX_PROMPTS)
         cache["versions"][h] = entry
         _save(cache)
         log("  Civitai: %s (%s, %s) - %d prompts from its most-liked images" % (
@@ -124,6 +105,30 @@ def lookup(path, log=print, refresh=False):
         _save(cache)                                          # keep the fingerprint even when the lookup failed
         log("  Civitai lookup failed for %s: %s" % (os.path.basename(path), e))
         return entry if entry and entry.get("version_id") else None
+
+
+def version_prompts(version_id, want=MAX_PROMPTS, pages=3):
+    """The prompts of the most-liked pictures made with one Civitai model version: [{"prompt", "negative", "sampler",
+    "cfg", "steps"}]. Every rating ("X" = up to and including X): Civitai shows only safe-rated pictures unless asked,
+    which would leave many models with few or no prompts to learn from."""
+    url = "%s/images?%s" % (API, urllib.parse.urlencode({"modelVersionId": version_id, "sort": "Most Reactions",
+                                                        "period": "AllTime", "browsingLevel": 31, "withMeta": "true", "limit": 100}))
+    out, seen = [], set()
+    for _ in range(pages):                                   # up to 100 images a page, until enough prompts are found
+        data = _get(url)
+        for it in data.get("items") or []:
+            m = it.get("meta") or {}
+            p = clean_prompt(m.get("prompt"))
+            if len(p) < 8 or p.lower() in seen:
+                continue
+            seen.add(p.lower())
+            out.append({"prompt": p[:1500], "negative": clean_prompt(m.get("negativePrompt"))[:800],
+                        "sampler": m.get("sampler"), "cfg": m.get("cfgScale"), "steps": m.get("steps")})
+        url = (data.get("metadata") or {}).get("nextPage")
+        if len(out) >= want or not url:
+            break
+        time.sleep(0.5)
+    return out[:want]
 
 
 def examples(entry, n=4, max_len=500, keep=None):
@@ -247,7 +252,8 @@ def search(query, kind="LORA", base_model="", limit=8, log=print):
     "base_model", "file", "size_mb", "url" (its page), "download" (direct file link), "downloads", "tags", "about",
     "trigger_words"}], most downloaded first. Sends only the search words, the kind and the base model name."""
     names = family(base_model)
-    params = [("query", query), ("types", kind), ("sort", "Most Downloaded"), ("limit", limit)] + \
+    # Civitai's own flag for searching every content rating: without it, its higher ratings are left out
+    params = [("query", query), ("types", kind), ("sort", "Most Downloaded"), ("limit", limit), ("nsfw", "true")] + \
         [("baseModels", n) for n in names]
     try:
         data = _get("%s/models?%s" % (API, urllib.parse.urlencode(params)))
@@ -264,7 +270,7 @@ def search(query, kind="LORA", base_model="", limit=8, log=print):
         f = next((x for x in files if x.get("primary")), files[0] if files else {})
         if not f.get("name") or (f.get("pickleScanResult"), f.get("virusScanResult")) != ("Success", "Success"):
             continue                                  # never offer a file Civitai's own scans have not cleared
-        out.append({"name": m.get("name"), "kind": m.get("type"), "base_model": v.get("baseModel"),
+        out.append({"name": m.get("name"), "kind": m.get("type"), "base_model": v.get("baseModel"), "version_id": v.get("id"),
                     "file": f["name"], "size_mb": round((f.get("sizeKB") or 0) / 1024),
                     "url": "https://civitai.com/models/%s?modelVersionId=%s" % (m.get("id"), v.get("id")),
                     "download": v.get("downloadUrl") or f.get("downloadUrl"),
