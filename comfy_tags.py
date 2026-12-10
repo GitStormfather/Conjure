@@ -337,17 +337,13 @@ MAX_NEGATIVE = 40          # terms; past this a negative prompt dilutes itself
 def tidy_negative(negative, goal):
     """(negative, dropped): negative terms that would fight the request - a colour word when the request does not ask
     for a black-and-white picture (it turns everything grey), or anything the request itself names."""
-    import comfy_style
-    want = comfy_style.request_style(goal)
     keep, drop, seen = [], [], set()
     for t, w in split_prompt(negative):
         n = norm(t).replace("_", " ")
         if n in seen:
             continue                                   # the same term twice adds nothing
         seen.add(n)
-        if comfy_style.wanted(n, want):
-            drop.append(t)                             # the style the request asks for
-        elif _COLOUR_WORDS.match(n) and not _MONO_ASK.search(goal or ""):
+        if _COLOUR_WORDS.match(n) and not _MONO_ASK.search(goal or ""):
             drop.append(t)
         elif len(n) > 2 and not re.search(r"\b(bad|low|worst|extra|missing|deformed|ugly|blurry|lowres|watermark|"
                                           r"signature|text|jpeg|artifact|mutated|poorly|cropped)\b", n) and relevant(n, goal):

@@ -61,36 +61,6 @@ def file_hash(path, log=print, cache=None):
     return h
 
 
-# words a poster adds to ask the site's viewers for Buzz (Civitai's tipping points) or tips: about the post, not the
-# picture. A prompt made for such a "Buzz beggars" post is about that, not about how the model is prompted.
-SITE_BEG = re.compile(r"(?:\b|_)(?:i_?\s?)?need[_\s]+buzz\w*|\bbuzz[_\s]+(?:me|please|beggars?|pls)\b|"
-                      r"\bbuzz[_\s]+beggars?\b|\btips?\s*[-\u2014:]+\s*buzz\b|\b(?:yellow|blue)[_\s]+buzz\b|"
-                      r"\bholding[_\s]+buzz\b", re.I)
-BARE_BUZZ = re.compile(r"^\s*buzz\s*$", re.I)       # a lone "buzz" tag in a community prompt
-QUOTED_BUZZ = re.compile(r"[\"\u201c][^\"\u201d]{0,60}\bbuzz\b[^\"\u201d]{0,60}[\"\u201d]", re.I)  # a sign or screen reading "BUZZ..."
-
-
-def begs(p):
-    """True when a prompt asks the site's viewers for Buzz or tips (any of its tags or phrases)."""
-    p = str(p or "")
-    return bool(QUOTED_BUZZ.search(p)) or any(SITE_BEG.search(t.strip(" ()")) or BARE_BUZZ.search(t.strip(" ()"))
-                                               for t in re.split(r"[,\n]", p))
-
-
-def without_begging(p):
-    """A prompt without the tags that ask for Buzz or tips."""
-    parts = [t for t in re.split(r"(,)", str(p or ""))]
-    out = [t for t in parts if t == "," or not SITE_BEG.search(t.strip(" ()\n"))]
-    return re.sub(r"\s*,\s*(,\s*)+", ", ", "".join(out)).strip(" ,\n")
-
-
-def usable(entry):
-    """The entry without the prompts made for Buzz-begging posts (they would teach the prompt writer to beg too)."""
-    if entry and entry.get("prompts"):
-        entry = dict(entry, prompts=[x for x in entry["prompts"] if not begs(x.get("prompt"))])
-    return entry
-
-
 def clean_prompt(p):
     """A community prompt without LoRA tags and stray whitespace (their LoRAs are not installed here)."""
     p = LORA_TAG.sub("", str(p or ""))
@@ -111,7 +81,7 @@ def lookup(path, log=print, refresh=False):
     entry = cache.setdefault("versions", {}).get(h)
     fresh = entry is not None and time.time() - entry.get("fetched", 0) < STALE_DAYS * 86400
     if fresh and not refresh:
-        return usable(entry) if entry.get("version_id") else None
+        return entry if entry.get("version_id") else None
     try:
         try:
             v = _get("%s/model-versions/by-hash/%s" % (API, h))
@@ -149,7 +119,7 @@ def lookup(path, log=print, refresh=False):
         _save(cache)
         log("  Civitai: %s (%s, %s) - %d prompts from its most-liked images" % (
             entry["model"], entry["version"], entry["base_model"], len(entry["prompts"])))
-        return usable(entry)
+        return entry
     except Exception as e:
         _save(cache)                                          # keep the fingerprint even when the lookup failed
         log("  Civitai lookup failed for %s: %s" % (os.path.basename(path), e))

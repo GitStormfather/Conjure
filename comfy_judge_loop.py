@@ -563,29 +563,9 @@ def strip_unasked_control(prompt, goal):
     return comfy_tags.join_prompt(keep)
 
 
-def drop_wrong_style(prompt, goal):
-    """The prompt without short terms asking for the style the request does not want ("photorealistic" in a request
-    for an anime picture) - copied from the model's community prompts, they fight the request."""
-    want = comfy_style.request_style(goal)
-    if not want:
-        return prompt
-    terms = comfy_tags.split_prompt(prompt)
-    keep = [(t, w) for t, w in terms if not comfy_style.against(t, want)]
-    if len(keep) == len(terms) or not keep:
-        return prompt
-    print("  removed from the prompt (the request asks for a %s picture): %s" % (
-        "drawn" if want == "drawn" else "photographic", ", ".join(t for t, w in terms if (t, w) not in keep)))
-    return comfy_tags.join_prompt(keep)
-
-
 def tidy_tags(prompt, goal):
     """Last pass over a tag prompt: no source_/rating_ or girl/boy tags the request did not ask for, each tag once."""
     prompt = strip_unasked_control(prompt, goal)
-    if not comfy_civitai.begs(goal):
-        clean = comfy_civitai.without_begging(prompt)
-        if clean != prompt:
-            print("  removed tags that ask the site's viewers for Buzz or tips (they are about a post, not the picture)")
-            prompt = clean
     terms, dropped = comfy_tags.unasked_gender(comfy_tags.split_prompt(prompt), goal)
     if dropped:
         print("  removed tags the request did not ask for: %s (it does not say the person is female or male)"
@@ -2980,70 +2960,112 @@ def base_files(info):
 
 
 STYLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model_styles.json")
-STYLE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "why"], "properties": {
-    "style": {"type": "string", "enum": ["photo", "drawn", "both", "unknown"]}, "why": {"type": "string"}}}
 
 
-def model_style(base, search=True):
-    """("photo" | "drawn" | "both" | "", why) for an installed base model. From its Civitai page and the prompts of its
-    most-liked pictures; for a file Civitai does not have, Conjure searches the web for the model and the loaded
-    LM Studio model reads what it finds. Kept in model_styles.json, so each model is looked up once."""
-    path = comfy_profile.find_file(base, FILE_DIRS["models"]) if base and FILE_DIRS["models"] else None
-    if not base or not comfy_models.arch_of(base, path):
-        return "", ""                    # not a known picture or video generator (an encoder, a 3D or sound model...)
-    try:
-        style, why = comfy_style.model_style(civitai_entry(base), base)
-    except Exception:
-        style, why = "", ""
-    if style or CFG["research_syntax"] == "never":
-        return style, why
+def _styles():
     try:
         with open(STYLE_FILE, encoding="utf-8") as fh:
-            known = json.load(fh)
+            return json.load(fh)
     except Exception:
-        known = {}
+        return {}
+
+
+def model_makes(base, search=True):
+    """One line on what an installed base model's pictures look like, written by the loaded LM Studio model from the
+    prompts of the model's most-liked Civitai pictures, else from a web search about it; "" when nothing tells.
+    Kept in model_styles.json (with the community prompts that are not picture descriptions), so each model is
+    looked at once. search=False only reads what is kept."""
+    path = comfy_profile.find_file(base, FILE_DIRS["models"]) if base and FILE_DIRS["models"] else None
+    if not base or not comfy_models.arch_of(base, path):
+        return ""                        # not a known picture or video generator (an encoder, a 3D or sound model...)
     k = os.path.basename(base.replace("\\", "/"))
-    hit = known.get(k)
-    if hit and (hit.get("style") or time.time() - hit.get("at", 0) < 30 * 86400):
-        return hit.get("style", ""), hit.get("why", "")
-    if not search:
-        return "", ""
-    name = re.sub(r"\.(safetensors|gguf|ckpt|pt|bin)$", "", k, flags=re.I)
-    words = re.sub(r"[_\-.]+", " ", name)
-    family = family_from_file(base, False)
+    hit = _styles().get(k)
+    if hit and (hit.get("makes") or time.time() - hit.get("at", 0) < 30 * 86400):
+        return hit.get("makes", "")
+    if not search or CFG["research_syntax"] == "never":
+        return ""
+    entry = civitai_entry(base, skip_not_picture=False)
+    prompts = [x["prompt"] for x in (entry or {}).get("prompts") or []][:40]
     found = []
-    # the file's own name first; a re-quantized or renamed file has no page of its own, so then its family's name
-    for q in ["%s model" % words] + (["%s model photorealistic or anime" % family, "%s model" % family] if family else []):
-        try:
-            found += web_search(q)
-        except Exception:
-            continue                    # nothing for this wording: try the next
-        if len(found) >= 6:
-            break
-    if not found:
-        return "", ""
-    listing = "\n".join("- %s: %s" % (t, sn) for _u, t, sn in found[:8])
+    if not prompts:
+        name = re.sub(r"\.(safetensors|gguf|ckpt|pt|bin)$", "", k, flags=re.I)
+        family = family_from_file(base, False)
+        # the file's own name first; a re-quantized or renamed file has no page of its own, so then its family's
+        for q in ["%s model" % re.sub(r"[_\-.]+", " ", name)] + (["%s model" % family] if family else []):
+            try:
+                found += [(t, sn) for _u, t, sn in web_search(q)]
+            except Exception:
+                continue
+            if len(found) >= 6:
+                break
     try:
-        r = ask_schema("Search results about the picture model file %s%s:\n%s\n\nFrom these results only: does this "
-                       "model make photographic (realistic photo) pictures, drawn pictures (anime, illustration, "
-                       "cartoon, painting), or both well? Answer unknown if the results do not say. "
-                       "JSON {\"style\": \"photo|drawn|both|unknown\", \"why\": \"one short sentence\"}"
-                       % (k, (" (a %s model)" % family) if family else "", listing), STYLE_SCHEMA)
-    except Exception:
-        r = None
-    if not r:
-        return "", ""
-    style = "" if r.get("style") == "unknown" else r.get("style", "")
-    why = "from a web search: %s" % str(r.get("why") or "")[:160] if style else ""
-    known[k] = {"style": style, "why": why, "at": time.time()}
+        d = comfy_style.describe_model(ask_schema, k, prompts, found)
+    except Exception as e:
+        print("  could not work out what %s makes: %s" % (k, e))
+        d = None
+    if d is None:
+        return ""
+    known = _styles()
+    known[k] = {"makes": d["makes"], "skip": [prompts[i] for i in d["not_picture"]], "at": time.time(),
+                "from": "Civitai prompts" if prompts else "web search"}
     try:
         with open(STYLE_FILE, "w", encoding="utf-8") as fh:
             json.dump(known, fh, indent=1, ensure_ascii=False)
     except OSError:
         pass
-    print("  %s makes %s pictures (%s)" % (k, {"photo": "photographic", "drawn": "drawn", "both": "photographic and "
-                                                "drawn"}.get(style, "(unknown)"), why or "the web did not say"))
-    return style, why
+    print("  %s: %s (from %s)%s" % (k, d["makes"] or "what it makes is unknown", known[k]["from"],
+                                    ("; %d of its community prompts are not picture descriptions and are left out"
+                                     % len(d["not_picture"])) if d["not_picture"] else ""))
+    return d["makes"]
+
+
+def review_graph_prompts(wf, goal):
+    """review_prompts on the prompt text of a built workflow, written back into its prompt nodes."""
+    pos, neg = comfy_profile.prompt_nodes(wf)
+    if not pos:
+        return
+    p_text = str(wf[pos[0][0]]["inputs"][pos[0][1]])
+    n_text = str(wf[neg[0][0]]["inputs"][neg[0][1]]) if neg else ""
+    p_new, n_new = review_prompts(goal, p_text, n_text)
+    for nid, f in pos:
+        if wf[nid]["inputs"][f] == p_text: wf[nid]["inputs"][f] = p_new
+    for nid, f in neg:
+        if wf[nid]["inputs"][f] == n_text: wf[nid]["inputs"][f] = n_new
+
+
+def unfit_for_request(goal, models):
+    """{model: why} for the listed models that cannot make what the request asks for (judged by the loaded LM Studio
+    model from what each model makes)."""
+    makes = {m: model_makes(m) for m in models}
+    try:
+        return comfy_style.unfit_models(ask_schema, goal, makes)
+    except Exception as e:
+        print("  could not check which models fit the request: %s" % e)
+        return {}
+
+
+def review_prompts(goal, positive, negative=""):
+    """(positive, negative) without the terms the loaded LM Studio model finds working against the request."""
+    try:
+        pos_rm, neg_rm = comfy_style.review_prompt(ask_schema, goal, positive, negative)
+    except Exception as e:
+        print("  could not check the prompt against the request: %s" % e)
+        return positive, negative
+
+    def cut(text, terms):
+        kept = [(t, w) for t, w in comfy_tags.split_prompt(text) if t.strip() not in terms]
+        if len(kept) < len(comfy_tags.split_prompt(text)):
+            return comfy_tags.join_prompt(kept)
+        for t in terms:                                  # a phrase inside a sentence prompt
+            text = re.sub(r"\s*,?\s*" + re.escape(t), "", text, count=1)
+        return text.strip(" ,")
+    if pos_rm:
+        print("  removed from the prompt (works against the request): %s" % ", ".join(pos_rm))
+        positive = cut(positive, set(pos_rm)) or positive
+    if neg_rm:
+        print("  removed from the negative prompt (works against the request): %s" % ", ".join(neg_rm))
+        negative = cut(negative, set(neg_rm))
+    return positive, negative
 
 
 def family_from_file(base, video=False):
@@ -3447,20 +3469,21 @@ def propose_next(goal, history, best, wf, info, picks, task):
     installed = base_files(info)
     models = []
     video = task.startswith("video") or (CFG.get("media") == "video")
-    want = comfy_style.request_style(goal)
     # a model already tried in this run that never reached the run's best is not proposed again
     failed = {m for m, pm in per_model.items() if pm["best"] < best["score"]}
+    archs = {m: comfy_models.arch_of(m, comfy_profile.find_file(m, FILE_DIRS["models"])) for m in installed[:60]}
+    fitting = [m for m, a in archs.items() if a and comfy_models.is_video_arch(a) == video and m not in failed]
+    unfit = unfit_for_request(goal, fitting)        # whose pictures cannot look like what the request asks for
     for m in installed[:60]:
-        arch = comfy_models.arch_of(m, comfy_profile.find_file(m, FILE_DIRS["models"]))
+        arch = archs[m]
         if arch and comfy_models.is_video_arch(arch) != video:
             continue                                  # a video model cannot make this picture (and the reverse)
-        style, _why = model_style(m) if arch and not video else ("", "")
-        if comfy_style.clashes(want, style) or m in failed:
-            continue                                  # the wrong style for the request, or it already did worse here
+        if m in unfit or m in failed:
+            continue                                  # it cannot make what is asked, or it already did worse here
         tag = ["architecture " + arch] if arch else []
-        if style:
-            tag.append({"photo": "makes photographic pictures", "drawn": "makes drawn pictures",
-                        "both": "makes photographic and drawn pictures"}[style])
+        makes = model_makes(m, search=False) if arch else ""
+        if makes:
+            tag.append("its pictures: " + makes)
         if m in per_model:
             tag.append("tried in this run: rounds %s, best %.1f" % (", ".join(map(str, per_model[m]["rounds"])),
                                                                     per_model[m]["best"]))
@@ -3486,7 +3509,7 @@ def propose_next(goal, history, best, wf, info, picks, task):
             "not more steps or other wording.\n"
             "Answer with JSON: why_it_failed = one or two plain sentences; steps = 2 to 5 short concrete steps for the next "
             "run; use_model = the installed base model file to use (the same one, or another installed one that is "
-            "likely to do better, makes the style the request asks for and was not already tried in this run with a "
+            "likely to do better, whose pictures can look like what the request asks for, and not already tried in this run with a "
             "worse result), exactly as listed; add_loras = installed LoRA file names to add (only ones made for "
             "what fails), exactly as listed; download = the number of the listed model to download first, or -1; "
             "prompt_idea = how to word the prompt differently, or an empty string." % (
@@ -3509,7 +3532,7 @@ def propose_next(goal, history, best, wf, info, picks, task):
             # a model that is not offered (it did worse in this run, makes the wrong style, or is not installed):
             # the steps were written around it, so the whole plan is asked for again
             why = ("it was already tried in this run with a worse result" if pick in failed else
-                   "it makes the wrong style for this request" if pick in installed else "it is not one of the listed models")
+                   "its pictures cannot look like what the request asks for" if pick in installed else "it is not one of the listed models")
             print("  the plan wanted %s, but %s - asking again" % (pick, why))
             text += ("\nNOT ALLOWED: %s (%s). Choose use_model only from INSTALLED BASE MODELS above, or keep %s, and "
                      "write the steps for that model." % (pick, why, used))
@@ -3563,14 +3586,20 @@ COMMUNITY_NOTE = ("\nHOW PEOPLE WHO USE THIS MODEL PROMPT IT (from the most-like
                   "The EXAMPLE PROMPTS are theirs: copy their FORMAT (order, tags or sentences, quality tags), never their subject.")
 
 
-def civitai_entry(model):
-    """The Civitai prompts for an installed model file (comfy_civitai.lookup), or None (offline mode, not found)."""
+def civitai_entry(model, skip_not_picture=True):
+    """The Civitai prompts for an installed model file (comfy_civitai.lookup), or None (offline mode, not found).
+    Prompts found to carry text that is not a picture description (model_makes) are left out."""
     if CFG["research_syntax"] == "never" or not model:
         return None
     path = comfy_profile.find_file(model, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
     if not path or not os.path.isfile(path):
         return None
-    return comfy_civitai.lookup(path, print)
+    entry = comfy_civitai.lookup(path, print)
+    if entry and skip_not_picture:
+        skip = set((_styles().get(os.path.basename(path)) or {}).get("skip") or [])
+        if skip:
+            entry = dict(entry, prompts=[x for x in entry.get("prompts") or [] if x.get("prompt") not in skip])
+    return entry
 
 
 def apply_community(wf):
@@ -4748,7 +4777,7 @@ def main():
                     agent = comfy_agent.Agent(
                         info, goal, ask_schema, PROMPT_STYLES, catalog if CFG["tune_loras"] else {}, example_dirs=dirs,
                         compat=graph_problems, start_graph=start, problem=problem, avoid_models=tried,
-                        may_switch=may_switch, style_of=model_style,
+                        may_switch=may_switch, makes_of=model_makes, unfit_of=unfit_for_request,
                         max_steps=CFG["agent_steps"], log=print,
                         profiles=comfy_profile.Profiles(os.path.join(os.path.dirname(os.path.abspath(__file__)), CFG["profiles_file"])),
                         model_dirs=FILE_DIRS["models"], lora_dirs=FILE_DIRS["loras"], history_dirs=FILE_DIRS["history"],
@@ -4790,6 +4819,7 @@ def main():
                               "the installed files%s." % (" (an image will NOT be made instead)" if media == "video" else ""))
                     return False
             tag_prompt(built["workflow"])                     # LM Studio is still loaded here
+            review_graph_prompts(built["workflow"], goal)
             if START["name"] and not start_loaders(built["workflow"]):
                 print("  the built workflow does not use your picture - not using it")
                 return False
@@ -4897,7 +4927,6 @@ def main():
                     active_prompt = exclude_sounds(active_prompt, goal, h3)
             if SYNTAX.get("name") in TAG_STYLES:
                 active_prompt = tidy_tags(active_prompt, goal)
-            active_prompt = drop_wrong_style(active_prompt, goal)
             if nn and active_negative:
                 active_negative, gone = comfy_tags.tidy_negative(active_negative, goal)
                 if gone:
@@ -5488,16 +5517,17 @@ def main():
                 print("  ignoring the planned prompt (%s): %s" % (why_not, nxt[:160]))
                 nxt = ""
             active_prompt = keep_protected(nxt, stage_best["prompt"]) if len(nxt) > 5 else stage_best["prompt"]
-            if not comfy_civitai.begs(goal):
-                active_prompt = comfy_civitai.without_begging(active_prompt)
             if SYNTAX.get("name") == "pony":
                 active_prompt = strip_unasked_control(active_prompt, goal)
             if SYNTAX.get("name") in TAG_STYLES:
                 active_prompt = tidy_tags(active_prompt, goal)
-            active_prompt = drop_wrong_style(active_prompt, goal)
             if nn:
                 active_negative = edit_negative(stage_best["negative"], _terms(plan.get("negative_add")),
                                                 _terms(plan.get("negative_remove")), goal)
+            if active_prompt != stage_best["prompt"] or (nn and active_negative != stage_best["negative"]):
+                # the judge is still loaded: check the new wording against the request
+                active_prompt, reviewed = review_prompts(goal, active_prompt, active_negative if nn else "")
+                if nn: active_negative = reviewed
             applied = []
             if CFG["tune_settings"]:
                 applied = apply_changes(wf, plan.get("changes"), info)

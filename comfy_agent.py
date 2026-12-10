@@ -14,7 +14,7 @@ exact error message instead of silently building a broken graph. Fully offline.
 """
 import copy, math, difflib, json, os, random, re, time
 
-import comfy_builder, comfy_models, comfy_profile, comfy_recipes, comfy_style, comfy_templates
+import comfy_builder, comfy_models, comfy_profile, comfy_recipes, comfy_templates
 
 
 class AgentError(Exception):
@@ -1098,11 +1098,12 @@ class Agent:
                  problem_title="THE GRAPH BELOW FAILED when ComfyUI tried to run it. Fix it. ComfyUI said:",
                  profiles=None, model_dirs=(), lora_dirs=(), research=None, history_dirs=(), template_dirs=(),
                  on_download=None, media=None, library=None, start_image=None, community=None, research_wiring=None,
-                 speed_hint=None, may_switch=False, style_of=None):
+                 speed_hint=None, may_switch=False, makes_of=None, unfit_of=None):
         self.info, self.goal, self.ask, self.guides = info, goal, ask, guides
         # the starting graph was rejected by ComfyUI: the builder may replace it with another working example
         self.may_switch = may_switch
-        self.style_of = style_of      # base model file -> ("photo" | "drawn" | "both" | "", why)
+        self.makes_of = makes_of      # base model file -> one line on what its pictures look like ("" = unknown)
+        self.unfit_of = unfit_of      # (request, [models]) -> {model: why it cannot make what the request asks}
         self.cat = Catalog(info)
         self.notes = lora_notes or {}
         self.media = media                  # "video" / "image" / None (anything)
@@ -2377,21 +2378,22 @@ class Agent:
             edit_bases |= {b for b in unwired if EDIT_NAME.search(comfy_models.base(b))}
             if edit_bases & set(choices):
                 choices = [b for b in choices if b in edit_bases]
-        styles = {}
-        want = comfy_style.request_style(self.goal)
-        if self.style_of:
+        makes = {}
+        if self.makes_of:
             for b in choices:
                 try:
-                    styles[b] = self.style_of(b)
+                    makes[b] = self.makes_of(b)
                 except Exception:
-                    styles[b] = ("", "")
-            # a request for a drawn picture is not made with a photo-only model (and the reverse)
-            keep = [b for b in choices if not comfy_style.clashes(want, styles[b][0])]
-            for b in choices:
-                if b not in keep:
-                    self.log("  [agent] left out %s: it makes %s pictures (%s), and the request asks for %s ones" % (
-                        b, "photographic" if styles[b][0] == "photo" else "drawn", styles[b][1],
-                        "drawn" if want == "drawn" else "photographic"))
+                    makes[b] = ""
+        if self.unfit_of and any(makes.values()):
+            # a model whose pictures cannot look like what the request asks for is not offered
+            try:
+                unfit = self.unfit_of(self.goal, [b for b in choices if makes.get(b)])
+            except Exception:
+                unfit = {}
+            keep = [b for b in choices if b not in unfit]
+            for b, why in unfit.items():
+                self.log("  [agent] left out %s: %s (it makes: %s)" % (b, why, makes[b]))
             if keep:
                 choices = keep
         schema["properties"]["base_model"]["enum"] = choices or [""]
@@ -2404,12 +2406,10 @@ class Agent:
             known += ("\nMEASURED ON THIS PC (seconds per output for this kind of job): "
                       + ", ".join("%s: about %d s" % (m, s) for m, s in sorted(measured.items(), key=lambda t: t[1]))
                       + ". When two models can both do the request well, pick the clearly faster one.")
-        told = ["%s: %s" % (b, {"photo": "photographic pictures", "drawn": "drawn pictures (anime, illustration)",
-                                "both": "both photographic and drawn pictures"}[styles[b][0]])
-                for b in choices if styles.get(b, ("",))[0]]
+        told = ["%s: %s" % (b, makes[b]) for b in choices if makes.get(b)]
         if told:
-            known += ("\nWHAT EACH MODEL MAKES (from the prompts of its most-liked pictures): " + "; ".join(told)
-                      + ". Pick one that makes the style the request asks for.")
+            known += ("\nWHAT EACH MODEL'S PICTURES LOOK LIKE (from its most-liked pictures, or the web): "
+                      + "; ".join(told) + ". Pick one whose pictures can look like what the request asks for.")
         if unwired:
             known += ("\nINSTALLED BUT NO WORKING EXAMPLE YET (you would build the graph yourself): " + ", ".join(unwired)
                       + ". A file whose name says edit/kontext/instruct is a model made for editing a picture.")

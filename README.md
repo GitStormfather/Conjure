@@ -222,7 +222,7 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
 | `video_player.py` | plays videos inside the window (picture with PyAV, sound with Windows' own player) |
 | `comfy_nodes.py` | custom node packs from the Comfy Registry: search with its review status, Python requirement checks, install / switch off through ComfyUI-Manager |
-| `comfy_style.py` | which style a model draws (photographic, drawn, or both, from the prompts of its most-liked Civitai pictures or a web search) and which one a request asks for, so a model that only draws the other style is not used |
+| `comfy_style.py` | asks the loaded LM Studio model what each model's pictures look like (from its most-liked Civitai prompts or a web search), which models cannot make what a request asks for, and which prompt terms work against the request |
 | `comfy_hf.py` | Hugging Face search, and the security-scan check every download goes through |
 | `comfy_fit.py` | whether a model runs well on this computer (graphics memory, format, disk space) |
 | `comfy_notify.py` | Windows notifications when a run needs you |
