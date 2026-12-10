@@ -442,11 +442,22 @@ class Catalog:
 
 
 # ----------------------------- examples (workflows that already work) --------
+def unrunnable(g, info):
+    """Why a saved workflow cannot run here as it is, or "": a node type that is not installed, a file that is not
+    installed (inside nested groups too), or a video / sound it starts from that the user did not give."""
+    if any(re.search(r"^Load(Video|Audio)", str(n.get("class_type"))) for n in g.values()):
+        return "it starts from a video or sound file"
+    for e in comfy_builder.validate(g, info):
+        if "is not installed" in e or ("is not a listed value" in e and FILE_RE.search(e)):
+            return e
+    return ""
+
+
 def load_examples(dirs, info, library=None, start_image=None):
     """{name: api-format graph}: the recipes Conjure learned from its own passing runs (comfy_recipes), your own saved
     workflows, and ComfyUI's example workflows that run with what is installed. With start_image (a picture in
     ComfyUI's input folder), the ones that start from a picture are included too, pointed at that picture."""
-    ex = {}
+    ex, skipped = {}, []
     try:
         have = _installed(info)
         for name, g in comfy_recipes.examples().items():
@@ -483,6 +494,10 @@ def load_examples(dirs, info, library=None, start_image=None):
                     continue
             if isinstance(g, dict) and g and "nodes" not in g and all(
                     isinstance(v, dict) and "class_type" in v and isinstance(v.get("inputs"), dict) for v in g.values()):
+                why = unrunnable(g, info)
+                if why:
+                    skipped.append("%s (%s)" % (os.path.splitext(fn)[0], why))
+                    continue
                 ex["yours: " + os.path.splitext(fn)[0]] = g
     if library is not None:
         try:
@@ -500,6 +515,7 @@ def load_examples(dirs, info, library=None, start_image=None):
                 ex.setdefault("template: " + e["name"], g)
         except Exception:
             pass
+    load_examples.skipped = skipped                     # saved workflows left out, and why (the builder logs them)
     return ex
 
 
@@ -957,14 +973,44 @@ def default_for(spec, field):
 MODEL_FIELDS = re.compile(r"^(ckpt|unet|gguf|model|checkpoint)(_name)?\d*$")
 
 
+# a node that makes the picture: a sampler, or what a custom sampler takes (a guider), or a video wrapper's sampler
+GENERATES = re.compile(r"sampler|guider|ksampler|denoise", re.I)
+MODEL_EDGE = re.compile(r"^(model|unet|diffusion_model|transformer)(_?\d+|_(high|low)(_noise)?)?$", re.I)
+
+
 def main_models(g):
-    """Base model files the graph loads (not LoRAs/detectors)."""
-    out = []
-    for n in g.values():
+    """Base model files the graph loads (not LoRAs/detectors): files whose loader leads to a node that makes the picture.
+    A segmenter, motion tracker or detector loaded by a general loader (a checkpoint loader, say) feeds no sampler, so it
+    is left out. A graph with no node recognisable as a sampler keeps every loaded model file."""
+    found = []
+    for nid, n in g.items():
         if "Loader" in n["class_type"] and not re.search(r"Lora|Upscale|Control|Detector|SAM|Vae|VAE|Clip|CLIP", n["class_type"]):
             for k, v in n["inputs"].items():
-                if MODEL_FIELDS.match(k) and isinstance(v, str): out.append(v)
-    return list(dict.fromkeys(out))
+                if MODEL_FIELDS.match(k) and isinstance(v, str): found.append((nid, v))
+    users = {}                  # only along the model itself: a mask or motion data reaching the sampler does not count
+    for nid, n in g.items():
+        for k, v in (n.get("inputs") or {}).items():
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and MODEL_EDGE.match(k):
+                users.setdefault(v[0], []).append(nid)
+
+    def feeds_sampler(start):
+        seen, todo = set(), [start]
+        while todo:
+            x = todo.pop()
+            for u in users.get(x, []):
+                if u in seen:
+                    continue
+                seen.add(u)
+                if GENERATES.search(str(g[u].get("class_type"))):
+                    return True
+                todo.append(u)
+        return False
+
+    if any(GENERATES.search(str(n.get("class_type"))) for n in g.values()):
+        kept = [v for nid, v in found if feeds_sampler(nid)]
+        if kept:
+            found = [(None, v) for v in kept]
+    return list(dict.fromkeys(v for _, v in found))
 
 
 # ----------------------------- the agent -------------------------------------
@@ -1052,8 +1098,10 @@ class Agent:
                  problem_title="THE GRAPH BELOW FAILED when ComfyUI tried to run it. Fix it. ComfyUI said:",
                  profiles=None, model_dirs=(), lora_dirs=(), research=None, history_dirs=(), template_dirs=(),
                  on_download=None, media=None, library=None, start_image=None, community=None, research_wiring=None,
-                 speed_hint=None):
+                 speed_hint=None, may_switch=False):
         self.info, self.goal, self.ask, self.guides = info, goal, ask, guides
+        # the starting graph was rejected by ComfyUI: the builder may replace it with another working example
+        self.may_switch = may_switch
         self.cat = Catalog(info)
         self.notes = lora_notes or {}
         self.media = media                  # "video" / "image" / None (anything)
@@ -1065,6 +1113,8 @@ class Agent:
         self.research_wiring = research_wiring  # base model file -> how it is wired, read online (stored in recipes.json)
         self.start_image = start_image      # name of the user's first-frame picture in ComfyUI's input folder, or None
         self.examples = load_examples(example_dirs, info, library, start_image)
+        for why in getattr(load_examples, "skipped", [])[:8]:
+            log("  [agent] left out your saved workflow %s" % _short(why, 200))
         self.compat = compat or (lambda g: [])
         self.avoid = [a for a in avoid_models if a]
         self.extra = notes
@@ -2082,7 +2132,7 @@ class Agent:
 
     def _examples(self, act, q):
         names = list(self.examples)
-        if act == "load_example" and self.locked:
+        if act == "load_example" and self.locked and not self.may_switch:
             return ("A starting graph for the chosen base model is already loaded (%s). Do NOT load another: change what the request needs "
                     "(prompt text, settings) and add stages with search_nodes + insert_node/add_node." % ", ".join(main_models(self.g.nodes)))
         if act == "list_examples":
@@ -2097,7 +2147,9 @@ class Agent:
             return name + ":\n" + Graph(self.examples[name]).text(self.cat, 5000)
         self.g = Graph(copy.deepcopy(self.examples[name]))
         self.added = set()
-        if not self.locked and act == "load_example" and self._lock_next:
+        if act == "load_example" and self.may_switch:
+            self.locked = set()             # a new start: its own base model is locked from here on
+        if not self.locked and act == "load_example" and (self._lock_next or self.may_switch):
             self.locked = {nid for nid, n in self.g.nodes.items() if "Loader" in n["class_type"] and not SUPPORT_RE.search(n["class_type"])}
         pos, neg = comfy_profile.prompt_nodes(self.g.nodes)
         # the workflow author's own prompt shows the layout this model was made for (sections, labels, closing exclusions)

@@ -4475,7 +4475,7 @@ def main():
         except Exception as e:
             print("  could not check the prompt's tags: %s" % e)
 
-    def build_phase(baseline, problem="", start=None, title=None, notes=""):
+    def build_phase(baseline, problem="", start=None, title=None, notes="", may_switch=False):
         """Build (or repair) a workflow. ComfyUI answers what is installed, then only LM Studio runs.
         Returns True when a workflow was adopted."""
         nonlocal comfy_proc, info, catalog, current_option
@@ -4576,6 +4576,7 @@ def main():
                     agent = comfy_agent.Agent(
                         info, goal, ask_schema, PROMPT_STYLES, catalog if CFG["tune_loras"] else {}, example_dirs=dirs,
                         compat=graph_problems, start_graph=start, problem=problem, avoid_models=tried,
+                        may_switch=may_switch,
                         max_steps=CFG["agent_steps"], log=print,
                         profiles=comfy_profile.Profiles(os.path.join(os.path.dirname(os.path.abspath(__file__)), CFG["profiles_file"])),
                         model_dirs=FILE_DIRS["models"], lora_dirs=FILE_DIRS["loras"], history_dirs=FILE_DIRS["history"],
@@ -4824,9 +4825,22 @@ def main():
                 repairs += 1
                 print("  the built workflow failed to run - sending the error back to the builder (%d/%d)" % (repairs, CFG["repair_tries"]))
                 broken, err_text, last_error = wf, last_error, ""
-                if build_phase(baseline, problem=err_text, start=broken):
-                    made = {"note": "builder repaired a graph that failed to run"}
-                    continue
+                same = lambda a, b: json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+                if build_phase(baseline, problem=err_text, start=copy.deepcopy(broken), may_switch=True,
+                               notes="If this graph cannot be fixed with what is installed (it needs a file that is not "
+                                     "installed, or it does a different job than the request), load_example a different "
+                                     "working example that makes the requested output, and change that for the request."):
+                    if not same(wf, broken):
+                        made = {"note": "builder repaired a graph that failed to run"}
+                        continue
+                    # the builder kept the graph ComfyUI rejected: running it again would fail the same way
+                    print("  the repair kept the workflow ComfyUI rejected - building a different one")
+                    tried.extend(m for m in comfy_agent.main_models(broken) if m not in tried)
+                    if build_phase(baseline, notes="A workflow using %s failed to run here (%s). Build a different one."
+                                   % (", ".join(comfy_agent.main_models(broken)) or "other models", err_text[:300])) \
+                            and not same(wf, broken):
+                        made = {"note": "built a different workflow after the first could not run"}
+                        continue
                 wf = broken
             if not batch:
                 print("No outputs this round - stopping. See errors above."); break
