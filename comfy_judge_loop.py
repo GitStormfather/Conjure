@@ -566,6 +566,11 @@ def strip_unasked_control(prompt, goal):
 def tidy_tags(prompt, goal):
     """Last pass over a tag prompt: no source_/rating_ or girl/boy tags the request did not ask for, each tag once."""
     prompt = strip_unasked_control(prompt, goal)
+    if not comfy_civitai.begs(goal):
+        clean = comfy_civitai.without_begging(prompt)
+        if clean != prompt:
+            print("  removed tags that ask the site's viewers for Buzz or tips (they are about a post, not the picture)")
+            prompt = clean
     terms, dropped = comfy_tags.unasked_gender(comfy_tags.split_prompt(prompt), goal)
     if dropped:
         print("  removed tags the request did not ask for: %s (it does not say the person is female or male)"
@@ -5467,6 +5472,8 @@ def main():
                 print("  ignoring the planned prompt (%s): %s" % (why_not, nxt[:160]))
                 nxt = ""
             active_prompt = keep_protected(nxt, stage_best["prompt"]) if len(nxt) > 5 else stage_best["prompt"]
+            if not comfy_civitai.begs(goal):
+                active_prompt = comfy_civitai.without_begging(active_prompt)
             if SYNTAX.get("name") == "pony":
                 active_prompt = strip_unasked_control(active_prompt, goal)
             if SYNTAX.get("name") in TAG_STYLES:
