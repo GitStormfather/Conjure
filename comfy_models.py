@@ -153,52 +153,43 @@ def _safetensors_keys(path):
     return meta, {k: (v.get("shape") or []) for k, v in h.items() if isinstance(v, dict)}
 
 
-def _gguf_arch(path):
-    """general.architecture from a GGUF header, or ''."""
-    with open(path, "rb") as f:
-        if f.read(4) != b"GGUF":
-            return ""
-        version = struct.unpack("<I", f.read(4))[0]
-        if version < 2:
-            return ""
-        tensors = struct.unpack("<Q", f.read(8))[0]
-        kv = struct.unpack("<Q", f.read(8))[0]
+def gguf_shapes(path, limit=6000):
+    """{tensor name: shape} from a GGUF header (shape in PyTorch's order: GGUF stores it reversed), or None."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF" or struct.unpack("<I", f.read(4))[0] < 2:
+                return None
+            tensors, kv = struct.unpack("<Q", f.read(8))[0], struct.unpack("<Q", f.read(8))[0]
 
-        def rstr():
-            ln = struct.unpack("<Q", f.read(8))[0]
-            return f.read(ln).decode("utf-8", "replace")
-        sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+            def rstr():
+                return f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8", "replace")
+            sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
-        def skip(t):
-            if t in sizes:
-                f.read(sizes[t])
-            elif t == 8:
+            def skip(t):
+                if t in sizes:
+                    f.read(sizes[t])
+                elif t == 8:
+                    rstr()
+                elif t == 9:
+                    et, cnt = struct.unpack("<I", f.read(4))[0], struct.unpack("<Q", f.read(8))[0]
+                    if et in sizes:
+                        f.read(sizes[et] * cnt)
+                    else:
+                        for _ in range(cnt):
+                            skip(et)
+            for _ in range(kv):
                 rstr()
-            elif t == 9:
-                et = struct.unpack("<I", f.read(4))[0]
-                cnt = struct.unpack("<Q", f.read(8))[0]
-                for _ in range(cnt):
-                    skip(et)
-        for _ in range(min(kv, 256)):
-            key = rstr()
-            t = struct.unpack("<I", f.read(4))[0]
-            if key == "general.architecture" and t == 8:
-                return rstr()
-            skip(t)
-        if kv > 256:
-            return ""
-        # no architecture written (many picture-model GGUFs): tell it from the tensor names, as for .safetensors
-        names = []
-        for _ in range(min(tensors, 4000)):
-            names.append(_PREFIX.sub("", rstr()))
-            dims = struct.unpack("<I", f.read(4))[0]
-            f.read(8 * dims + 4 + 8)                # shape, type, offset
-        for arch, pats in ARCH_KEYS:
-            if all(any(re.search(p, k) for k in names) for p in pats):
-                return arch
-        if any(k.startswith(("blk.", "token_embd", "enc.blk.")) for k in names):
-            return "llama"                          # a language (text encoder) model
-    return ""
+                skip(struct.unpack("<I", f.read(4))[0])
+            out = {}
+            for _ in range(min(tensors, limit)):
+                name = rstr()
+                dims = struct.unpack("<I", f.read(4))[0]
+                shape = list(struct.unpack("<%dQ" % dims, f.read(8 * dims)))
+                f.read(4 + 8)                       # type, offset
+                out[name] = shape[::-1]
+            return out
+    except Exception:
+        return None
 
 
 # header key patterns -> architecture (prefixes such as model.diffusion_model. are removed first)
@@ -215,32 +206,50 @@ ARCH_KEYS = [
     ("sdxl", (r"^label_emb\.", r"^input_blocks\.")),
     ("sd15", (r"^input_blocks\.",)),
 ]
-# file-name fallbacks (also used for files that are not installed, e.g. a template's model)
-ARCH_NAMES = [
-    ("minimax_h3", r"minimax.?h3|\bmm.?h3\b|(^|[^a-z])h3[_\-. ]|pika.?h3"),
-    ("wan", r"wan[\d_.\- ]?2|wan.?video|\bwan\b"),
-    ("hunyuan_video", r"hunyuan.?video"),
-    ("ltxv", r"\bltx"),
-    ("chroma", r"chroma"),
-    ("qwen_image", r"qwen.?image"),
-    ("zimage", r"z.?image|(^|[^a-z])zit([^a-z]|$)"),
-    ("flux", r"flux"),
-    ("sdxl", r"sd.?xl|pony|illustrious|noob|animagine"),
-    ("sd15", r"sd.?1[._]?5|v1-5"),
-]
-VIDEO_ARCHES = {"wan", "hunyuan_video", "ltxv", "minimax_h3"}
 _PREFIX = re.compile(r"^(model\.diffusion_model\.|diffusion_model\.|model\.|transformer\.|net\.)")
 
 
-def arch_from_name(name):
-    n = base(name)
-    for arch, pat in ARCH_NAMES:
-        if re.search(pat, n, re.I):
+def arch_from_keys(names):
+    """Architecture of a model from its tensor names (prefixes already removed): a listed pattern, else its layout."""
+    for arch, pats in ARCH_KEYS:
+        if all(any(re.search(p, k) for k in names) for p in pats):
             return arch
-    return ""
+    return layout(names) if len(names) >= 50 else ""
 
 
-def inspect(path):
+def signature(shapes):
+    """What stays the same in every copy of one model (fine-tunes, other precisions, quantizations): how many tensors
+    of each one-dimensional size it has (biases and norms are never packed by quantization). Text."""
+    from collections import Counter
+    c = Counter(int(v[0]) for k, v in shapes.items() if isinstance(v, (list, tuple)) and len(v) == 1
+                and k.endswith((".bias", ".weight")))     # not the scales a quantization adds
+    return ",".join("%dx%d" % (k, c[k]) for k in sorted(c))
+
+
+def layout(names):
+    """A name for the layout of a model no pattern above knows: its top-level module names (block numbers aside), so
+    copies, quantizations and fine-tunes of one model share it. Whether it makes pictures, videos or something else
+    is learned separately (comfy_facts.media)."""
+    import hashlib
+    # its parts and how many numbered blocks each has (a model's depth is part of its layout; quantization scales,
+    # which some copies add, are not counted)
+    parts = {}
+    for k in names:
+        bits = k.split(".")
+        num = bits[1] if len(bits) > 1 and bits[1].isdigit() else None
+        parts.setdefault(re.sub(r"\d+", "#", bits[0]), set()).add(num)
+    top = sorted("%s:%d" % (p, len(n - {None})) for p, n in parts.items())
+    return "layout-" + hashlib.md5(",".join(top).encode()).hexdigest()[:8]
+
+
+def arch_from_name(name):
+    """The architecture read from a file of this name before (kept in model_facts.json), or "" - never guessed from
+    the words in the name."""
+    import comfy_facts
+    return comfy_facts.arch(name)
+
+
+def inspect(path, remember=True):
     """{"arch": str, "has_clip": bool|None, "has_vae": bool|None, "kind": "diffusion"|"text_encoder"|"vae"|"lora"|""}
     from the file's header. Values are None/"" where the header does not say (unreadable files fall back to the name)."""
     if not path or not os.path.isfile(path):
@@ -252,10 +261,17 @@ def inspect(path):
     try:
         low = path.lower()
         if low.endswith(".gguf"):
-            a = _gguf_arch(path)
-            out["arch"] = {"lumina2": "zimage", "hyvid": "hunyuan_video", "sd1": "sd15"}.get(a, a)
-            out["kind"] = "" if not out["arch"] else "diffusion" if out["arch"] not in (
-                "t5", "t5encoder", "llama", "qwen2", "qwen3", "qwen2vl", "qwen3vl", "gemma2", "gemma3", "umt5") else "text_encoder"
+            # the layout of its tensors, as for .safetensors (the header's own architecture string uses other names)
+            names = [_PREFIX.sub("", k) for k in (gguf_shapes(path) or {})]
+            for arch, pats in ARCH_KEYS:
+                if all(any(re.search(p, k) for k in names) for p in pats):
+                    out["arch"], out["kind"] = arch, "diffusion"
+                    break
+            else:
+                if any(k.startswith(("blk.", "token_embd", "enc.blk.")) for k in names):
+                    out["kind"] = "text_encoder"
+                elif len(names) >= 50:
+                    out["arch"] = layout(names)
             out["has_clip"] = out["has_vae"] = False
         elif low.endswith((".safetensors", ".sft")):
             got = _safetensors_keys(path)
@@ -278,9 +294,14 @@ def inspect(path):
                         out["kind"] = "text_encoder"
                     elif any(k.startswith(("decoder.conv_in", "decoder.up", "encoder.conv_in", "decoder.head")) for k in keys):
                         out["kind"] = "vae"
+                    elif len(stripped) >= 50:
+                        out["arch"] = layout(stripped)      # a model of a layout not listed above
     except Exception:
         pass
     _HDR[key] = out
+    if out["arch"] and remember:
+        import comfy_facts
+        comfy_facts.put(path, arch=out["arch"])       # remembered for files of this name that cannot be read later
     return out
 
 
@@ -290,5 +311,4 @@ def arch_of(name, path=None):
     return a or arch_from_name(name)
 
 
-def is_video_arch(arch):
-    return arch in VIDEO_ARCHES
+

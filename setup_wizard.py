@@ -22,7 +22,6 @@ LMSTUDIO_INSTALLER = "https://lmstudio.ai/download/latest/win32/x64"
 LMSTUDIO_PAGE = "https://lmstudio.ai/download"
 FFMPEG_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 TORCH_INDEXES = ["cu130", "cu128", "cu126"]          # newest CUDA build first (RTX 50-series needs 12.8 or newer)
-SUGGESTED_VISION = "qwen3-vl-8b"                    # search words for `lms get` when no vision model is installed
 
 BG, PANEL, CARD, CARD_HI, LINE = "#0b0b0c", "#141416", "#1c1c1f", "#26262a", "#2a2a2e"
 TEXT, MUTED, FAINT, WHITE, GOOD, BAD, WARN = "#ececec", "#a0a0a6", "#6c6c72", "#ffffff", "#3ecf6b", "#ef5350", "#f5b942"
@@ -448,8 +447,9 @@ class Wizard:
         self.get_model = Pill(brow, "Download a vision model for the judge", self.lms_get_model)
         self.get_model.pack(side="left")
         self.model_term = tk.Entry(brow, width=28, bg=CARD_HI, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
-        self.model_term.insert(0, SUGGESTED_VISION)
         self.model_term.pack(side="left", padx=8, ipady=4)
+        tk.Label(brow, text="type the name of any model LM Studio marks as Vision (the eye icon) that fits your "
+                 "graphics card", bg=CARD, fg=FAINT, font=(FONT, 8), wraplength=260, justify="left").pack(side="left")
         Pill(brow, "Refresh the model list", self.lms_refresh_models).pack(side="left", padx=6)
 
         c, row, self.p_st, self.p_detail = self.card(body, "3. Python libraries and ffmpeg",
@@ -773,7 +773,12 @@ class Wizard:
             messagebox.showinfo("LM Studio", "Set up LM Studio first.")
             return
         term = self.model_term.get().strip()
-        if not term or not messagebox.askyesno("LM Studio", "Download the model '%s' with LM Studio (usually 5-10 GB)?" % term):
+        if not term:
+            messagebox.showinfo("LM Studio", "Type the name of a vision model first: in LM Studio's model search, the ones "
+                                "that can see pictures carry the Vision (eye) icon. Pick one that fits your graphics "
+                                "card's memory.")
+            return
+        if not messagebox.askyesno("LM Studio", "Download the model '%s' with LM Studio (usually 5-10 GB)?" % term):
             return
         lms = self.lms
         def work():

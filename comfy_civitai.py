@@ -200,16 +200,11 @@ def lora_info(path, log=print, refresh=False):
         return None
 
 
-# Civitai files the same model family under more than one name (the Qwen Image 2.1 file itself says "Qwen 2", most
-# LoRAs for it say "Qwen 2.1"); a search for one also asks for the others.
-SAME_FAMILY = [("Qwen 2", "Qwen 2.1")]
-
-
 def family(base_model):
-    for group in SAME_FAMILY:
-        if base_model in group:
-            return list(group)
-    return [base_model] if base_model else []
+    """A Civitai base-model name and the other names Civitai uses for the same family, learned from installed LoRAs
+    that fit a model filed under another name (comfy_facts.learn_same)."""
+    import comfy_facts
+    return [base_model] + comfy_facts.same_family(base_model) if base_model else []
 
 
 def popular_families(log=print, max_age_h=24):

@@ -14,7 +14,7 @@ exact error message instead of silently building a broken graph. Fully offline.
 """
 import copy, math, difflib, json, os, random, re, time
 
-import comfy_builder, comfy_models, comfy_profile, comfy_recipes, comfy_templates
+import comfy_builder, comfy_facts, comfy_models, comfy_profile, comfy_recipes, comfy_templates
 
 
 class AgentError(Exception):
@@ -87,15 +87,6 @@ def _pack(meta):
 
 FILE_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|gguf|bin|onnx|sft|pkl)$", re.I)
 MODEL_NAME_FIELDS = re.compile(r"(ckpt_name|lora_name|vae_name|clip_name|control_net_name|model_name|unet_name|gguf_name|style_model_name)$")
-# a node that consumes one of these types needs the matching loader's model files
-PROVIDER_FOR = {"BBOX_DETECTOR": "UltralyticsDetectorProvider", "SEGM_DETECTOR": "UltralyticsDetectorProvider",
-                "SAM_MODEL": "SAMLoader", "CONTROL_NET": "ControlNetLoader", "UPSCALE_MODEL": "UpscaleModelLoader",
-                "CLIP_VISION": "CLIPVisionLoader", "STYLE_MODEL": "StyleModelLoader"}
-FOLDER_OF = {"UltralyticsDetectorProvider": "ultralytics", "SAMLoader": "sams", "ControlNetLoader": "controlnet",
-             "UpscaleModelLoader": "upscale_models", "CLIPLoader": "text_encoders", "VAELoader": "vae",
-             "LoraLoader": "loras", "LoraLoaderModelOnly": "loras", "CheckpointLoaderSimple": "checkpoints",
-             "UNETLoader": "diffusion_models", "UnetLoaderGGUF": "unet", "IPAdapterModelLoader": "ipadapter",
-             "StyleModelLoader": "style_models", "CLIPVisionLoader": "clip_vision"}
 GENERIC_WORDS = {"detail", "detailer", "detector", "detect", "node", "nodes", "model", "models", "loader", "image", "pass", "stage",
                  "using", "with", "the", "and", "for", "add", "make", "need", "from", "that", "this", "into", "your",
                  "inpaint", "segment", "control", "upscale", "sam", "bbox", "ultralytics", "yolo", "each", "auto",
@@ -240,18 +231,27 @@ def sys_isatty():
 
 
 # ----------------------------- the node catalog -----------------------------
-CANONICAL = ("CheckpointLoaderSimple", "UNETLoader", "CLIPLoader", "VAELoader", "LoraLoader", "ControlNetLoader",
-             "UpscaleModelLoader", "CLIPVisionLoader", "StyleModelLoader", "UnetLoaderGGUF", "DualCLIPLoader",
-             "UltralyticsDetectorProvider", "SAMLoader", "IPAdapterModelLoader")
 
 
 class Catalog:
     def __init__(self, info):
         self.info = info
-        # cloud/API nodes need the internet, deprecated ones are being removed: neither is offered
-        cloud = re.compile(r"nano.?banana|gemini|openai|dall.?e|midjourney|runway|kling|luma ?ai|pika|api[ _]?key|comfy ?cloud|stability ?ai api|replicate", re.I)
-        self.nodes = {c: m for c, m in info.items() if not m.get("api_node") and not m.get("deprecated")
-                      and not cloud.search(c + " " + str(m.get("display_name") or "") + " " + str(m.get("description") or ""))}
+        # cloud/API nodes need the internet and an account, deprecated ones are being removed: neither is offered.
+        # ComfyUI marks its own API nodes; a node pack's cloud node shows itself by asking for a key or token
+        cloud = {c for c, m in info.items() if m.get("api_node") or any(
+            re.search(r"api_?key|auth|secret|password|access_?token|^token$", f, re.I) for f in node_inputs(m))}
+        # helpers whose outputs only cloud nodes take (their input bundles) are of no use without them
+        takers = {}
+        for c, m in info.items():
+            for _f, (sp, _r) in node_inputs(m).items():
+                takers.setdefault(spec_type(sp), set()).add(c)
+        for _ in range(3):                    # helpers of helpers (a file bundle fed to another bundle node)
+            for c, m in info.items():
+                outs = [str(t) for t in m.get("output") or []]
+                if c not in cloud and outs and all(takers.get(t, set()) - {c} and takers[t] - {c} <= cloud
+                                                   for t in outs):
+                    cloud.add(c)
+        self.nodes = {c: m for c, m in info.items() if c not in cloud and not m.get("deprecated")}
         self._index = {}
         for c, m in self.nodes.items():
             ins = node_inputs(m)
@@ -365,18 +365,17 @@ class Catalog:
                     groups.setdefault(key, []).append((c, f))
         out = []
         for opts, pairs in groups.items():
-            pairs.sort(key=lambda cf: (cf[0] not in CANONICAL, _pack(self.nodes[cf[0]]) != "core", "Loader" not in cf[0], not cf[1].endswith("_name"), " " in cf[1], len(cf[0]), cf[0]))
+            pairs.sort(key=lambda cf: (_pack(self.nodes[cf[0]]) != "core", "Loader" not in cf[0], not cf[1].endswith("_name"), " " in cf[1], len(cf[0]), cf[0]))
             out.append(dict(field=pairs[0][1], options=list(opts), classes=[c for c, _ in pairs],
                             label="%s.%s" % pairs[0]))
         out.sort(key=lambda g: (_pack(self.nodes[g["classes"][0]]) != "core", -len(g["options"]), g["label"]))
         return out
 
     def missing_models(self):
-        """Canonical loaders whose model folder is empty: stages that need them cannot be built."""
+        """ComfyUI's own loaders whose model folder is empty: stages that need them cannot be built."""
         out = []
-        for c in CANONICAL:
-            m = self.nodes.get(c)
-            if not m: continue
+        for c, m in self.nodes.items():
+            if _pack(m) != "core": continue
             for f, (sp, _) in node_inputs(m).items():
                 o = spec_options(sp)
                 if o is not None and not [x for x in o if isinstance(x, str) and FILE_RE.search(x)] and f.endswith("_name") and "Loader" in c:
@@ -661,18 +660,14 @@ def cost_parts(g):
     return sum(steps), max(mp + wh or [0]), max(frames or [0])
 
 
-_FAST = re.compile(r"lightning|turbo|lcm|hyper|distill|\d+[-_ ]?steps?\b|schnell|rapid", re.I)
-
 def fast_setup(g):
     """What in the graph allows few sampling steps: speed LoRA files and the on/off switches for them."""
     out = set()
     for nid, n in g.items():
         title = str((n.get("_meta") or {}).get("title", ""))
         for k, v in n.get("inputs", {}).items():
-            if isinstance(v, str) and "lora" in k.lower() and _FAST.search(v):
+            if isinstance(v, str) and "lora" in k.lower() and comfy_facts.is_speed_lora(v, ask=False):
                 out.add(("lora", v))
-            if k == "value" and isinstance(v, bool) and _FAST.search(title):
-                out.add((title, v))
     return out
 
 
@@ -803,23 +798,6 @@ def match_sampling(wf):
                 n[x] = wf[first]["inputs"][x]
             changed.append(k)
     return changed
-
-
-_LOADER_HINTS = ((r"upscal|esrgan|ultrasharp|swinir|\b[248]x[-_]|[-_][248]x\b|^[248]x", "UpscaleModelLoader"),
-                 (r"yolo|bbox|segm|detector", "UltralyticsDetectorProvider"),
-                 (r"control[-_ ]?net|controlnet|canny|depth|openpose", "ControlNetLoader"),
-                 (r"\bsam_|sam_vit|^sam", "SAMLoader"),
-                 (r"lora", "LoraLoader"),
-                 (r"\bvae\b|[-_]vae", "VAELoader"))
-
-
-def loader_for_file(name, info):
-    """The installed loader node that would load a model file with this name, guessed from the name, or ''."""
-    base = os.path.basename(str(name).replace("\\", "/")).lower()
-    for pat, cls in _LOADER_HINTS:
-        if re.search(pat, base) and cls in info:
-            return cls
-    return ""
 
 
 def attach_hires(wf, info, scale=None, denoise=0.5, max_pixels=2_400_000):
@@ -1709,6 +1687,37 @@ class Agent:
             out.append((f, [x for x in opts if isinstance(x, str)]))
         return out
 
+    def providers_of(self, typ):
+        """The installed nodes that make a value of this type by loading a model file (read from ComfyUI's node list)."""
+        out = []
+        for c, m in self.info.items():
+            if typ in [str(t) for t in m.get("output") or []] and self.model_files(c):
+                out.append(c)
+        return sorted(out, key=lambda c: (len(node_inputs(self.info.get(c) or {})), c))
+
+    def folder_of(self, cls):
+        """The ComfyUI models folder a loader reads its files from: where the files it lists are on disk, else what was
+        learned or the loaded model says (remembered in model_facts.json). ""."""
+        for _f, opts in self.model_files(cls):
+            for o in opts:
+                hit = self.index.disk(o) if self.index else []
+                if hit:
+                    return hit[0][0]
+        known = comfy_facts.get("node:" + cls).get("folder")
+        if known or not comfy_facts.ASK:
+            return known or ""
+        folders = sorted(comfy_models.FOLDERS)
+        r = comfy_facts.ASK("The ComfyUI node %r (from the node pack %r) loads model files. Which of ComfyUI's model "
+                            "folders does it read them from? Folders: %s. JSON {\"folder\": one of them, or \"\" if "
+                            "you do not know}" % (cls, _pack(self.info.get(cls) or {}), ", ".join(folders)),
+                            {"type": "object", "additionalProperties": False, "required": ["folder"],
+                             "properties": {"folder": {"type": "string", "maxLength": 60}}})
+        f = str((r or {}).get("folder") or "")
+        if f in folders:
+            comfy_facts.put("node:" + cls, folder=f)
+            return f
+        return ""
+
     def dependency_files(self, cls):
         """Model files a node needs: its own file input, else the loader that feeds a required type."""
         own = self.model_files(cls)
@@ -1718,16 +1727,10 @@ class Agent:
         for _, (sp, req) in node_inputs(self.info.get(cls) or {}).items():
             if not req:
                 continue
-            prov = PROVIDER_FOR.get(spec_type(sp))
-            if prov and prov not in providers:
-                providers.append(prov)
-                files.extend(self.model_files(prov))
-        # a detailer/detector that takes some model-like input (not just pictures and numbers) probably needs a detector file
-        plain = {"IMAGE", "MASK", "LATENT", "INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "AUDIO", "VIDEO"}
-        takes_model = any(spec_type(sp) not in plain for sp, req in node_inputs(self.info.get(cls) or {}).values() if req)
-        if not files and takes_model and re.search(r"detail|detect", cls, re.I):
-            providers.append("UltralyticsDetectorProvider")
-            files.extend(self.model_files("UltralyticsDetectorProvider"))
+            for prov in self.providers_of(spec_type(sp))[:1]:
+                if prov not in providers:
+                    providers.append(prov)
+                    files.extend(self.model_files(prov))
         return files, providers
 
     def misplaced(self, cls, named_file, field):
@@ -1744,7 +1747,7 @@ class Agent:
         disk = self.index.disk(named_file)
         if not where and not disk:
             return ""
-        canon = [w for w in where if w[0] in CANONICAL] or where
+        canon = sorted(where, key=lambda w: (_pack(self.info.get(w[0]) or {}) != "core", len(w[0])))
         if canon:
             c, f, o = canon[0]
             kind = {"CheckpointLoaderSimple": "a checkpoint", "UNETLoader": "a diffusion model", "CLIPLoader": "a text encoder",
@@ -1783,18 +1786,19 @@ class Agent:
                 need, key = (self.intent or cls), ("empty", providers[0] if providers else cls)
             elif miss:
                 need, key = self.intent, tuple(sorted(tokens))
-                if not concrete_download({"need": need, "folder_key": FOLDER_OF.get((providers[0] if providers else cls), ""),
+                if not concrete_download({"need": need, "folder_key": self.folder_of(providers[0] if providers else cls),
                                           "installed_all": installed}):
                     return None      # only a guess from the last search words, and not a real file: never block the node
             else:
                 return None
         sub = ""
-        if (providers[:1] or [cls])[0] == "UltralyticsDetectorProvider":   # Impact Pack lists detectors as bbox/... or segm/...
-            sub = next((x.replace("\\", "/").split("/")[0] for x in installed if "/" in x.replace("\\", "/")), "")
+        if installed and all("/" in x.replace("\\", "/") for x in installed):
+            # the loader lists its files by subfolder (e.g. bbox/... and segm/...): a new file goes in one of them
+            sub = installed[0].replace("\\", "/").split("/")[0]
         spec = {"need": need,
                 "why": self.last_thought or (self.problem or "")[:300] or "the builder tried to add a stage that needs it",
                 "node": cls, "installed": installed[:8], "installed_all": installed,
-                "folder_key": FOLDER_OF.get((providers[0] if providers else cls), ""),
+                "folder_key": self.folder_of(providers[0] if providers else cls),
                 "subfolder": sub,
                 "key": key}
         if key in self.denied:
@@ -1975,7 +1979,10 @@ class Agent:
                 return ("%s is already installed%s. Nothing needs downloading: use it (list_models shows its exact name)." % (
                     _short(q, 60), (" as %r for %s.%s" % (where[0][2], where[0][0], where[0][1])) if where else ""))
             if FILE_RE.search(q) and (not cls or cls not in self.info):
-                cls = loader_for_file(q, self.info) or cls     # the builder named the file but not the node that loads it
+                # the builder named the file but not the node that loads it: the loader that lists the installed files
+                # with the closest names (a detector next to detectors, an upscaler next to upscalers)
+                near = [w for _f, ws in self.index.similar(q, 0.5) for w in ws]
+                cls = (near[0][0] if near else "") or cls
             spec = self.download_spec(cls, named_file=q if FILE_RE.search(q) else "", field="model_name" if FILE_RE.search(q) else "")
             if spec is None:
                 return ("Do not ask the user to download %r. That is a node or a description, not a missing model file. "
@@ -2249,7 +2256,10 @@ class Agent:
                     arch = ""
                 if not arch:
                     continue
-                media = "video" if comfy_models.is_video_arch(arch) else "image"
+                # what it makes: from ComfyUI's templates that use it, earlier runs, else the loaded model's knowledge
+                media = comfy_facts.media(name, "Its weights are laid out like a %r model." % arch)
+                if media not in ("image", "video"):
+                    continue                              # not a picture or video generator (3D, sound, detection...)
                 if not self.media or media == self.media:
                     out.append(name)
         return out

@@ -18,7 +18,7 @@ import urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob
 import comfy_nodes, comfy_style
-import comfy_builder, comfy_agent, comfy_civitai, comfy_feedback, comfy_fit, comfy_notify, comfy_hf, comfy_models, comfy_profile, comfy_recipes, comfy_tags, comfy_templates
+import comfy_builder, comfy_agent, comfy_civitai, comfy_facts, comfy_feedback, comfy_fit, comfy_notify, comfy_hf, comfy_models, comfy_profile, comfy_recipes, comfy_tags, comfy_templates
 
 # ================== DEFAULTS - do not edit, your settings go in ==================
 # ================== comfy_judge_settings.py (created on first run) ===============
@@ -157,11 +157,47 @@ def model_names(wf, loras):
     return [v for node in wf.values() for k, v in node.get("inputs", {}).items()
             if re.match(key, k) and isinstance(v, str)]
 
-VIDEO_WORDS = re.compile(r"\b(videos?|(?<!paper )(?<!hair )clips?(?![- ]?art)|animat(e|ed|ion|ions|ing)\b(?! (style|studio|look|character|film still))|movie(?! poster)|footage|"
-                         r"animated gifs?|gif\b|cinemagraph|timelapse|time-lapse|t2v|i2v|text[- ]to[- ]video|"
-                         # "5s", "10 seconds" - but not decades or ages ("1990s", "80s", "her 20s")
-                         r"(?<![\d.])(?!\d*0s\b)\d{1,3}(\.\d+)?[- ]?s\b(?! exposure)|\d+(\.\d+)?[- ]?(secs?|seconds?)\b(?! exposure)|\d+\s*fps|frames? per second)", re.I)
-IMAGE_WORDS = re.compile(r"\b(image|picture|photo(graph)?|still|portrait|wallpaper|poster|illustration|drawing|painting|render)\b", re.I)
+REQUEST_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "request_facts.json")
+REQ = {}          # what the request asks for, read by the LM Studio model once (read_request)
+REQUEST_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["media", "seconds"], "properties": {
+    "media": {"type": "string", "enum": ["video", "image"]},
+    "seconds": {"type": "number", "minimum": 0, "maximum": 600}}}
+
+
+def read_request(goal):
+    """What the request asks for: {"media": "video"|"image", "seconds": clip length or 0}. Read by the LM Studio model
+    from the request's own words (a still from a movie is a picture; "a 6 second clip" is a 6 s video), and kept in
+    request_facts.json, so the same request is read once. Loads the judge model when the request is new."""
+    key = re.sub(r"\s+", " ", goal or "").strip()
+    if not key:
+        return {"media": "image", "seconds": 0}
+    try:
+        known = json.load(open(REQUEST_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        known = {}
+    if key in known:
+        REQ.update(known[key])
+        return REQ
+    if not LMS_LOADED:
+        start_lms()
+    r = ask_schema("REQUEST: %s\n\nJSON:\nmedia = \"video\" if the request asks for moving pictures (a video, clip, "
+                   "animation, footage, a length in seconds), \"image\" if it asks for a still picture - including a "
+                   "still FROM a film or a poster FOR a film;\nseconds = the length of the video the request states, in "
+                   "seconds, or 0 if it states none (an age or a decade is not a length)." % key, REQUEST_SCHEMA)
+    if not r or r.get("media") not in ("video", "image"):
+        print("  could not read whether the request asks for a video or a picture - making a picture "
+              "(set media to \"video\" to force a video)")
+        REQ.update(media="image", seconds=0)
+        return REQ
+    out = {"media": r["media"], "seconds": float(r.get("seconds") or 0)}
+    known[key] = out
+    try:
+        with open(REQUEST_FILE, "w", encoding="utf-8") as fh:
+            json.dump(known, fh, indent=1, ensure_ascii=False)
+    except OSError:
+        pass
+    REQ.update(out)
+    return REQ
 
 
 def requested_seconds(goal):
@@ -171,10 +207,7 @@ def requested_seconds(goal):
             return float(CFG["video_seconds"])
         except (TypeError, ValueError):
             pass
-    m = re.search(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)[- ]?(?:s|secs?|seconds?)\b(?! exposure)", goal or "", re.I)
-    if not m or re.match(r"\d*0s\b", m.group(0)) and not re.search(r"sec", m.group(0), re.I):
-        return None                                        # "1990s", "80s"
-    v = float(m.group(1))
+    v = float((REQ if REQ else read_request(goal)).get("seconds") or 0)
     return v if 0.5 <= v <= 120 else None
 
 
@@ -473,13 +506,7 @@ def requested_media(goal):
     """'video' or 'image': what the request asks for (the media setting can force either)."""
     if CFG.get("media") in ("image", "video"):
         return CFG["media"]
-    g = goal or ""
-    if VIDEO_WORDS.search(g):
-        # "a still image from a movie" / "a poster for a film" is an image
-        if IMAGE_WORDS.search(g) and not re.search(r"\b(video|clip|animat\w*|footage|gif|t2v|i2v|seconds?|fps)\b", g, re.I):
-            return "image"
-        return "video"
-    return "image"
+    return (REQ if REQ else read_request(goal)).get("media") or "image"
 
 
 def detect_style(wf, example=""):
@@ -588,18 +615,6 @@ Reply with JSON {{"tags": {{"<phrase>": ["tag", ...]}}, "stress": ["tag", ...]}}
 _TAG_CACHE = {}
 
 
-def tidy_tags(prompt, goal):
-    """Last pass over a tag prompt: no girl/boy tags the request did not ask for, each tag once."""
-    terms, dropped = comfy_tags.unasked_gender(comfy_tags.split_prompt(prompt), goal)
-    if dropped:
-        print("  removed tags the request did not ask for: %s (it does not say the person is female or male)"
-              % ", ".join(dropped))
-    terms, clash = comfy_tags.resolve_conflicts(terms, goal)
-    if clash:
-        print("  removed tags that contradict the others or the request: %s" % ", ".join(clash))
-    return comfy_tags.join_prompt(terms)
-
-
 def tagify(prompt, goal, missing=()):
     """For tag-trained models: every term of the prompt becomes a tag Danbooru really has ('bending at the waist' ->
     'bent over'), the terms the model's prompts always start with stay first, and the tags of anything the judge still
@@ -642,7 +657,7 @@ def tagify(prompt, goal, missing=()):
                 # a phrase the request never said (added while revising): its tags must say that phrase's words
                 tags = [x for x in tags if comfy_tags.fits_phrase(b, x, u)]
             tags = [x for x in tags if not comfy_tags.negates(x, u)]      # "clock face" must not become "faceless"
-            _TAG_CACHE[u] = tags + [x for x in comfy_tags.pose_tags(b, u, tags) if x not in tags]
+            _TAG_CACHE[u] = tags
         # a stressed tag must be about what the request or the judge said: 'finger in mouth' missing must not bring in
         # 'fingerless gloves' or 'fingernails'
         have = {comfy_tags.norm(t) for t, w in out if t}
@@ -673,9 +688,6 @@ def tagify(prompt, goal, missing=()):
         else:
             new.append((shown, 1.2))
         notes.append("more weight on %s" % shown)
-    new, dropped = comfy_tags.resolve_conflicts(new, goal)
-    if dropped:
-        notes.append("dropped %s (contradicts what the request asks)" % ", ".join(dropped))
     # the terms the model's own prompts start with stay first, in their order
     lead = [comfy_tags.norm(x) for x in SYNTAX.get("lead") or []]
     new.sort(key=lambda tw: lead.index(comfy_tags.norm(tw[0])) if comfy_tags.norm(tw[0]) in lead else len(lead))
@@ -686,7 +698,7 @@ def tagify(prompt, goal, missing=()):
         print("  tags: " + "; ".join(notes))
     return result
 
-JUDGE_INSTRUCTIONS = """You are a strict art director checking whether an AI image matches what the user asked for.
+JUDGE_INSTRUCTIONS = """You are a fair art director checking whether an AI image matches what the user asked for.
 USER REQUEST (score against this and nothing else): {goal}
 PROMPT THAT GENERATED THIS IMAGE: {used}
 NEGATIVE PROMPT USED: {negative}
@@ -695,6 +707,9 @@ lens, lighting words, extra actions) are NOT requirements. Never list them in mi
 Return JSON with:
 score: integer 0-10, 10 = every requested element present and correct. If missing or wrong is not empty, score must be 7 or lower.
 missing: requested elements that are absent
+Judge only what is visible: an element the viewpoint or the frame cannot show (a pose below the frame) is not missing
+unless something visible contradicts it. A requested look or style is about the medium (drawn, painted, photographed,
+3D-modelled): shading, gloss, lighting and detail inside a drawing do not make it another style.
 wrong: requested elements that are present but incorrect. If the request says something is entirely inside, hidden, or past a boundary, it is wrong when the end of that part is still visible. Touching the boundary is not the same as being inside.
 artifacts: true only if there are rendering defects (mangled anatomy, noise, mush, heavy blur)
 reason: one or two plain sentences for the user saying why you gave this score: what matches the request well and what cost points
@@ -766,7 +781,7 @@ Do NOT list personal taste, or a simplification that still reads as a finished, 
 Severity: major = obvious at a glance and ruins the picture (a detached or extra limb, a face torn apart, a shown body that is wrongly built, or the frame itself is not a picture); moderate = clearly noticeable when you look (an empty flat setting, soft or smeared subject lines, a muddled object); minor = only on close inspection.
 If picture is none, list one defect whose where is "full frame" and whose what says there is no picture, severity major. Do not also invent body parts that are not there.
 If a check above is true, defects must include that problem. An empty defects list is allowed only when picture is present and all three checks are false.
-Return JSON: picture, empty_setting, subject_unsharp, body_incomplete, and defects (each with what, where, and severity)."""
+Return JSON: picture, empty_setting, subject_unsharp, body_incomplete, and defects (each with what, where, severity, and whole_frame: true only when the flaw is the whole frame itself - no picture, a blank or failed render - not one part of it)."""
 
 DEFECT_SCHEMA = {"type": "object", "properties": {
     "picture": {"type": "string", "enum": ["none", "partial", "present"]},
@@ -775,12 +790,11 @@ DEFECT_SCHEMA = {"type": "object", "properties": {
     "body_incomplete": {"type": "boolean"},
     "defects": {"type": "array", "items": {"type": "object", "properties": {
     "what": {"type": "string"}, "where": {"type": "string"},
-    "severity": {"type": "string", "enum": ["major", "moderate", "minor"]}},
-    "required": ["what", "where", "severity"]}}},
+    "severity": {"type": "string", "enum": ["major", "moderate", "minor"]},
+    "whole_frame": {"type": "boolean"}},
+    "required": ["what", "where", "severity", "whole_frame"]}}},
     "required": ["picture", "empty_setting", "subject_unsharp", "body_incomplete", "defects"]}
 PENALTY = {"major": 4.0, "moderate": 1.5, "minor": 0.0}   # minor ones are listed for the builder but never lower the score
-# a major defect of the whole frame ("entire image", "full frame") means there is no picture, not one flaw off a 10
-_WHOLE_FRAME = re.compile(r"\b(entire|whole|full)\b.{0,24}\b(image|frame|picture|canvas)\b|\bno picture\b|\bno subject\b|\bfailed render\b|\bblank\b|\bempty frame\b", re.I)
 
 VERIFY_INSTRUCTIONS = """Look at this picture and answer one question about it.
 QUESTION: Is the following a real mistake in the picture? "{what}" (location: {where})
@@ -999,7 +1013,8 @@ def check_start_vram():
     return v
 
 def vram_gate(baseline, label, slack=None, fatal=True):
-    """Refuse to proceed until free VRAM is back near the starting value."""
+    """Do not go on until free VRAM is back near the starting value: wait as long as it takes (fatal=False: give up
+    after 120 s and return False, for callers with another way to free it)."""
     v = free_vram_mb()
     if v is None:
         sys.exit("[gate] %s: nvidia-smi stopped responding - cannot verify VRAM." % label)
@@ -1010,9 +1025,52 @@ def vram_gate(baseline, label, slack=None, fatal=True):
         nv = free_vram_mb(); v = nv if nv is not None else 0
     if v < need:
         if not fatal: return False
-        sys.exit("[gate] %s: %d MB free after 120s, need %d. Something still holds VRAM." % (label, v, need))
+        # something else is using the graphics card (another program, a model loaded in LM Studio, a ComfyUI that
+        # is still closing): wait for it to be freed instead of ending the run. The Stop button still works.
+        held = vram_holders()
+        print("  [gate] %s: %d MB free, need %d. Something else is using the graphics card%s - waiting for it to "
+              "be freed (Stop ends the run)." % (label, v, need, (": " + held) if held else ""), flush=True)
+        try:
+            comfy_notify.engine_notify("Conjure: waiting for graphics memory",
+                                       "%d MB free, %d MB needed. Close what is using the graphics card%s."
+                                       % (v, need, (" (" + held + ")") if held else ""))
+        except Exception:
+            pass
+        last = time.time()
+        while v < need:
+            time.sleep(5)
+            nv = free_vram_mb(); v = nv if nv is not None else 0
+            if time.time() - last >= 300:
+                last = time.time()
+                print("  [gate] still waiting: %d MB free, need %d%s" % (
+                    v, need, ("; in use by " + vram_holders()) if vram_holders() else ""), flush=True)
     print("  [gate] %s ok (%d MB free)" % (label, v))
     return True
+
+
+def vram_holders():
+    """Plain words for what holds graphics memory, as far as it can be seen: LM Studio models this run did not ask
+    for, and the processes nvidia-smi lists (Windows often hides their sizes)."""
+    out = []
+    try:
+        ok, text = run_lms(["ps"])
+        lines = [l.split() for l in text.splitlines() if l.strip()]
+        head = next((i for i, l in enumerate(lines) if l[0] == "IDENTIFIER"), None)
+        if ok and head is not None:
+            names = [l[1] for l in lines[head + 1:] if len(l) > 2]
+            if names:
+                out.append("LM Studio has %s loaded" % ", ".join(names))
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-compute-apps=process_name", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=10)
+        procs = sorted({os.path.basename(l.strip()) for l in r.stdout.splitlines() if l.strip()})
+        if procs:
+            out.append("programs on the graphics card: " + ", ".join(procs[:6]))
+    except Exception:
+        pass
+    return "; ".join(out)
 
 # ----------------------------- ComfyUI phase --------------------------------
 def launch_target():
@@ -1610,17 +1668,6 @@ def transcribe(samples):
     text = " ".join(x.text.strip() for x in segments).strip()
     return text, info.language
 
-# AudioSet tags that the tagger often uses for a different sound with the same texture
-SOUND_LOOKALIKES = [
-    ({"Rain", "Rain on surface", "Raindrop", "Frying (food)", "Sizzle", "Crackle", "Crack", "Rustle", "Patter"},
-     "Rain / Rain on surface / Raindrop / Patter / Frying / Sizzle / Crack / Crackle / Rustle are also what a crackling fire usually gets"),
-    ({"Wind", "Wind noise (microphone)", "Rustling leaves", "White noise", "Pink noise", "Waterfall", "Stream", "Ocean", "Waves, surf", "Static", "Hiss"},
-     "Wind / White noise / Pink noise / Waterfall / Stream / Ocean / Waves are often mixed up with one another and with HEAVY RAIN (all a broad hissing or rushing sound)"),
-    ({"Applause", "Clapping"}, "Applause can also be heavy rain or a crackling fire"),
-    ({"Vehicle", "Engine", "Idling", "Rumble", "Boat, Water vehicle"},
-     "Vehicle / Engine / Rumble / Boat can be any low steady drone (surf, wind, a deep roar)"),
-]
-
 def sound_texture(a):
     """(short sharp clicks per second, number of steady tone lines above 150 Hz), measured from the waveform itself.
     Crackling fire, rain, footsteps give several clicks a second and no steady tones; music or a hum gives steady tones."""
@@ -1693,12 +1740,11 @@ def audio_report(path):
                          "misread, so do not call music present on this label alone" % music)
     except Exception:
         pass
-    names = {l for l, _ in tags}
-    alike = [why for labels, why in SOUND_LOOKALIKES if names & labels]
-    if alike:
-        lines.append("labels this tagger often gives to a similar-sounding real sound (judge them against the request, "
-                     "not by name; if the request asks for a sound named in the same group, a label from that group means "
-                     "the requested sound IS present - this tagger cannot tell them apart): " + "; ".join(alike))
+    if tags:
+        lines.append("these labels come from an automatic sound tagger that often names a different sound with the same "
+                     "texture (a hiss, a crackle, a drone, a patter): judge them against the request by what they sound "
+                     "like, not by name - if the request asks for a sound that sounds like a recognised label, and the "
+                     "measured texture fits it, the requested sound IS present")
     text, language = transcribe(a)
     lines.append('speech transcript (%s): "%s"' % (language, text[:1500]) if text else "no speech detected")
     return "\n".join(lines)
@@ -1911,13 +1957,6 @@ def inspect_once(media, goal, think=False):
 
 def verify_defect(media, d):
     """True if a second, focused look confirms the claimed defect (unverifiable claims count as not confirmed)."""
-    if _DETACHED.search(d.get("what", "")):
-        try:
-            really_separate = _yes(media, "Look at %s. Is that part detached and floating with nothing attaching it to the subject? Answer yes only if it is really separate. Answer no if it connects to an arm, sleeve, or body." % (d.get("where") or "the claimed part"))
-            if not really_separate:
-                return False
-        except Exception:
-            return False
     pictures, _ = media
     content = [{"type": "text", "text": VERIFY_INSTRUCTIONS.format(what=d["what"], where=d["where"] or "anywhere")}]
     for b64 in pictures:
@@ -1957,9 +1996,10 @@ def _yes(media, question):
     return json.loads(msg.get("content") or "{}").get("answer") == "yes"
 
 
-_SURFACE = re.compile(r"^(skin|fur|surface|shading|highlights?|flesh|colou?r|tone|smooth|texture)$", re.I)
-_DETACHED = re.compile(r"detach|float|disconnect|not attached|separate from|not connected", re.I)
-STRUCT_SCHEMA = {"type": "object", "properties": {"structures": {"type": "array", "items": {"type": "string"}}}, "required": ["structures"]}
+STRUCT_SCHEMA = {"type": "object", "properties": {"structures": {"type": "array", "items": {
+    "type": "object", "properties": {"name": {"type": "string"}, "kind": {"type": "string", "enum": [
+        "a part or structure", "only shading, colour or surface texture"]}}, "required": ["name", "kind"]}}},
+    "required": ["structures"]}
 
 
 def body_is_featureless(media):
@@ -1967,7 +2007,7 @@ def body_is_featureless(media):
     pictures, _ = media
     question = ("Look at the largest area of uncovered skin or fur. Name only structures you can actually see there. "
                 "Shading, highlights, and a smooth surface do not count. If you cannot name any, return an empty list. "
-                "Return JSON: structures.")
+                "Return JSON: structures, each with its name and kind.")
     content = [{"type": "text", "text": question}]
     for b64 in pictures:
         mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
@@ -1977,7 +2017,7 @@ def body_is_featureless(media):
                "messages": [{"role": "user", "content": content}]}
     msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"], payload, timeout=180)["choices"][0]["message"]
     names = json.loads(msg.get("content") or "{}").get("structures") or []
-    return not [n for n in names if not _SURFACE.match(str(n).strip())]
+    return not [n for n in names if isinstance(n, dict) and n.get("kind") == "a part or structure"]
 
 
 def ask_quality_checks(media):
@@ -1991,41 +2031,91 @@ def ask_quality_checks(media):
     return found
 
 
-def drop_false_detached(media, defects):
-    """A 'detached' claim only counts if a look at that spot, which does not repeat the claim, says it is really separate."""
+BOX_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["box"], "properties": {
+    "box": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4}}}
+
+
+def zoom_on(path, media, d):
+    """A close-up (base64 JPEG) of the part a defect claim is about, cut from the full-size picture: the judge sees
+    pictures shrunk to judge_max_side, where a small part (a hand, a face far away) is a few pixels and looks merged
+    or missing. None if the judge cannot say where it is."""
+    from PIL import Image
+    import io
+    pictures, _ = media
+    content = [{"type": "text", "text": "Give the bounding box of this part of the picture: %s (%s). Return JSON box "
+                                        "[x0, y0, x1, y1] in 0-1000 coordinates of the picture's width and height."
+                                        % (d["where"], d["what"][:80])}]
+    for b64 in pictures:
+        mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
+        content.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}})
+    payload = {"model": JUDGE_ID, "temperature": 0, "max_tokens": 60, "reasoning_effort": "none",
+               "response_format": {"type": "json_schema", "json_schema": {"name": "box", "strict": True, "schema": BOX_SCHEMA}},
+               "messages": [{"role": "user", "content": content}]}
+    msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"], payload, timeout=180)["choices"][0]["message"]
+    x0, y0, x1, y1 = [max(0, min(1000, int(v))) for v in json.loads(msg.get("content") or "{}").get("box") or [0, 0, 0, 0]]
+    if x1 - x0 < 10 or y1 - y0 < 10 or (x1 - x0) * (y1 - y0) > 700000:
+        return None                       # no box, or nearly the whole picture (a close-up would show nothing new)
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        W, H = im.size
+        mx, my = (x1 - x0) * 0.25, (y1 - y0) * 0.25      # some of the surroundings, so connections can be seen
+        crop = im.crop((int(max(0, x0 - mx) * W / 1000), int(max(0, y0 - my) * H / 1000),
+                        int(min(1000, x1 + mx) * W / 1000), int(min(1000, y1 + my) * H / 1000)))
+    s = CFG["judge_max_side"] / float(max(crop.size))
+    crop = crop.resize((max(1, int(crop.width * s)), max(1, int(crop.height * s))))
+    buf = io.BytesIO(); crop.save(buf, "JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def drop_unseen(media, defects, path=None):
+    """A claim that costs points (major or moderate) only counts if a close-up of that spot, cut from the full-size
+    picture, still looks wrong. Asked without repeating the claim (a leading question gets a yes). Whole-frame and
+    minor claims, video frames, and claims the judge cannot place are kept."""
+    if not path or media[1]:
+        return defects
     kept = []
     for d in defects:
-        if _DETACHED.search(d.get("what", "")):
+        if d["severity"] in ("major", "moderate") and not d.get("whole_frame") and d.get("where"):
             try:
-                separate = _yes(media, "Look at %s. Is that part detached and floating with nothing attaching it to the subject? Answer yes only if it is really separate. Answer no if it connects to an arm, sleeve, or body." % (d.get("where") or "the claimed part"))
+                close = zoom_on(path, media, d)
+                fine = close is not None and _yes(([close], False),
+                    "This is an enlarged close-up of part of a picture. Does it look correct and natural for the "
+                    "picture's style? A part that goes behind something or out of the close-up is hidden, not broken. "
+                    "Answer yes if it looks right, no if something is clearly wrong.")
             except Exception:
-                separate = False
-            if not separate:
+                fine = False
+            if fine:
+                print("    a close-up of %s looks fine - not counted: %s" % (d["where"][:40], d["what"][:100]))
                 continue
         kept.append(d)
     return kept
 
 
+SAME_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["answer"], "properties": {
+    "answer": {"type": "string", "enum": ["yes", "no"]}}}
+
+
 def apply_quality_checks(defects, answers):
-    """A yes from a focused check is a defect even if the main pass missed it."""
-    blob = " ".join("%s %s" % (d.get("what", ""), d.get("where", "")) for d in defects).lower()
-    markers = {
-        "empty_setting": ("empty setting", "no scene", "flat field", "blank background"),
-        "subject_unsharp": ("soft", "smear", "unsharp", "blur", "fuzzy"),
-        "body_incomplete": ("featureless", "incomplete", "missing structure", "wrongly built"),
-    }
+    """A yes from a focused check is a defect even if the main pass missed it (the loaded model says whether one of the
+    listed defects already is that problem)."""
     for key, sev, where, what, _q in CHECK_QUESTIONS:
         if not answers.get(key):
             continue
-        if any(w in blob for w in markers[key]):
-            continue
-        defects.append({"what": what, "where": where, "severity": sev})
+        if defects:
+            r = ask_schema("DEFECTS ALREADY LISTED:\n%s\n\nDoes one of them already describe this problem: \"%s\" (%s)? "
+                           "JSON {\"answer\": \"yes\" or \"no\"}" % (
+                               "\n".join("- %s (%s)" % (d.get("what", ""), d.get("where", "")) for d in defects), what, where),
+                           SAME_SCHEMA)
+            if (r or {}).get("answer") == "yes":
+                continue
+        defects.append({"what": what, "where": where, "severity": sev, "whole_frame": False})
     return defects
 
 
 def quality_from(defects, picture="present"):
     """10 minus part-level defects. A picture that failed entirely is 0, not 10 minus one flaw."""
-    whole = any(d["severity"] == "major" and _WHOLE_FRAME.search("%s %s" % (d.get("what", ""), d.get("where", ""))) for d in defects)
+    # a major defect of the whole frame means there is no picture, not one flaw off a 10
+    whole = any(d["severity"] == "major" and d.get("whole_frame") for d in defects)
     if picture == "none" or whole:
         return 0.0
     score = max(0.0, 10.0 - sum(PENALTY[d["severity"]] for d in defects))
@@ -2034,7 +2124,7 @@ def quality_from(defects, picture="present"):
     return score
 
 
-def inspect_quality(media, goal):
+def inspect_quality(media, goal, path=None):
     """(quality 0-10, [defects]) from counted defects, or None if the inspection failed. Never raises."""
     for think in (False,):          # forced-JSON only: in tests, thinking mode invented defects in images that were fine, and took 15-60 s each
         try:
@@ -2049,14 +2139,15 @@ def inspect_quality(media, goal):
             defects = []
             for d in items or []:
                 if isinstance(d, dict) and str(d.get("what", "")).strip() and d.get("severity") in PENALTY:
-                    defects.append({"what": str(d["what"]).strip()[:140], "where": str(d.get("where", "")).strip()[:60], "severity": d["severity"]})
+                    defects.append({"what": str(d["what"]).strip()[:140], "where": str(d.get("where", "")).strip()[:60],
+                                    "severity": d["severity"], "whole_frame": d.get("whole_frame") is True})
             defects = defects[:12]
             answers = ask_quality_checks(media)
             # the body check alone said yes for fur and smooth skin that were fine: it counts only when the main look agrees
             if isinstance(raw, dict) and raw.get("body_incomplete") is not True:
                 answers["body_incomplete"] = False
             defects = apply_quality_checks(defects, answers)
-            defects = drop_false_detached(media, defects)
+            defects = drop_unseen(media, defects, path)
             # a claim only counts if a second look at that spot confirms it; the rest stays listed as minor
             if CFG["verify_defects"]:
                 for d in defects:
@@ -2066,92 +2157,51 @@ def inspect_quality(media, goal):
                 # a major defect caps the whole score, so it needs a second look; one that is not confirmed still
                 # costs points as a moderate one (a real defect the second look missed is not waved through)
                 for d in defects:
-                    if d["severity"] == "major" and not _WHOLE_FRAME.search("%s %s" % (d["what"], d["where"])) \
+                    if d["severity"] == "major" and not d.get("whole_frame") \
                             and not verify_defect(media, d):
                         d["severity"] = "moderate"; d["unconfirmed"] = True
             return quality_from(defects, picture), defects
     return None
 
 
-_MOVE_REQ = re.compile(r"\b(pan|pans|panning|tilt|tilts|tilting)\b[^,.;]{0,25}?\b(left|right|up|down|upward|downward)\b", re.I)
-# about the camera move itself: "static" alone is not enough ("static/noise background" is a picture complaint)
-# (the bare word 'camera' is not enough: "she walks away from the camera" is about the subject, not the move)
-_MOVE_ITEM = re.compile(r"\b(pan|pans|panning|tilt\w*|zoom\w*|dolly\w*|push(es|ing)?[- ]?in|pull(s|ing)?[- ]?(back|out))\b|"
-                        r"\bcamera (move\w*|motion|position|work)\b|\b(fixed|static|still|locked)[- ](off )?camera\b|"
-                        r"\bcamera (is|stays|remains) (static|still|fixed|locked)\b|"
-                        r"\bstatic (shot|camera|view|framing|composition)\b|\bno (clear )?camera (movement|motion)\b", re.I)
-# a requested move towards / away from the scene, and the words for each direction
-_ZOOM_REQ = {"in": re.compile(r"\b(push(es|ing)?[- ]?in|zoom(s|ing)? in|dolly(ing)? in|track(s|ing)? in|mov(e|es|ing) (in|closer))\b", re.I),
-             "out": re.compile(r"\b(pull(s|ing)?[- ]?(back|out)|zoom(s|ing)? out|dolly(ing)? out|track(s|ing)? out)\b", re.I)}
+CAMERA_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["request_camera", "drop"], "properties": {
+    "request_camera": {"type": "string", "maxLength": 120},
+    "drop": {"type": "array", "maxItems": 20, "items": {"type": "object", "additionalProperties": False,
+             "required": ["item", "why"], "properties": {"item": {"type": "integer"}, "why": {"type": "string", "enum": [
+                 "about camera work the request does not ask for", "denies a camera move the measurement shows"]}}}}}}
 
 
-_CAM_REQ = re.compile(r"\b(track\w*|orbit\w*|handheld|aerial|drone|crane|steadicam|follow\w* shot|static shot|locked[- ]off|"
-                      r"close[- ]?up|wide shot|camera (moves|follows|circles|rises|stays|is|remains)|fpv)\b", re.I)
-_CAM_ITEM = re.compile(r"\b(tracking|handheld|follow(ing)? shot|forward[- ]facing follow|camera angle|framing changes?)\b", re.I)
-
-
-def drop_unrequested_moves(v, goal):
-    """A request that says nothing about the camera allows any camera work: complaints about the camera move (often
-    taken from the generating prompt's own wording) are not about the request. Returns the removed items."""
-    if _MOVE_ITEM.search(goal or "") or _CAM_REQ.search(goal or "") or any(p.search(goal or "") for p in _ZOOM_REQ.values()):
+def drop_camera_complaints(v, goal, motion):
+    """The judge's complaints about the camera that do not count: camera work a request that says nothing about the
+    camera did not ask for (often taken from the generating prompt's own wording), and denials of a requested move
+    that the measurement shows was made (the judge sees separate frames and often calls a measured pan 'static').
+    Read by the loaded LM Studio model. Returns [(item, why)] removed from v."""
+    items = [(k, i, str(x)) for k in ("missing", "wrong") for i, x in enumerate(v.get(k) or [])]
+    if not items:
         return []
-    removed = []
-    for key in ("missing", "wrong"):
-        keep = []
-        for item in v.get(key) or []:
-            (removed if (_MOVE_ITEM.search(str(item)) or _CAM_ITEM.search(str(item))) else keep).append(item)
-        v[key] = keep
-    return removed
-
-
-def drop_measured_moves(v, goal, motion):
-    """The judge sees separate frames and often calls a measured pan 'static'. When the measurement shows the camera
-    move the user asked for, complaints about that move are removed. Returns the removed items."""
-    if not motion:
+    r = ask_schema(("REQUEST: %s\nMEASURED CAMERA MOVEMENT (from the frames themselves): %s\nTHE JUDGE'S COMPLAINTS "
+                    "(numbered):\n%s\n\nJSON:\nrequest_camera = what the request's own words ask of the camera (a move, "
+                    "a shot type, an angle), or \"not stated\";\ndrop = the complaints that are ONLY about the camera "
+                    "and that do not count: \"about camera work the request does not ask for\" (only when request_camera "
+                    "is not stated: then any camera work is fine), or \"denies a camera move the measurement shows\" "
+                    "(the request asks for that move and the measurement shows it, in the same direction). A complaint "
+                    "about the subject, the scene, the sound or the timing is never dropped. [] if none.")
+                   % (goal, motion or "not measured", "\n".join("%d. %s" % (n, t) for n, (_k, _i, t) in enumerate(items))),
+                   CAMERA_SCHEMA)
+    gone = {}
+    for d in (r or {}).get("drop") or []:
+        n = d.get("item") if isinstance(d, dict) else None
+        if isinstance(n, int) and 0 <= n < len(items):
+            if d.get("why", "").startswith("denies") and not motion:
+                continue                                 # nothing was measured: nothing to set against the judge
+            gone[n] = d.get("why", "")
+    if not gone:
         return []
-    done = set()
-    for verb, way in _MOVE_REQ.findall(goal or ""):
-        kind = "pans" if verb.lower().startswith("pan") else "tilts"
-        way = way.lower().replace("ward", "")
-        if re.search(r"\b%s %s\b" % (kind, way), motion):
-            done.add((kind[:-1], way))
-    for way, pat in _ZOOM_REQ.items():
-        if pat.search(goal or "") and re.search(r"\bmoves %s / zooms %s\b" % (way, way), motion):
-            done.add(("zoom", way))
-    if not done:
-        return []
-    other = {"left": "right", "right": "left", "up": "down", "down": "up"}
-
-    def opposite(s, kind, w):
-        if kind == "zoom":      # says it moves the other way without also naming the requested way
-            return bool(_ZOOM_REQ["out" if w == "in" else "in"].search(s)) and not _ZOOM_REQ[w].search(s)
-        return other[w] in s and w not in s
-    kinds_done = {k for k, _ in done}
-    generic = re.compile(r"\bstatic (shot|camera|view|framing|composition)\b|\bno (clear )?camera (movement|motion)\b|"
-                         r"\bcamera (is|stays|remains) (static|still|fixed|locked)\b|\b(fixed|static|still|locked)[- ](off )?camera\b|"
-                         r"\bcamera (move\w*|motion|position|work)\b", re.I)
-
-    def kinds(s):
-        out = set()
-        if re.search(r"\bpan(s|ning|ned)?\b", s): out.add("pan")
-        if re.search(r"\btilt\w*", s): out.add("tilt")
-        if re.search(r"\bzoom\w*|\bdolly\w*|\bpush(es|ing)?[- ]?in\b|\bpull(s|ing)?[- ]?(back|out)\b", s): out.add("zoom")
-        return out
-    removed = []
-    for key in ("missing", "wrong"):
-        keep = []
-        for item in v.get(key) or []:
-            s = str(item).lower()
-            k = kinds(s)
-            # only complaints that deny the REQUESTED move: an extra pan or tilt nobody asked for is a real fault
-            about_move = (bool(k) and k <= kinds_done) or (not k and bool(generic.search(s)))
-            wrong_way = any(opposite(s, kk, w) for kk, w in done)
-            if about_move and not wrong_way:
-                removed.append(item)
-            else:
-                keep.append(item)
-        v[key] = keep
-    return removed
+    out = [(items[n][2], why) for n, why in sorted(gone.items())]
+    for k in ("missing", "wrong"):
+        v[k] = [x for i, x in enumerate(v.get(k) or [])
+                if not any(items[n][0] == k and items[n][1] == i for n in gone)]
+    return out
 
 
 def user_corrections(results):
@@ -2217,8 +2267,11 @@ def check_items(media, items):
     pictures, is_video = media
     listing = "\n".join("%d. %s" % (i, t) for i, t in enumerate(items))
     text = ("Check this %s against each statement below, one at a time. For each, first write in a few words what the "
-            "%s actually shows for it, then answer: yes only if it clearly and fully shows it, partly if only some of "
-            "it, no if not. Do not give the benefit of the doubt: if you would have to guess, the answer is not yes.\n%s\n"
+            "%s actually shows for it, then answer: yes if it shows it, partly if only some of it, no if it shows "
+            "something else instead. Judge only what is visible: a part the viewpoint or the frame cannot show (a pose "
+            "below the frame, a side turned away) is partly when nothing visible contradicts it, never no. A look or "
+            "style is about the medium (drawn, painted, photographed, 3D-modelled): shading, gloss, lighting and detail "
+            "inside a drawing do not make it another style.\n%s\n"
             "JSON {\"checks\": [{\"item\": n, \"seen\": \"...\", \"answer\": \"yes|partly|no\"}]}" % (
                 "video (frames in order)" if is_video else "picture", "video" if is_video else "picture", listing))
     content = [{"type": "text", "text": text}]
@@ -2237,9 +2290,44 @@ def check_items(media, items):
     return out
 
 
+SEEN_ANSWER_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["answer"], "properties": {
+    "answer": {"type": "string", "enum": ["yes", "partly", "no"]}}}
+
+
+OVERRULE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["overruled"], "properties": {
+    "overruled": {"type": "array", "maxItems": 20, "items": {"type": "integer"}}}}
+
+
+def overruled_by_checks(v, confirmed):
+    """The whole-picture verdict lists complaints in one quick pass; the per-part check looked at each part on its
+    own, more than once. A complaint about a part that the per-part check confirmed is there is dropped, and when no
+    complaint is left, the score the complaints held down (7 or lower) goes back up to 8.5."""
+    complaints = [("missing", x) for x in v.get("missing") or []] + [("wrong", x) for x in v.get("wrong") or []]
+    if not complaints or not confirmed:
+        return
+    r = ask_schema("These parts of a picture request were each checked closely and found present and correct:\n%s\n\n"
+                   "Complaints from a quicker look at the same picture:\n%s\n\nList the numbers of the complaints that "
+                   "are only about one of the checked parts (the same requirement, in any wording). A complaint that "
+                   "is also about anything else is not listed. JSON {\"overruled\": [numbers]}" % (
+                       "\n".join("- " + c["item"] for c in confirmed),
+                       "\n".join("%d. %s: %s" % (i, k, x) for i, (k, x) in enumerate(complaints))), OVERRULE_SCHEMA) or {}
+    drop = {i for i in r.get("overruled") or [] if isinstance(i, int) and 0 <= i < len(complaints)}
+    if not drop:
+        return
+    for i in sorted(drop):
+        print("    the per-part check found this present - not counted: %s" % str(complaints[i][1])[:120])
+    v["missing"] = [x for i, (k, x) in enumerate(complaints) if k == "missing" and i not in drop]
+    v["wrong"] = [x for i, (k, x) in enumerate(complaints) if k == "wrong" and i not in drop]
+    if not v["missing"] and not v["wrong"] and v["score"] <= 7:
+        v["score"] = 8.5
+        if v.get("match_score") is not None:
+            v["match_score"] = 8.5
+
+
 def check_request(media, goal, v):
     """Check each part of the request on its own and lower the score for what is missing: the overall score alone
-    lets a picture through that shows most of the request. A "yes" gets a second, closer look."""
+    lets a picture through that shows most of the request. Every answer gets a second opinion (does what the judge said
+    it saw meet the item?), and a third look when the two differ, so a judge that errs either way is corrected."""
     items = request_checklist(goal)
     if not items:
         return
@@ -2249,13 +2337,28 @@ def check_request(media, goal, v):
         print("    could not check the request item by item: %s" % e)
         return
     final = []
+    ask = ("Look closely at the %s. Is this true of it: %%s\nJudge only what is visible: if the viewpoint or the "
+           "frame cannot show it and nothing visible contradicts it, answer yes. A style is about the medium (drawn, "
+           "painted, photographed, 3D-modelled), not shading, gloss or detail." % ("video" if media[1] else "picture"))
     for item, answer, seen in answers:
         first = answer
-        if answer == "yes" and not _yes(media, "Look closely at the %s. Is this true of it: %s"
-                                        % ("video" if media[1] else "picture", item)):
-            answer = "partly"                         # the closer look did not confirm it
+        # a second opinion on every part, whichever way the first one went (one look errs both ways): does what the
+        # judge itself said it saw meet the item? Seeing and deciding apart: a judge can describe "a view looking
+        # down" and still answer no to "seen from above". When the two differ, another look at the picture decides.
+        try:
+            second = (ask_schema(
+                "One part of a picture request: %s\nWhat the picture shows for it, as described by someone who looked: "
+                "%s\nDoes what is described meet that part? Judge the meaning, not the wording: a more specific kind "
+                "of the same thing, or the same thing in other words, meets it. yes, partly (only some of it) or no. "
+                "JSON {\"answer\": \"yes|partly|no\"}" % (item, seen), SEEN_ANSWER_SCHEMA) or {}).get("answer") if seen else None
+            if second in ("yes", "partly", "no") and second != first:
+                third = _yes(media, ask % item)
+                answer = "yes" if third else (first if first != "yes" else second)
+        except Exception:
+            pass
         final.append({"item": item, "answer": answer, "seen": seen, "first": first})
     v["checklist"] = final
+    overruled_by_checks(v, [c for c in final if c["answer"] == "yes"])
     misses = [c for c in final if c["answer"] != "yes"]
     if not misses:
         return
@@ -2316,12 +2419,8 @@ def judge_image(path, goal, used, negative=""):
         try:
             v = parse_verdict(judge_once(media, goal, used, negative, think, audio), bool(audio))
             if v is not None:
-                gone = drop_measured_moves(v, goal, motion)
-                if gone:
-                    print("    measured camera move matches the request - dropped: %s" % "; ".join(map(str, gone))[:200])
-                free = drop_unrequested_moves(v, goal) if media[1] else []
-                if free:
-                    print("    the request does not ask for a camera move - dropped: %s" % "; ".join(map(str, free))[:200])
+                for item, why in (drop_camera_complaints(v, goal, motion) if media[1] else []):
+                    print("    dropped (%s): %s" % (why, item[:160]))
                 request_misses = [w for w in list(v.get("missing") or []) + list(v.get("wrong") or [])
                                   if not str(w).startswith("defect (")]
                 if request_misses:
@@ -2330,7 +2429,7 @@ def judge_image(path, goal, used, negative=""):
                     check_request(media, goal, v)
                 if audio: v["audio_analysis"] = audio
                 if CFG["inspect_quality"]:
-                    q = inspect_quality(media, goal)
+                    q = inspect_quality(media, goal, path)
                     if q is not None:
                         quality, defects = q
                         v["match_score"], v["quality_score"], v["defects"] = v["score"], quality, defects
@@ -2399,23 +2498,20 @@ def occlusion_rewrite(goal, missed):
     return (goal.rstrip(".") + ". " + sentence)[:500], avoid[:80]
 
 
-# a miss that is about something being inside, behind or covered: the only kind the camera rewrite can help
-OCCLUSION = re.compile(r"\b(inside|hidden|hide|hides|behind|covered|cover(s|ing)?|beneath|underneath|under|into|tucked|buried|"
-                       r"submerged|enclosed|obscured|occlu\w*|past the|through)\b", re.I)
-
-
-# "into the dark", "through the trees", "behind the camera": direction or open space, not one thing hiding another
-_OPEN_SPACE = re.compile(r"\b(into|through|under|beneath|behind|past)\s+(the\s+)?(dark\w*|sky|air|night|distance|clouds?|"
-                         r"light|sun\w*|horizon|frame|camera|wind|trees|forest|fog|mist|water|sea|ocean|smoke|crowd)\b", re.I)
-# camera moves, sound and timing are measured or judged elsewhere; a camera-angle rewrite cannot fix them
-_NOT_RELATION = re.compile(r"\b(camera|pan(s|ning)?|tilt\w*|zoom\w*|dolly|tracking|sound|audio|music|voice|speech|"
-                           r"crackl\w*|second|duration|loop)\b", re.I)
+OCCLUSION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["answer"], "properties": {
+    "answer": {"type": "string", "enum": ["yes", "no"]}}}
 
 
 def is_occlusion_miss(goal, missed):
-    items = [str(m) for m in missed if not _NOT_RELATION.search(str(m))]
-    hit = lambda t: bool(OCCLUSION.search(_OPEN_SPACE.sub(" ", t or "")))
-    return any(hit(m) for m in items) and hit(goal)
+    """True when what keeps failing is the request's own 'one thing inside, behind or covered by another' (the only
+    kind of miss a new camera angle can help with). Read by the loaded LM Studio model."""
+    r = ask_schema(("REQUEST: %s\nSTILL WRONG IN THE PICTURES: %s\n\nDoes the REQUEST ask for one thing to be inside, "
+                    "behind, under or covered by another (so that part of it must be hidden from view), AND is what is "
+                    "still wrong exactly that part showing when it should be hidden, or not reaching inside? Directions "
+                    "and open space (\"into the night\", \"through the trees\"), camera moves, sound and timing are not "
+                    "this. JSON {\"answer\": \"yes\" or \"no\"}") % (goal, "; ".join(str(m) for m in missed)[:600]),
+                   OCCLUSION_SCHEMA)
+    return (r or {}).get("answer") == "yes"
 
 
 def _fill_defaults(obj, schema):
@@ -2435,6 +2531,10 @@ def _fill_defaults(obj, schema):
                 return None
             out[k] = copy.deepcopy(empty[props[k]["type"]])
     return out
+
+
+def _facts_search(query):
+    return web_search(query) if CFG["research_syntax"] != "never" else []
 
 
 def ask_schema(text, schema):
@@ -2513,23 +2613,20 @@ def page_text(url):
     raw = re.sub(r"(?is)<(script|style|nav|header|footer|svg)\b.*?</\1>", " ", raw)
     return " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw)).split())[:3500]
 
-FAMILY_NAMES = {"sdxl": "Stable Diffusion XL (SDXL)", "sd15": "Stable Diffusion 1.5", "sd3": "Stable Diffusion 3",
-                "flux": "FLUX.1", "chroma": "Chroma (Flux-based)", "qwen_image": "Qwen-Image", "zimage": "Z-Image Turbo",
-                "wan": "Wan 2.x video", "ltxv": "LTX-Video", "hunyuan_video": "HunyuanVideo", "minimax_h3": "MiniMax H3 video"}
-
-
 def model_family(models):
-    """Readable family of the first model file, read from its header (else its name), or ""."""
+    """The model family of the first model file, as model sites name it: what Civitai files it under, else what was
+    learned before, else the loaded LM Studio model's answer from the file's header layout and a web search
+    (comfy_facts.family). "" when nothing tells."""
     for m in models:
-        try:
-            path = comfy_profile.find_file(m, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
-            arch = comfy_models.arch_of(m, path)
-        except Exception:
-            arch = comfy_models.arch_from_name(m)
-        if arch == "flux" and comfy_models.arch_from_name(m) == "chroma":
-            arch = "chroma"                     # a Chroma file's header can read as plain Flux; its name is more exact
+        bm = (civitai_entry(m) or {}).get("base_model") if CFG["research_syntax"] != "never" else ""
+        if bm:
+            return bm
+        path = comfy_profile.find_file(m, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
+        arch = comfy_models.arch_of(m, path)
         if arch:
-            return FAMILY_NAMES.get(arch, arch)
+            f = comfy_facts.family(m, "" if arch.startswith("layout-") else arch)
+            if f:
+                return f
     return ""
 
 
@@ -2583,10 +2680,6 @@ def research_guide(models, family=""):
     if not answer or answer.get("applies") is not True or not str(answer.get("guide", "")).strip():
         return None
     guide = str(answer["guide"]).strip()[:2400]
-    other = wrong_family(guide, family)
-    if other:
-        print("  the guide found is about a %s model, but this file is %s - not used" % (other, family))
-        return None
     return {"guide": guide, "documented": answer.get("documents_prompting") is not False,
             "sources": [u for u in answer.get("sources", []) if u in found or u == "comfyui notes"]}
 
@@ -2641,36 +2734,38 @@ def research_wiring(model):
 
 
 def speed_loras(base_file, info):
-    """Installed speed LoRAs (Lightning / Turbo / Hyper / LCM ...) made for this base model: [(file, steps or None)],
-    best match first. Matched by the model family in both file names, then checked against the model's tensor shapes."""
+    """Installed speed LoRAs (made so the model needs few sampling steps) made for this base model: [(file, steps or
+    None)], those whose layers surely fit first. The layers are checked from both files' headers; whether a LoRA is a
+    speed adapter made for this exact model is answered once by the loaded LM Studio model (comfy_facts.speed_for)."""
     names = []
     for node in ("LoraLoaderModelOnly", "LoraLoader"):
         for n in comfy_builder.options_of(info, node, "lora_name"):
             if n not in names:
                 names.append(n)
-    bt = comfy_profile.family_tokens(base_file)
+    base_path = comfy_profile.find_file(base_file, FILE_DIRS["models"])
     scored = []
     for n in names:
-        if not comfy_templates.SPEED_LORA.search(comfy_models.base(n)):
-            continue
-        lt = comfy_profile.family_tokens(n)
-        s = comfy_profile.same_family(bt, lt)
-        # the LoRA's name up to its speed word says which model it is for: all of that must match the base model
-        # (Qwen-Image-Edit-2511-Lightning is for qwen image edit 2511, not for qwen image 2.1)
-        own = next((i for i, t in enumerate(lt) if comfy_templates.SPEED_LORA.search(t)), len(lt))
-        if s < 2 or s < own:
-            continue
+        lp = comfy_profile.find_file(n, FILE_DIRS["loras"])
         try:
-            fit = comfy_profile.lora_fit(comfy_profile.find_file(base_file, FILE_DIRS["models"]),
-                                         comfy_profile.find_file(n, FILE_DIRS["loras"]))[0]
+            fit = comfy_profile.lora_fit(base_path, lp)[0]
         except Exception:
             fit = "unknown"
         if fit not in ("ok", "unknown"):
             continue
-        m = re.search(r"(\d+)[-_ ]?steps?", n, re.I)
-        scored.append((-s, fit != "ok", n, int(m.group(1)) if m else None))
+        evidence = ""
+        if lp and CFG["research_syntax"] != "never":
+            ci = comfy_civitai.lora_info(lp, print) or {}
+            evidence = "ITS CIVITAI PAGE: %s" % json.dumps({k: ci[k] for k in ("name", "base_model", "about", "tags")
+                                                            if ci.get(k)}, ensure_ascii=False)[:800] if ci else ""
+            facts = comfy_profile.lora_facts(lp) if lp else []
+            if facts:
+                evidence += "\nITS METADATA: %s" % "; ".join(map(str, facts))[:600]
+        s_ = comfy_facts.speed_for(n, base_file, evidence)
+        if not s_ or not s_["speed"] or not s_["for_this_model"]:
+            continue
+        scored.append((fit != "ok", n, s_["steps"] or None))
     scored.sort()
-    return [(n, st) for _, _, n, st in scored]
+    return [(n, st) for _, n, st in scored]
 
 
 def speed_hint(base_file, info):
@@ -2721,7 +2816,7 @@ def lora_hint(base_file, info):
         bad = {}
     rows = []
     for name in installed_loras(info):
-        if name in bad or comfy_templates.SPEED_LORA.search(comfy_models.base(name)):
+        if name in bad or comfy_facts.is_speed_lora(name, ask=False):
             continue                                  # speed LoRAs are covered by the speed note
         if CFG["lora_choices"] and name not in CFG["lora_choices"]:
             continue
@@ -2833,6 +2928,7 @@ def model_makes(base, search=True):
     if d is None:
         return ""
     known = _styles()
+    comfy_facts.put(k, edits=bool(d.get("edits")))
     known[k] = {"makes": d["makes"], "edits": d.get("edits", False), "skip": [prompts[i] for i in d["not_picture"]], "at": time.time(),
                 "from": "Civitai prompts" if prompts else "web search"}
     try:
@@ -2862,6 +2958,24 @@ def unfit_for_request(goal, models):
     except Exception as e:
         print("  could not check which models fit the request: %s" % e)
         return {}
+
+
+def next_prompts(plan, stage_best, goal, nn, check=True):
+    """(prompt, negative) for the next round from the judge's plan, built on the best result of this workflow, and
+    (check=True, while the judge is loaded) checked against the request."""
+    nxt = str(plan.get("prompt") or "").strip()
+    why_not = off_topic(nxt, goal, stage_best["prompt"]) if len(nxt) > 5 else ""
+    if why_not:
+        print("  ignoring the planned prompt (%s): %s" % (why_not, nxt[:160]))
+        nxt = ""
+    prompt = keep_protected(nxt, stage_best["prompt"]) if len(nxt) > 5 else stage_best["prompt"]
+    negative = edit_negative(stage_best["negative"], _terms(plan.get("negative_add")),
+                             _terms(plan.get("negative_remove")), goal) if nn else stage_best["negative"]
+    if check and (prompt != stage_best["prompt"] or (nn and negative != stage_best["negative"])):
+        prompt, reviewed = review_prompts(goal, prompt, negative if nn else "", bool(nn))
+        if nn:
+            negative = reviewed
+    return prompt, negative
 
 
 def review_prompts(goal, positive, negative="", has_negative=True):
@@ -2898,26 +3012,18 @@ def review_prompts(goal, positive, negative="", has_negative=True):
 
 
 def family_from_file(base, video=False):
-    """The model-site family name (as Civitai names it) of a base model file, read from its architecture, or "".
-    Families on the same architecture are told apart by the words in the file name, then by video or picture."""
+    """The model-site family name (as Civitai names it) of a base model file Civitai does not list itself: learned
+    before, else the loaded LM Studio model's choice among Civitai's family names from the file's header layout and a
+    web search. ""."""
     path = comfy_profile.find_file(base, FILE_DIRS["models"]) if base and FILE_DIRS["models"] else None
     arch = comfy_models.arch_of(base, path) if base else ""
     if not arch:
         return ""
     try:
-        fams = [f for f in comfy_hf.families(CFG.get("hf_bases"))
-                if comfy_models.arch_from_name(f) == arch or any(comfy_models.arch_from_name(b) == arch
-                                                                for b in comfy_hf.bases_for(f))]
+        choices = list(comfy_hf.families(CFG.get("hf_bases")))
     except Exception:
-        return ""
-    name = re.sub(r"[^a-z0-9]", "", os.path.basename(base.replace("\\", "/")).lower())
-
-    def score(f):
-        # family words found anywhere in the file name ("pony" in prefectponyxl), one-letter words aside
-        fw = set(re.findall(r"[a-z0-9]+", f.lower()))
-        kind = ("video" in fw) - ("image" in fw) if video else ("image" in fw) - ("video" in fw)
-        return (sum(1 for w in fw if (len(w) > 1 or w.isdigit()) and w in name), kind)
-    return max(fams, key=score) if fams else ""
+        choices = []
+    return comfy_facts.family(base, "" if arch.startswith("layout-") else arch, choices)
 
 
 def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
@@ -2977,12 +3083,10 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
         # the model in use keeps failing: other families may simply be better at it (another architecture, another
         # text encoder) - a different model needs a new workflow, which the run builds around the one you download
         kind = "video" if is_video_workflow(wf) else ("edit" if CFG.get("start_image") else "image")
-        # a family built on the same architecture as the model in use (same text encoder, same limits) is not different
-        path = comfy_profile.find_file(base, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
-        mine = comfy_models.arch_of(base, path) or comfy_models.arch_from_name(bm)
+        # a family built on the same architecture as the model in use (same text encoder, same limits) is not
+        # different: the model choosing below is told so
         options = {f: about for f, about in comfy_hf.families(CFG.get("hf_bases")).items()
-                   if f not in comfy_civitai.family(bm) and not (mine and any(
-                       comfy_models.arch_from_name(x) == mine for x in [f] + comfy_hf.bases_for(f)))}
+                   if f not in comfy_civitai.family(bm)}
         listing = "\n".join("- %s%s" % (f, (" (e.g. " + about[:260] + ")") if about else "") for f, about in options.items())
         need = {"video": "make videos", "edit": "EDIT a given picture"}.get(kind, "make still pictures")
         fam = ask_schema("A %s generator using the %s model family keeps failing this request: %s\nWhat the judge says is "
@@ -2991,7 +3095,9 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
                          "from what you know of each family and from its models' descriptions (for example how well "
                          "it follows long, exact descriptions, poses, counts and text, and which styles it covers). "
                          "Choose at most 2, best first, only ones clearly better for this; none if the current family "
-                         "is as good or you do not know.\nFAMILIES:\n%s\n"
+                         "is as good or you do not know. A family that is the same model as the one in use under "
+                         "another name, or built on the same base model, is not different: never choose it."
+                         "\nFAMILIES:\n%s\n"
                          "JSON {\"families\": [{\"name\": \"...\", \"why\": \"...\"}]}"
                          % (kind, bm, goal, "; ".join(complaints)[:500] or "(scores are low)", need, listing),
                          FAMILY_SCHEMA)
@@ -3301,11 +3407,14 @@ def propose_next(goal, history, best, wf, info, picks, task):
     # a model already tried in this run that never reached the run's best is not proposed again
     failed = {m for m, pm in per_model.items() if pm["best"] < best["score"]}
     archs = {m: comfy_models.arch_of(m, comfy_profile.find_file(m, FILE_DIRS["models"])) for m in installed[:60]}
-    fitting = [m for m, a in archs.items() if a and comfy_models.is_video_arch(a) == video and m not in failed]
+    # what each makes: from ComfyUI's templates that use it, earlier runs, else the loaded model's knowledge
+    made = {m: comfy_facts.media(m, "Its weights are laid out like a %r model." % a) if a else None
+            for m, a in archs.items()}
+    fitting = [m for m, a in archs.items() if a and made[m] == ("video" if video else "image") and m not in failed]
     unfit = unfit_for_request(goal, fitting)        # whose pictures cannot look like what the request asks for
     for m in installed[:60]:
         arch = archs[m]
-        if arch and comfy_models.is_video_arch(arch) != video:
+        if made[m] != ("video" if video else "image"):
             continue                                  # a video model cannot make this picture (and the reverse)
         if m in unfit or m in failed:
             continue                                  # it cannot make what is asked, or it already did worse here
@@ -3390,26 +3499,6 @@ def propose_next(goal, history, best, wf, info, picks, task):
 
 
 # how guides name each family; used to catch a guide written for a same-named model of another architecture
-FAMILY_WORDS = {"Stable Diffusion 1.5": r"\bSD ?1\.5\b|stable diffusion 1\.5|\bSD15\b",
-                "Stable Diffusion XL (SDXL)": r"\bSDXL\b|stable diffusion xl|\bpony\b|illustrious",
-                "FLUX.1": r"\bflux\b", "Chroma (Flux-based)": r"\bchroma\b", "Qwen-Image": r"qwen.?image",
-                "Z-Image Turbo": r"z.?image", "Wan 2.x video": r"\bwan ?2|\bwan\b", "LTX-Video": r"\bltx",
-                "HunyuanVideo": r"hunyuan", "MiniMax H3 video": r"minimax|\bH3\b", "Stable Diffusion 3": r"\bSD ?3\b|stable diffusion 3"}
-
-
-def wrong_family(guide, family):
-    """The other family a guide says the model is, when it names another family and never its own; else ""."""
-    if not family or family not in FAMILY_WORDS:
-        return ""
-    if re.search(FAMILY_WORDS[family], guide, re.I):
-        return ""
-    if family in ("Chroma (Flux-based)", "FLUX.1") and re.search(r"\bflux\b|\bchroma\b", guide, re.I):
-        return ""                                             # Chroma is built from Flux: guides name either
-    for other, pat in FAMILY_WORDS.items():
-        if other != family and re.search(pat, guide, re.I):
-            return other
-    return ""
-
 COMMUNITY_NOTE = ("\nHOW PEOPLE WHO USE THIS MODEL PROMPT IT (from the most-liked images made with this exact model file): %s "
                   "The EXAMPLE PROMPTS are theirs: copy their FORMAT (order, tags or sentences, quality tags), never their subject.")
 
@@ -3443,6 +3532,7 @@ def apply_community(wf):
     if prof["style"] in ("tags", "sentences") and SYNTAX.get("name") != prof["style"]:
         SYNTAX.update(name=prof["style"], guide=PROMPT_STYLES[prof["style"]] + COMMUNITY_NOTE % prof["notes"])
     SYNTAX["lead"] = [str(x) for x in prof.get("positive_required") or []]
+    comfy_tags.LEAD[:] = SYNTAX["lead"]
     SYNTAX["booru"] = booru_share(x["prompt"] for x in (entry or {}).get("prompts") or []) >= BOORU_SHARE
     print("  prompt format from %s" % prof["sources"][0])
     return True
@@ -4076,6 +4166,15 @@ def fitting_loras(wf, catalog):
             continue                    # made this model's pictures clearly worse before
         if "ok" in verdicts or all(v == "unknown" for v in verdicts):
             out[name] = dict(about, **lora_about(name))     # with what its Civitai page says it is for
+        for b, v in zip(bases, verdicts):
+            if v == "ok" and CFG["research_syntax"] != "never":
+                # its layers fit this model: the family names Civitai gives the two are names of one family
+                try:
+                    lp = comfy_profile.find_file(name, FILE_DIRS["loras"])
+                    comfy_facts.learn_same((civitai_entry(b) or {}).get("base_model"),
+                                           ((comfy_civitai.lora_info(lp, print) or {}) if lp else {}).get("base_model"))
+                except Exception:
+                    pass
     return out
 
 
@@ -4372,6 +4471,7 @@ def start_run_log(path):
 
 # ----------------------------- main loop -------------------------------------
 def main():
+    comfy_facts.ASK, comfy_facts.SEARCH = ask_schema, _facts_search      # what model files are, when nothing else tells
     ap = argparse.ArgumentParser(description="Conjure: plain words in, a judged picture or video out (ComfyUI + LM Studio, all local)")
     ap.add_argument("--check", action="store_true", help="verify setup only")
     ap.add_argument("--prompt", help="the prompt to satisfy (required unless --check)")
@@ -4451,7 +4551,9 @@ def main():
         ap.error('--prompt "..." is required unless --check')
     if CFG["start_image"] and CFG.get("media") not in ("image", "video"):
         # a picture plus "make it move / a 5 second clip" is a video; anything else changes the picture
-        CFG["media"] = "video" if VIDEO_WORDS.search(goal or "") else "image"
+        CFG["media"] = read_request(goal)["media"]
+    if goal and not a.check:
+        read_request(goal)          # video or picture, clip length: read once by the judge model and remembered
     build_mode = CFG["workflow_mode"] == "build"
     if a.build_only and not build_mode:
         ap.error("--build-only needs workflow_mode \"build\"")
@@ -4538,6 +4640,7 @@ def main():
         style = detect_style(wf, ex_text)
         SYNTAX.update(name=style, guide=CFG["prompt_guide"] or PROMPT_STYLES[style], example=ex_text or "(none)",
                       lead=[], booru=is_booru(wf, ex_text))
+        comfy_tags.LEAD[:] = []
         if example and style != "keep" and not CFG["prompt_guide"]:
             SYNTAX["guide"] += " Keep the layout of the EXAMPLE PROMPT (its sections, labels and closing exclusions)."
         if CFG.get("start_image") and start_loaders(wf):
@@ -4832,12 +4935,10 @@ def main():
                     made = dict(made, built_with=last_built["option"], build_reason=last_built["why"])
                     relation_stuck = 0
                     stuck_relation = ""
-            if SYNTAX.get("booru"):
-                active_prompt = tidy_tags(active_prompt, goal)
             if nn and active_negative:
                 active_negative, gone = comfy_tags.tidy_negative(active_negative, goal)
                 if gone:
-                    print("  removed from the negative prompt (it fights the request): %s" % ", ".join(gone))
+                    print("  shortened the negative prompt (repeated terms, or a list that ran on): %s" % ", ".join(gone))
             print("\n=== ROUND %d/%d | prompt: %s" % (rnd, CFG["max_rounds"], active_prompt))
             if nn: print("    negative: %s" % (active_negative or "(empty)"))
             # ---- Phase A: ComfyUI only ----
@@ -5083,7 +5184,7 @@ def main():
                         cur_model, faster[0][1], min(times), faster[0][0])})
                     made = {"note": "switched to a faster proven model"}
                     continue
-            speed_used = [n for n in used_loras(wf).values() if n and comfy_templates.SPEED_LORA.search(comfy_models.base(n))]
+            speed_used = [n for n in used_loras(wf).values() if n and comfy_facts.is_speed_lora(n, ask=False)]
             qualities = [c["quality_score"] for c in scored if isinstance(c.get("quality_score"), (int, float))]
             if (speed_used and qualities and CFG["turbo_min_quality"] and max(qualities) < CFG["turbo_min_quality"]
                     and not done and build_mode and CFG["builder"] == "agent" and rnd < CFG["max_rounds"] and turbo_drops < 2):
@@ -5414,6 +5515,8 @@ def main():
                 # only what is MISSING gets more weight: a "wrong" item (an unwanted hand) must never be stressed
                 absent = [w for w in rnd_best.get("missing") or [] if not str(w).startswith("defect (")]
                 plan["prompt"] = tagify(base_prompt, goal, absent)
+            if plan is not None and not done and rnd < CFG["max_rounds"]:
+                plan["_next"] = next_prompts(plan, stage_best, goal, nn)     # the judge is still loaded here
             stop_lms(baseline, idle)
             if done:
                 print("\nPASS: score %.1f >= %s" % (best["score"], CFG["pass_threshold"]))
@@ -5426,21 +5529,9 @@ def main():
                 made = {"note": "no plan; best setup rerun with new seeds"}
                 continue
             print("  judge's diagnosis: %s" % plan.get("diagnosis"))
-            nxt = str(plan.get("prompt") or "").strip()
-            why_not = off_topic(nxt, goal, stage_best["prompt"]) if len(nxt) > 5 else ""
-            if why_not:
-                print("  ignoring the planned prompt (%s): %s" % (why_not, nxt[:160]))
-                nxt = ""
-            active_prompt = keep_protected(nxt, stage_best["prompt"]) if len(nxt) > 5 else stage_best["prompt"]
-            if SYNTAX.get("booru"):
-                active_prompt = tidy_tags(active_prompt, goal)
+            active_prompt, planned_negative = plan.get("_next") or next_prompts(plan, stage_best, goal, nn, check=False)
             if nn:
-                active_negative = edit_negative(stage_best["negative"], _terms(plan.get("negative_add")),
-                                                _terms(plan.get("negative_remove")), goal)
-            if active_prompt != stage_best["prompt"] or (nn and active_negative != stage_best["negative"]):
-                # the judge is still loaded: check the new wording against the request
-                active_prompt, reviewed = review_prompts(goal, active_prompt, active_negative if nn else "", bool(nn))
-                if nn: active_negative = reviewed
+                active_negative = planned_negative
             applied = []
             if CFG["tune_settings"]:
                 applied = apply_changes(wf, plan.get("changes"), info)

@@ -223,10 +223,11 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `video_player.py` | plays videos inside the window (picture with PyAV, sound with Windows' own player) |
 | `comfy_nodes.py` | custom node packs from the Comfy Registry: search with its review status, Python requirement checks, install / switch off through ComfyUI-Manager |
 | `comfy_style.py` | asks the loaded LM Studio model what each model's pictures look like (from its most-liked Civitai prompts or a web search), which models cannot make what a request asks for, and which prompt terms work against the request |
+| `comfy_facts.py` | what it has learned about model files and families: read from the files themselves, ComfyUI's example workflows and earlier runs, else asked of the LM Studio model with a web search (kept in `model_facts.json`; what each request asks for is kept in `request_facts.json`) |
 | `comfy_hf.py` | Hugging Face search, and the security-scan check every download goes through |
 | `comfy_fit.py` | whether a model runs well on this computer (graphics memory, format, disk space) |
 | `comfy_notify.py` | Windows notifications when a run needs you |
-| `comfy_tags.py` | turns plain words into real Danbooru tags for anime models |
+| `comfy_tags.py` | turns plain words into real Danbooru tags, for models whose own prompts are mostly Danbooru tags |
 | `comfy_feedback.py` | your corrections of the judge's scores |
 | `comfy_recipes.py` | the workflows it learned to work (kept in `recipes.json`, which is yours and not shared) |
 | `tk_editing.py` | the usual text-box shortcuts (Ctrl+Backspace, Ctrl+Z, Ctrl+A ...) |

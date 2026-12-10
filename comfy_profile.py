@@ -674,11 +674,16 @@ _HDR = {}
 
 
 def read_header(path):
-    """({metadata}, {tensor: shape}) from a .safetensors file without loading it, or None."""
-    if not path or not path.lower().endswith((".safetensors", ".sft")) or not os.path.isfile(path):
+    """({metadata}, {tensor: shape}) from a .safetensors or .gguf file without loading it, or None."""
+    if not path or not path.lower().endswith((".safetensors", ".sft", ".gguf")) or not os.path.isfile(path):
         return None
     key = (path, os.path.getmtime(path))
     if key in _HDR:
+        return _HDR[key]
+    if path.lower().endswith(".gguf"):
+        import comfy_models
+        shapes = comfy_models.gguf_shapes(path)
+        _HDR[key] = ({}, {comfy_models._PREFIX.sub("", k): v for k, v in shapes.items()}) if shapes else None
         return _HDR[key]
     try:
         with open(path, "rb") as f:
@@ -706,8 +711,16 @@ _DOWN = re.compile(r"^(.*?)\.(?:lora_down|lora_A(?:\.[\w-]+)?|down)\.weight$")
 _UP = re.compile(r"^(.*?)\.(?:lora_up|lora_B(?:\.[\w-]+)?|up)\.weight$")
 
 
+def _norm_layer(name):
+    """A layer name in one spelling for LoRA and base files: 'lora_unet_double_blocks_0_img_attn_qkv' and
+    'diffusion_model.double_blocks.0.img_attn.qkv' both become 'double_blocks_0_img_attn_qkv'."""
+    n = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return re.sub(r"^((lora_unet|lora_te\d?|lora_transformer|base_model_model|diffusion_model|model|transformer|unet)_)+",
+                  "", n)
+
+
 def _lora_layers(shapes):
-    """[(out, in)] for every layer a LoRA modifies: its down matrix is [rank, in], its up matrix is [out, rank]."""
+    """{layer name: (out, in)} for every layer a LoRA modifies: its down matrix is [rank, in], its up is [out, rank]."""
     down, up = {}, {}
     for k, s in shapes.items():
         if len(s) < 2:
@@ -719,59 +732,90 @@ def _lora_layers(shapes):
         m = _UP.match(k)
         if m:
             up[m.group(1)] = s
-    return [(up[k][0], down[k][1]) for k in down if k in up]
+    return {_norm_layer(k): (up[k][0], down[k][1]) for k in down if k in up}
 
 
 def _base_layers(shapes):
-    return {(s[0], s[1]) for k, s in shapes.items() if k.endswith(".weight") and len(s) >= 2 and min(s[0], s[1]) >= 64}
+    return {_norm_layer(k[:-len(".weight")]): (s[0], s[1]) for k, s in shapes.items()
+            if k.endswith(".weight") and len(s) >= 2}
+
+
+def _norm_layer(name):
+    """A layer name in one spelling for LoRA and base files: 'lora_unet_double_blocks_0_img_attn_qkv' and
+    'diffusion_model.double_blocks.0.img_attn.qkv' both become 'double_blocks_0_img_attn_qkv'."""
+    n = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return re.sub(r"^((lora_unet|lora_te\d?|lora_transformer|base_model_model|diffusion_model|model|transformer|unet)_)+",
+                  "", n)
+
+
+def _lora_layers(shapes):
+    """{layer name: (out, in)} for every layer a LoRA modifies: its down matrix is [rank, in], its up is [out, rank]."""
+    down, up = {}, {}
+    for k, s in shapes.items():
+        if len(s) < 2:
+            continue
+        m = _DOWN.match(k)
+        if m:
+            down[m.group(1)] = s
+            continue
+        m = _UP.match(k)
+        if m:
+            up[m.group(1)] = s
+    return {_norm_layer(k): (up[k][0], down[k][1]) for k in down if k in up}
+
+
+def _base_layers(shapes):
+    return {_norm_layer(k[:-len(".weight")]): (s[0], s[1]) for k, s in shapes.items()
+            if k.endswith(".weight") and len(s) >= 2}
 
 
 def lora_fit(base_path, lora_path):
-    """('ok'|'no'|'unknown', reason): does every layer the LoRA edits exist, with the same shape, in the base model?
-    When the shapes cannot be compared (a GGUF base model, an unreadable file), the two files' architectures decide."""
+    """('ok'|'no'|'unknown', reason): does every layer the LoRA edits exist, under its name and with the same shape,
+    in the base model? A LoRA written with other layer names (another format, or another model) is told apart by
+    whether its names exist in the base at all; when nothing can be compared, the LoRA's own metadata is reported."""
     b, l = read_header(base_path), read_header(lora_path)
     if not b or not l:
         return _arch_fit(base_path, lora_path, l, "cannot read tensor shapes")
-    layers = [x for x in _lora_layers(l[1]) if min(x) >= 64]
+    layers = {k: v for k, v in _lora_layers(l[1]).items() if min(v) >= 64}
     bl = _base_layers(b[1])
     if len(layers) < 4 or len(bl) < 3:
         return _arch_fit(base_path, lora_path, l, "not enough layers to compare")
-    hit = sum(1 for x in layers if x in bl) / len(layers)
-    if hit >= 0.85:
-        return "ok", "layer shapes match (%.0f%%)" % (hit * 100)
-    if hit <= 0.5:
-        return "no", "made for a different model: only %.0f%% of its layer shapes exist in the base model" % (hit * 100)
-    return "unknown", "partial match (%.0f%%)" % (hit * 100)
-
-
-# architectures whose LoRAs load on each other (Chroma is built from Flux)
-_ARCH_GROUP = {"flux": "flux", "chroma": "flux"}
-_META_ARCH = [("sdxl", r"sdxl|sd_?xl|stable-diffusion-xl|\bxl\b|pony|illustrious"), ("sd15", r"sd_?v?1[._-]?5|sd_v1|stable-diffusion-v1"),
-              ("chroma", r"chroma"), ("flux", r"flux"), ("qwen_image", r"qwen"), ("zimage", r"z.?image|lumina"),
-              ("wan", r"\bwan"), ("hunyuan_video", r"hunyuan"), ("ltxv", r"ltx")]
-
-
-def _lora_arch(lora_path, header):
-    meta = (header or ({}, {}))[0] or {}
-    text = " ".join(str(meta.get(k, "")) for k in ("ss_base_model_version", "modelspec.architecture", "ss_sd_model_name")).lower()
-    for arch, pat in _META_ARCH:
-        if text.strip() and re.search(pat, text):
-            return arch
-    import comfy_models
-    return comfy_models.arch_from_name(os.path.basename(lora_path or ""))
+    # a LoRA layer name is the end of the base model's full name for it ('text_model_encoder_layers_0_mlp_fc1' is the
+    # end of 'conditioner_embedders_1_model_text_model_encoder_layers_0_mlp_fc1'), possibly of several (two encoders)
+    ends = {}
+    for k, v in bl.items():
+        parts = k.split("_")
+        for i in range(len(parts)):
+            ends.setdefault("_".join(parts[i:]), set()).add(v)
+    from collections import Counter
+    by_name = [k for k, v in layers.items() if v in ends.get(k, ())]
+    # the rest (another naming format, a second text encoder named another way): the base model must have at least as
+    # many layers of each size as the LoRA changes - a LoRA for another model changes sizes it lacks, or more of them
+    have = Counter(bl.values())
+    for k in by_name:
+        have[layers[k]] -= 1
+    rest = Counter(v for k, v in layers.items() if k not in set(by_name))
+    by_size = sum(min(n, max(have[v], 0)) for v, n in rest.items())
+    fit = (len(by_name) + by_size) / float(len(layers))
+    how = "%.0f%% of its layers by name and shape%s" % (100.0 * len(by_name) / len(layers), (
+        ", %.0f%% more by size alone" % (100.0 * by_size / len(layers))) if by_size else "")
+    if fit >= 0.8 and len(by_name) >= 0.5 * len(layers):
+        return "ok", "its layers exist in the base model (%s)" % how
+    if fit >= 0.9:
+        return _arch_fit(base_path, lora_path, l, "the base model has every layer size it changes, but its layer names "
+                                                  "are written differently (%s)" % how)
+    if fit <= 0.6:
+        return "no", "made for a different model: the base model lacks most of what it changes (%s)" % how
+    return "unknown", "partial match (%s)" % how
 
 
 def _arch_fit(base_path, lora_path, lora_header, why):
-    if not base_path or not lora_path:
-        return "unknown", why
-    import comfy_models
-    a = comfy_models.arch_of(os.path.basename(base_path), base_path)
-    b = _lora_arch(lora_path, lora_header)
-    if not a or not b:
-        return "unknown", why
-    if _ARCH_GROUP.get(a, a) == _ARCH_GROUP.get(b, b):
-        return "ok", "same architecture (%s)" % a
-    return "no", "made for %s, but the base model is %s" % (b, a)
+    """When the layer shapes cannot be compared: what the LoRA's own metadata says it was trained on, for the model
+    that reads this answer to weigh (no list of model names decides it here)."""
+    meta = (lora_header or ({}, {}))[0] or {}
+    said = "; ".join("%s=%s" % (k, str(meta[k])[:60]) for k in ("ss_base_model_version", "modelspec.architecture",
+                                                                "ss_sd_model_name") if meta.get(k))
+    return "unknown", why + ("; the LoRA's metadata says: " + said if said else "")
 
 
 def lora_facts(lora_path, limit=14):

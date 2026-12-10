@@ -20,43 +20,53 @@ API = "https://huggingface.co/api"
 SAFE_FORMATS = (".safetensors", ".gguf")          # formats that hold numbers only and cannot run code when loaded
 GENERIC = {"pytorch_lora_weights", "adapter_model", "lora", "model", "diffusion_pytorch_model", "lora_weights"}
 
-# Civitai's base-model name -> the Hugging Face repositories LoRAs for it name as their base model.
-# Add your own in the settings as "hf_bases": {"Civitai name": ["owner/repo", ...]}.
-HF_BASES = {
-    "Qwen 2.1": ["Qwen/Qwen-Image-2.1"],
-    "Qwen 2": ["Qwen/Qwen-Image-2.1"],                  # Civitai's name for the Qwen Image 2.1 file itself
-    "Qwen": ["Qwen/Qwen-Image", "Qwen/Qwen-Image-2512", "Qwen/Qwen-Image-Edit-2511", "Qwen/Qwen-Image-Edit-2509",
-             "Qwen/Qwen-Image-Edit"],
-    "Flux.1 D": ["black-forest-labs/FLUX.1-dev"],
-    "Flux.1 Kontext": ["black-forest-labs/FLUX.1-Kontext-dev"],
-    "Flux.2 D": ["black-forest-labs/FLUX.2-dev"],
-    "SDXL 1.0": ["stabilityai/stable-diffusion-xl-base-1.0"],
-    "SD 1.5": ["stable-diffusion-v1-5/stable-diffusion-v1-5", "runwayml/stable-diffusion-v1-5"],
-    "Chroma": ["lodestones/Chroma", "lodestones/Chroma1-HD"],
-    "ZImageTurbo": ["Tongyi-MAI/Z-Image-Turbo"],
-    "ZImageBase": ["Tongyi-MAI/Z-Image"],
-    "Illustrious": ["OnomaAIResearch/Illustrious-xl-early-release-v0"],
-    "Wan Video": ["Wan-AI/Wan2.1-T2V-14B"],
-    "Wan Video 2.2 T2V-A14B": ["Wan-AI/Wan2.2-T2V-A14B"],
-    "MiniMax H3": ["MiniMaxAI/MiniMax-H3", "Comfy-Org/MiniMax-H3"],
-}
-
-
 def _get(url, data=None):
     req = urllib.request.Request(url, data=data, headers={"User-Agent": "Conjure/1.0 (model search)"})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
+MAKERS = ("text-to-image", "image-to-image", "text-to-video", "image-to-video", "any-to-any", "image-text-to-image")
+
+
 def bases_for(base_model, extra=None):
-    """Hugging Face base repositories for a Civitai base-model name ([] when unknown)."""
-    table = dict(HF_BASES, **(extra or {}))
+    """Hugging Face repositories of a Civitai base-model name's original release(s) ([] when none is found): the
+    user's own "hf_bases" setting, else found by a Hugging Face search, the loaded LM Studio model picking the
+    originals among the results (comfy_facts.hf_bases; remembered)."""
+    table = dict(extra or {})
     if base_model in table:
         return list(table[base_model])
-    for k, v in table.items():                      # "Wan Video 14B t2v" -> "Wan Video"
-        if base_model and base_model.lower().startswith(k.lower()):
-            return list(v)
-    return []
+    if not base_model:
+        return []
+    import comfy_facts
+    known = comfy_facts._load()["families"].get("hf_bases", {})
+    if base_model in known:
+        return list(known[base_model])
+    words = re.sub(r"[^A-Za-z0-9.]+", " ", base_model).strip()
+    cands, seen = [], set()
+    for q in dict.fromkeys([words, words.split(" ")[0]]):
+        try:
+            items = _get("%s/models?%s" % (API, urllib.parse.urlencode(
+                [("search", q), ("sort", "downloads"), ("limit", "30"), ("full", "true")])))
+        except Exception:
+            continue
+        for m in items:
+            tags = m.get("tags") or []
+            if m["id"] in seen or m.get("pipeline_tag") not in MAKERS or any(t.startswith("base_model:") for t in tags):
+                continue                                 # not a picture or video model, or itself built on another
+            seen.add(m["id"])
+            cands.append((m["id"], "%s, %s downloads" % (m.get("pipeline_tag"), m.get("downloads") or 0)))
+        if cands:
+            break
+    return comfy_facts.hf_bases(base_model, cands[:20])
+
+
+def is_edit_repo(repo):
+    """True when a Hugging Face repository is a model that changes a given picture (its own pipeline tag says so)."""
+    try:
+        return _get("%s/models/%s" % (API, repo)).get("pipeline_tag") in ("image-to-image", "image-text-to-image")
+    except Exception:
+        return False
 
 
 def repo_status(repo):
@@ -180,8 +190,9 @@ def families(extra_bases=None, log=print):
     with a few words on each}. Taken from what is popular on Civitai now (so it keeps up with new models), plus the
     families this module can also search on Hugging Face. Which of them suit the request is left to the planner."""
     import comfy_civitai
+    import comfy_facts
     out = comfy_civitai.popular_families(log=log)
-    for name in list(HF_BASES) + list(extra_bases or {}):
+    for name in comfy_facts.families() + list(extra_bases or {}):
         if not any(name in comfy_civitai.family(o) for o in out):
             out[name] = ""
     return out
@@ -212,11 +223,13 @@ def search_models(base_model, current_file, loaders=(), extra_bases=None, limit=
     read (a few MB) to confirm it is a model of the same architecture (want_arch) in a format ComfyUI loads. A quantized
     version is only offered when it is clearly more precise (larger) than the current file (current_mb)."""
     repos = bases_for(base_model, extra_bases)
-    edit = ("edit" in str(current_file).lower()) if edit is None else edit
+    if edit is None:
+        import comfy_facts
+        edit = comfy_facts.get(current_file).get("edits") is True
     version = _versions(current_file)
     found, seen = [], set()
     for base in repos:
-        if ("edit" in base.lower()) != edit:            # an editing model only swaps for an editing model
+        if is_edit_repo(base) != edit:                   # an editing model only swaps for an editing model
             continue
         if same_release and _versions(base) != version:
             continue                                     # another release (Edit-2509 or the first Edit is not Edit-2511)

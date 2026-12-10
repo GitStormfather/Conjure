@@ -25,12 +25,16 @@ LOOK_DEF = ("the look, art style or medium the request's own words name or clear
             "scene alone never implies a look")
 _TERMS = {"type": "array", "items": {"type": "string", "maxLength": 120}, "maxItems": 30}
 REVIEW_SCHEMA = {"type": "object", "additionalProperties": False,
-                 "required": ["request_look", "look_terms_against", "negative_terms_against", "unrequested_parts",
-                              "lost_from_request"],
+                 "required": ["request_look", "look_terms_against", "negative_terms_against", "subject_terms_against",
+                              "contradictions", "unrequested_parts", "lost_from_request"],
                  "properties": {
                      "request_look": {"type": "string", "maxLength": 160},
                      "look_terms_against": _TERMS,
                      "negative_terms_against": _TERMS,
+                     "subject_terms_against": _TERMS,
+                     "contradictions": {"type": "array", "maxItems": 6, "items": {
+                         "type": "object", "additionalProperties": False, "required": ["terms", "keep"],
+                         "properties": {"terms": _TERMS, "keep": {"type": "string", "maxLength": 80}}}},
                      "unrequested_parts": {"type": "array", "maxItems": 6, "items": {
                          "type": "object", "additionalProperties": False,
                          "required": ["part", "prompt_terms", "guide_syntax"],
@@ -93,7 +97,8 @@ def unfit_models(ask, goal, makes):
 def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True):
     """(positive terms to remove, negative terms to remove, pieces to add to the positive), checked against the request
     and the model's own prompting guide: terms asking for another look than the request, negative terms suppressing
-    what it asks for, whole parts of the output the request did not ask for (removed, and switched off with the
+    what it asks for, terms about the subjects that the request contradicts, terms that contradict each other, whole
+    parts of the output the request did not ask for (removed, and switched off with the
     guide's own syntax when the guide documents one), and what the request asks for that the prompt lost."""
     if not str(positive or "").strip():
         return [], [], []
@@ -104,8 +109,17 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True)
             "or medium than request_look ([] if not stated). Quality and detail terms (resolution, sharpness, "
             "detail, masterpiece and the like) are not looks: never list them;\n"
             "negative_terms_against = terms of the negative prompt, copied exactly, that name request_look itself or "
-            "something the request explicitly asks for. Terms for flaws (low quality, bad anatomy, blur, watermark "
-            "and the like) suppress flaws, not the request: never list them;\n"
+            "something the request explicitly asks for. The negative prompt keeps things OUT of the picture: a "
+            "negative term naming a DIFFERENT look than request_look (for example a photo or 3D look when a drawn "
+            "look is asked for) keeps the wrong look away and HELPS - never list it. Terms for flaws (low quality, "
+            "bad anatomy, blur, watermark and the like) suppress flaws, not the request: never list them. Also list a negative term that would take "
+            "away something every picture of this request needs (for example colour, when the request does not ask "
+            "for black and white);\n"
+            "subject_terms_against = terms of the positive prompt, copied exactly, that say something about the "
+            "request's subjects that its words contradict (a different number of people, gender, pose or action);\n"
+            "contradictions = groups of positive prompt terms that cannot all be true of one picture (for example two "
+            "different poses or times of day), each {terms: copied exactly, keep: the one of them the request means, "
+            "or the first};\n"
             "unrequested_parts = whole parts of the output the prompt asks for that the request did not ask for and "
             "that are separate elements, not details of or things that naturally come with what it asks for (for "
             "example a music score, speech, on-screen text, extra subjects, extra shots; NOT lighting, camera, setting "
@@ -121,6 +135,14 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True)
     inside = lambda t, text: str(t).strip() and str(t).strip() in str(text)
     pos = [str(t).strip() for t in r.get("look_terms_against") or [] if inside(t, positive)]
     neg = [str(t).strip() for t in r.get("negative_terms_against") or [] if inside(t, negative)]
+    pos += [str(t).strip() for t in r.get("subject_terms_against") or [] if inside(t, positive)]
+    for group in r.get("contradictions") or []:
+        if isinstance(group, dict):
+            terms = [str(t).strip() for t in group.get("terms") or [] if inside(t, positive)]
+            if len(set(terms)) >= 2:
+                keep = str(group.get("keep") or "").strip()
+                keep = keep if keep in terms else terms[0]
+                pos += [t for t in terms if t != keep and t not in keep]
     add = []
     for part in r.get("unrequested_parts") or []:
         if not isinstance(part, dict):

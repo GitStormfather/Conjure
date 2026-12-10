@@ -15,7 +15,7 @@ The templates are saved in the editor's (UI) format. This module:
 """
 import copy, glob, json, os, re, urllib.parse, urllib.request
 
-import comfy_builder, comfy_models, comfy_profile
+import comfy_builder, comfy_facts, comfy_models, comfy_profile
 
 WIDGET_TYPES = ("INT", "FLOAT", "STRING", "BOOLEAN", "COMBO")
 CONTROL_WORDS = ("fixed", "increment", "decrement", "randomize")
@@ -26,9 +26,6 @@ LOADER_DIR = {"CheckpointLoaderSimple": "checkpoints", "UNETLoader": "diffusion_
               "CLIPLoader": "text_encoders", "DualCLIPLoader": "text_encoders", "TripleCLIPLoader": "text_encoders",
               "VAELoader": "vae", "LoraLoader": "loras", "LoraLoaderModelOnly": "loras"}
 # words in a model file name that make it a different job of the same family (an edit model is not a text-to-image model)
-ROLE_WORDS = {"edit", "inpaint", "fill", "control", "controlnet", "canny", "depth", "i2v", "t2v", "flf2v", "fl2va", "ref2va", "r2v",
-              "v2v", "vace", "camera", "fun", "audio", "refiner", "upscale", "layered", "kontext", "redux", "s2v", "animate", "lightning",
-              "turbo", "distill", "distilled", "high", "low", "noise", "radiance", "x0", "pixel"}
 
 
 def _spec_type(s):
@@ -434,48 +431,84 @@ def load_template(name, dirs, base_url=None, cache_dir=None):
 
 
 # ----------------------------- fitting a template to this computer -----------
-# architectures whose fine-tunes load and run exactly like the base model (video families differ by version: matched by name only)
-INTERCHANGEABLE = {"sdxl", "sd15", "zimage", "flux", "chroma"}
+MAIN_LOADER = re.compile(r"UNETLoader|UnetLoaderGGUF|CheckpointLoader", re.I)
 
 
-def _roles(name):
-    b = comfy_models.base(name)
-    r = set(re.findall(r"[a-z]+\d*[a-z]*", b)) & ROLE_WORDS
-    if re.search(r"(^|[^a-z])zit([^a-z]|$)", b):
-        r.add("turbo")                                   # ZIT = Z-Image Turbo
-    return r
+def learn(api, models, media):
+    """What a ComfyUI example workflow shows about its files, kept in model_facts.json: where each file is downloaded
+    from, and what its one main model makes (a video template's model makes videos). Called for the template as
+    published and for its copy fitted to the installed files (so the installed file learns it too)."""
+    for ms in models.values():
+        for m in ms:
+            if m.get("url"):
+                comfy_facts.put(m["name"], url=m["url"])
+    mains = {v for n in api.values() if MAIN_LOADER.search(n["class_type"])
+             for v in n["inputs"].values() if isinstance(v, str) and comfy_models.FILE_RE.search(v)}
+    if len(mains) == 1 and media in ("image", "video"):
+        f = next(iter(mains))
+        if comfy_facts.get(f).get("media_from", "").startswith("ComfyUI") or not comfy_facts.get(f).get("media"):
+            comfy_facts.put(f, media=media, media_from="ComfyUI's example workflow")
 
 
-def match_file(wanted, options, index, loader_cls=""):
-    """The installed option that is this file or the same model: exact (any subfolder), else same family and job.
-    Returns (spelling, how) or (None, '')."""
+def _remote(wanted):
+    """{"arch", "sig"} of a template's model file that is not installed, read once from its header on the web (the
+    header only: tens to hundreds of KB) and remembered in model_facts.json; {} when it cannot be read."""
+    f = comfy_facts.get(wanted)
+    if f.get("sig") or f.get("remote_failed") or not f.get("url") or not re.search(r"\.(safetensors|sft)$", wanted, re.I):
+        return f
+    import struct
+    try:
+        def part(a, b):
+            req = urllib.request.Request(f["url"], headers={"User-Agent": "Conjure/1.0 (model check)",
+                                                            "Range": "bytes=%d-%d" % (a, b)})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read(b - a + 1)
+        n = struct.unpack("<Q", part(0, 7))[0]
+        if n > 50_000_000:
+            raise ValueError("header too large")
+        h = json.loads(part(8, 8 + n - 1))
+        h.pop("__metadata__", None)
+        shapes = {comfy_models._PREFIX.sub("", k): v.get("shape") or [] for k, v in h.items() if isinstance(v, dict)}
+        comfy_facts.put(wanted, arch=comfy_models.arch_from_keys(list(shapes)), sig=comfy_models.signature(shapes))
+    except Exception:
+        comfy_facts.put(wanted, remote_failed=True)
+    return comfy_facts.get(wanted)
+
+
+def _local_layout(name, index):
+    """(architecture, signature) of an installed file, read from its header the same way as _remote's."""
+    h = comfy_profile.read_header(index.path(name)) if index.path(name) else None
+    if not h:
+        return "", ""
+    return comfy_models.arch_from_keys([comfy_models._PREFIX.sub("", k) for k in h[1]]), comfy_models.signature(h[1])
+
+
+def match_file(wanted, options, index, loader_cls="", takes_picture=False, few_steps=False):
+    """The installed option that is this file or the same model. Returns (spelling, how) or (None, '').
+    Same model: the same name apart from its precision or quantization, or - for a template that does not change a
+    given picture - a file whose weights are laid out exactly like the template's file (a fine-tune or copy of it),
+    read from both files' headers. Never by family words in the names."""
     hit = index.resolve(wanted, options)
     if hit:
         return hit, "same file"
     if re.search(r"Lora", loader_cls or ""):
         return None, ""                                  # a LoRA is a specific add-on: another one is not the same thing
     want_t = comfy_profile.family_tokens(wanted)
-    want_r = _roles(wanted)
-    best, score = None, 0
-    for o in options:
-        if not isinstance(o, str) or not comfy_models.FILE_RE.search(o):
-            continue
-        have_t = comfy_profile.family_tokens(o)
-        s = comfy_profile.same_family(want_t, have_t)
-        # qwen_image vs qwen_image_2.1: where one name ends and the other goes on with a version number, they are different models
-        nxt = [t[s] for t in (want_t, have_t) if s < len(t)]
-        if any(re.fullmatch(r"\d+(\.\d+)?", x) for x in nxt):
-            continue
-        if s >= 2 and _roles(o) == want_r and s > score:
-            best, score = o, s
-    if best:
-        return best, "same model family"
-    arch = comfy_models.arch_from_name(wanted)
-    if arch in INTERCHANGEABLE:
-        cands = [o for o in options if isinstance(o, str) and comfy_models.FILE_RE.search(o) and _roles(o) == want_r
-                 and comfy_models.arch_of(o, index.path(o)) == arch]
-        if cands:
-            return sorted(cands, key=lambda o: (len(o), o))[0], "same architecture (%s)" % arch
+    files = [o for o in options if isinstance(o, str) and comfy_models.FILE_RE.search(o)]
+    same = [o for o in files if want_t and comfy_profile.family_tokens(o) == want_t]
+    if same:
+        return sorted(same, key=lambda o: (len(o), o))[0], "same model, another precision"
+    if takes_picture:
+        return None, ""          # an editing or image-to-video model has the same layout as its text-only sibling
+    if few_steps and (not loader_cls or MAIN_LOADER.search(loader_cls)):
+        return None, ""          # a few-step schedule was made for that exact (distilled) main model
+    far = _remote(wanted)
+    if not far.get("sig") or not far.get("arch"):
+        return None, ""
+    cands = [o for o in files if comfy_facts.get(o).get("edits") is not True
+             and _local_layout(o, index) == (far["arch"], far["sig"])]
+    if cands:
+        return sorted(cands, key=lambda o: (len(o), o))[0], "same weight layout as the template's file (%s)" % far["arch"]
     return None, ""
 
 
@@ -513,7 +546,6 @@ def active_nodes(g):
 
 
 # speed adapters: the template's step count / sampler only work with them loaded
-SPEED_LORA = re.compile(r"turbo|lightning|lightx|hyper|lcm|distill|flex|fast|causvid|accvid|step|dmd|rcm|cfg.?distill", re.I)
 
 
 def few_step(g):
@@ -538,7 +570,7 @@ def required_lora(g, nid, name):
     template samples in a few steps (that schedule was made for the adapter)."""
     if nid not in active_nodes(g):
         return False
-    return bool(SPEED_LORA.search(name or "")) or few_step(g)
+    return few_step(g) or comfy_facts.is_speed_lora(name, ask=False)
 
 
 def adapt(g, models, info, index):
@@ -550,6 +582,7 @@ def adapt(g, models, info, index):
     fields = comfy_models.file_fields(info)
     swaps, missing = [], []
     facts = {m["name"]: m for ms in models.values() for m in ms}
+    takes_picture, few_steps = needs_input_media(g), few_step(g)
     for nid in list(g):
         if nid not in g:
             continue
@@ -561,17 +594,17 @@ def adapt(g, models, info, index):
             opts = fields.get((cls, f))
             if opts is None:
                 continue
-            hit, how = match_file(v, opts, index, cls)
+            hit, how = match_file(v, opts, index, cls, takes_picture, few_steps)
             if hit is None and cls == "UNETLoader":
                 # the same model saved as a checkpoint file (diffusion weights only): load it with CheckpointLoaderSimple
-                alt, how2 = match_file(v, fields.get(("CheckpointLoaderSimple", "ckpt_name"), []), index)
+                alt, how2 = match_file(v, fields.get(("CheckpointLoaderSimple", "ckpt_name"), []), index, "", takes_picture, few_steps)
                 if alt:
                     n["class_type"] = "CheckpointLoaderSimple"
                     n["inputs"] = {"ckpt_name": alt}
                     swaps.append("%s -> %s (checkpoint file, %s)" % (v, alt, how2))
                     continue
                 # the same model as a GGUF (a smaller, quantized copy in models/unet): load it with UnetLoaderGGUF
-                alt, how2 = match_file(v, fields.get(("UnetLoaderGGUF", "unet_name"), []), index)
+                alt, how2 = match_file(v, fields.get(("UnetLoaderGGUF", "unet_name"), []), index, "", takes_picture, few_steps)
                 if alt:
                     n["class_type"] = "UnetLoaderGGUF"
                     n["inputs"] = {"unet_name": alt}
@@ -634,7 +667,9 @@ class Library:
                 media = media_of(api)
                 if not media or broken_inputs(api, self.info):
                     continue
+                learn(api, models, media)
                 fitted, swaps, missing = adapt(api, models, self.info, self.index)
+                learn(fitted, {}, media)
                 bad_classes = [c for c in missing_cls if c not in UI_ONLY]
                 # the example's own sample picture/video is not on this computer: the user supplies that input
                 loaders = {"node %s.%s:" % (nid, f) for nid, n in fitted.items()

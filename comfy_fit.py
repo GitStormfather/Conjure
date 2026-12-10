@@ -234,7 +234,7 @@ def remote_header(url, name):
             if 8 + n > got:                              # a header larger than the first 8 MB: fetch the rest of it
                 with open(tmp, "ab") as out:
                     _fetch(url, got, 8 + n - 1, out)
-        info = dict(comfy_models.inspect(tmp))
+        info = dict(comfy_models.inspect(tmp, remember=False))
         info["svdq"] = False
         if ext != ".gguf":
             with open(tmp, "rb") as f:
