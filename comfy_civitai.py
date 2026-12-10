@@ -67,11 +67,14 @@ SITE_BEG = re.compile(r"(?:\b|_)(?:i_?\s?)?need[_\s]+buzz\w*|\bbuzz[_\s]+(?:me|p
                       r"\bbuzz[_\s]+beggars?\b|\btips?\s*[-\u2014:]+\s*buzz\b|\b(?:yellow|blue)[_\s]+buzz\b|"
                       r"\bholding[_\s]+buzz\b", re.I)
 BARE_BUZZ = re.compile(r"^\s*buzz\s*$", re.I)       # a lone "buzz" tag in a community prompt
+QUOTED_BUZZ = re.compile(r"[\"\u201c][^\"\u201d]{0,60}\bbuzz\b[^\"\u201d]{0,60}[\"\u201d]", re.I)  # a sign or screen reading "BUZZ..."
 
 
 def begs(p):
     """True when a prompt asks the site's viewers for Buzz or tips (any of its tags or phrases)."""
-    return any(SITE_BEG.search(t.strip(" ()")) or BARE_BUZZ.search(t.strip(" ()")) for t in re.split(r"[,\n]", str(p or "")))
+    p = str(p or "")
+    return bool(QUOTED_BUZZ.search(p)) or any(SITE_BEG.search(t.strip(" ()")) or BARE_BUZZ.search(t.strip(" ()"))
+                                               for t in re.split(r"[,\n]", p))
 
 
 def without_begging(p):
