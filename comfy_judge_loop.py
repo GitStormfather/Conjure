@@ -1086,6 +1086,10 @@ def vram_gate(baseline, label, slack=None, fatal=True):
     if v is None:
         sys.exit("[gate] %s: nvidia-smi stopped responding - cannot verify VRAM." % label)
     need = baseline - (CFG["vram_slack_mb"] if slack is None else slack)
+    if LMS_LOADED.get("mb"):
+        # the LM Studio model this run loaded is still in memory (ComfyUI restarted mid-build, e.g. to load a new
+        # node pack): waiting for that memory would wait for ever
+        need -= LMS_LOADED["mb"]
     t0 = time.time()
     while v < need and time.time() - t0 < 120:
         time.sleep(2)
@@ -1854,6 +1858,7 @@ def start_lms(model=None, context=None):
     LMS_LOADED.clear()
     LMS_LOADED.update(model=model, context=context)
     run_lms(["unload", "--all"])
+    before = free_vram_mb()
     cmd = ["load", model or CFG["judge_model"], "--yes", "--gpu", "max", "--identifier", JUDGE_ID]
     if context: cmd += ["--context-length", str(context)]
     ok, out = run_lms(cmd, timeout=600)
@@ -1862,6 +1867,9 @@ def start_lms(model=None, context=None):
     ok, out = run_lms(["server", "start", "--port", str(CFG["lms_port"])])
     if not ok or not wait_up("http://127.0.0.1:%d/v1/models" % CFG["lms_port"], 60):
         sys.exit("LM Studio server did not start on port %d:\n%s" % (CFG["lms_port"], out))
+    after = free_vram_mb()
+    if before is not None and after is not None and before > after:
+        LMS_LOADED["mb"] = before - after     # this run's own model: the memory gates allow for it while it is loaded
     print("  Judge model loaded")
 
 def stop_lms(baseline, slack=None):
@@ -3289,7 +3297,9 @@ def node_suggestions(goal, complaints, base, most=1):
         i, c["name"], c["downloads"], c["stars"], c["about"][:260],
         (" Nodes: " + ", ".join(c["nodes"][:10])) if c["nodes"] else "") for i, c in enumerate(cands[:15]))
     p = ask_schema("Request: %s\nWhat keeps failing: %s\nWhich of these ComfyUI node packs clearly adds a capability that "
-                   "would fix what fails, in a picture-making workflow? Prefer well-known, much-used packs. Give up to %d "
+                   "would fix what fails, in a picture-making workflow on this computer? Never pick a pack whose nodes "
+                   "send the work to an online service (an API that needs an account, a key or credits). Prefer "
+                   "well-known, much-used packs. Give up to %d "
                    "numbers with a short reason; an empty list when none clearly fits.\n%s\n"
                    "JSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
                    % (goal, "; ".join(complaints)[:600], most, listing), PICK_SCHEMA)
@@ -3297,8 +3307,27 @@ def node_suggestions(goal, complaints, base, most=1):
     for pick in (p or {}).get("picks", [])[:most]:
         n = pick.get("number")
         if isinstance(n, int) and 0 <= n < min(15, len(cands)) and cands[n] not in out:
-            out.append(dict(cands[n], why=str(pick.get("why") or "")[:300]))
+            c = cands[n]
+            if is_online_pack(c):
+                print("  left out %s: its nodes run on an online service, not on this computer" % c["name"])
+                continue
+            out.append(dict(c, why=str(pick.get("why") or "")[:300]))
     return out
+
+
+ONLINE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["online_service"], "properties": {
+    "online_service": {"type": "boolean"}}}
+
+
+def is_online_pack(c):
+    """True when a node pack's nodes send the work to an online service (asked of the loaded LM Studio model from the
+    pack's own description and node names): Conjure makes pictures on this computer."""
+    r = ask_schema("A ComfyUI custom node pack:\nNAME: %s\nDESCRIPTION: %s\nNODES: %s\nDo its nodes send the work to an "
+                   "online service (a company's API that needs an account, a key or credits) instead of running the "
+                   "model on this computer? JSON {\"online_service\": true or false}" % (
+                       c.get("name"), str(c.get("about") or "")[:600], ", ".join((c.get("nodes") or [])[:20])),
+                   ONLINE_SCHEMA) or {}
+    return r.get("online_service") is True
 
 
 def ask_user_node(run_dir, pack):
