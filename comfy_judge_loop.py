@@ -848,7 +848,7 @@ Do NOT list personal taste, or a simplification that still reads as a finished, 
 Severity: major = obvious at a glance and ruins the picture (a detached or extra limb, a face torn apart, a shown body that is wrongly built, or the frame itself is not a picture); moderate = clearly noticeable when you look (an empty flat setting, soft or smeared subject lines, a muddled object); minor = only on close inspection.
 If picture is none, list one defect whose where is "full frame" and whose what says there is no picture, severity major. Do not also invent body parts that are not there.
 If a check above is true, defects must include that problem. An empty defects list is allowed only when picture is present and all three checks are false.
-Return JSON: picture, empty_setting, subject_unsharp, body_incomplete, and defects (each with what, where, severity, and whole_frame: true only when the flaw is the whole frame itself - no picture, a blank or failed render - not one part of it)."""
+Return JSON: picture, empty_setting, subject_unsharp, body_incomplete, and defects (each with what, where, severity, whole_frame: true only when the flaw is the whole frame itself - no picture, a blank or failed render - not one part of it, and frame: for several pictures, the number of the picture where it shows most clearly, 1 = the first; 0 for a single picture)."""
 
 DEFECT_SCHEMA = {"type": "object", "properties": {
     "picture": {"type": "string", "enum": ["none", "partial", "present"]},
@@ -858,8 +858,8 @@ DEFECT_SCHEMA = {"type": "object", "properties": {
     "defects": {"type": "array", "items": {"type": "object", "properties": {
     "what": {"type": "string"}, "where": {"type": "string"},
     "severity": {"type": "string", "enum": ["major", "moderate", "minor"]},
-    "whole_frame": {"type": "boolean"}},
-    "required": ["what", "where", "severity", "whole_frame"]}}},
+    "whole_frame": {"type": "boolean"}, "frame": {"type": "integer"}},
+    "required": ["what", "where", "severity", "whole_frame", "frame"]}}},
     "required": ["picture", "empty_setting", "subject_unsharp", "body_incomplete", "defects"]}
 PENALTY = {"major": 4.0, "moderate": 1.5, "minor": 0.0}   # minor ones are listed for the builder but never lower the score
 
@@ -2007,7 +2007,12 @@ def inspect_once(media, goal, think=False):
     pictures, is_video = media
     text = DEFECT_INSTRUCTIONS
     if is_video:
-        text += "\nThe pictures are frames from one video in time order: also look for flicker, morphing, identity changes and parts that appear or vanish between frames."
+        text += ("\nThe pictures are frames from one video in time order: also look for flicker, morphing, identity "
+                 "changes and parts that appear or vanish between frames.\nA part that moves fast (a hand, a head, hair, "
+                 "a limb in a quick action) is blurred or smeared in a single frame: that is motion blur, which every "
+                 "video of fast movement has, not a malformed part. Report a part as malformed only when it is wrong "
+                 "in a frame where it is clear and not moving fast.\nList each flaw ONCE, even when it shows in several "
+                 "frames: give the frame where it is clearest.")
     text += feedback_note(is_video)
     content = [{"type": "text", "text": text}]
     for b64 in pictures:
@@ -2032,8 +2037,13 @@ def inspect_once(media, goal, think=False):
 
 def verify_defect(media, d):
     """True if a second, focused look confirms the claimed defect (unverifiable claims count as not confirmed)."""
-    pictures, _ = media
-    content = [{"type": "text", "text": VERIFY_INSTRUCTIONS.format(what=d["what"], where=d["where"] or "anywhere")}]
+    pictures, is_video = media
+    text = VERIFY_INSTRUCTIONS.format(what=d["what"], where=d["where"] or "anywhere")
+    if is_video:
+        text += ("\nThe pictures are frames of one video%s. A part blurred or smeared by fast movement in a frame is "
+                 "motion blur, not a mistake: answer yes only if the part is wrong where it is clear."
+                 % (" (the claim is about frame %d)" % d["frame"] if d.get("frame") else ""))
+    content = [{"type": "text", "text": text}]
     for b64 in pictures:
         mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
         content.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}})
@@ -2106,6 +2116,61 @@ def ask_quality_checks(media):
     return found
 
 
+REPEAT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["repeats"], "properties": {
+    "repeats": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["item", "same_as"],
+                "properties": {"item": {"type": "integer"}, "same_as": {"type": "integer"}}}}}}
+_RANK = {"minor": 0, "moderate": 1, "major": 2}
+
+
+def merge_repeats(defects):
+    """One flaw counts once: the inspector often lists the same flaw of the same part again for each video frame, or
+    in other words. The loaded model says which items repeat an earlier one; each group keeps one item, with the
+    group's highest severity."""
+    if len(defects) < 2:
+        return defects
+    r = ask_schema("DEFECTS FOUND IN ONE PICTURE OR VIDEO (numbered):\n%s\n\nWhich items describe the SAME flaw of "
+                   "the SAME part as an earlier item (the same part seen in another frame, or the same problem in other "
+                   "words)? Different parts, or different problems of one part, are not the same. JSON: repeats = "
+                   "[{item, same_as}] with same_as the earlier item's number; [] if none."
+                   % "\n".join("%d. %s (%s)" % (i, d.get("what", ""), d.get("where", "")) for i, d in enumerate(defects)),
+                   REPEAT_SCHEMA)
+    head = list(range(len(defects)))
+    for x in (r or {}).get("repeats") or []:
+        i, j = x.get("item"), x.get("same_as")
+        if isinstance(i, int) and isinstance(j, int) and 0 <= j < i < len(defects):
+            head[i] = head[j]
+    out, gone = {}, 0
+    for i, d in enumerate(defects):
+        k = head[i]
+        while head[k] != k:
+            k = head[k]
+        if k not in out:
+            out[k] = dict(d)
+        else:
+            gone += 1
+            if _RANK[d["severity"]] > _RANK[out[k]["severity"]]:
+                out[k].update(severity=d["severity"], frame=d.get("frame", out[k].get("frame", 0)))
+    if gone:
+        print("    %d defect(s) repeated an earlier one (the same flaw in another frame or other words) - counted once" % gone)
+    return [out[k] for k in sorted(out)]
+
+
+def video_frame(path, k):
+    """The k-th (1 = first) of the frames load_media samples from a video, at full size (PIL image), or None."""
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run([CFG["ffmpeg_bin"], "-nostdin", "-loglevel", "error", "-i", path, "-q:v", "2",
+                            os.path.join(tmp, "%06d.jpg")], capture_output=True, text=True, errors="replace")
+        files = sorted(os.listdir(tmp))
+        if r.returncode != 0 or not files:
+            return None
+        idx = pick(len(files), CFG["video_frames"])
+        if not 1 <= k <= len(idx):
+            return None
+        with Image.open(os.path.join(tmp, files[idx[k - 1]])) as im:
+            return im.convert("RGB")
+
+
 BOX_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["box"], "properties": {
     "box": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4}}}
 
@@ -2116,7 +2181,12 @@ def zoom_on(path, media, d):
     or missing. None if the judge cannot say where it is."""
     from PIL import Image
     import io
-    pictures, _ = media
+    pictures, is_video = media
+    if is_video:
+        k = d.get("frame") or 0
+        if not 1 <= k <= len(pictures):
+            return None
+        pictures = [pictures[k - 1]]                      # the frame the flaw was seen in
     content = [{"type": "text", "text": "Give the bounding box of this part of the picture: %s (%s). Return JSON box "
                                         "[x0, y0, x1, y1] in 0-1000 coordinates of the picture's width and height."
                                         % (d["where"], d["what"][:80])}]
@@ -2130,12 +2200,17 @@ def zoom_on(path, media, d):
     x0, y0, x1, y1 = [max(0, min(1000, int(v))) for v in json.loads(msg.get("content") or "{}").get("box") or [0, 0, 0, 0]]
     if x1 - x0 < 10 or y1 - y0 < 10 or (x1 - x0) * (y1 - y0) > 700000:
         return None                       # no box, or nearly the whole picture (a close-up would show nothing new)
-    with Image.open(path) as im:
-        im = im.convert("RGB")
-        W, H = im.size
-        mx, my = (x1 - x0) * 0.25, (y1 - y0) * 0.25      # some of the surroundings, so connections can be seen
-        crop = im.crop((int(max(0, x0 - mx) * W / 1000), int(max(0, y0 - my) * H / 1000),
-                        int(min(1000, x1 + mx) * W / 1000), int(min(1000, y1 + my) * H / 1000)))
+    if is_video:
+        im = video_frame(path, k)
+        if im is None:
+            return None
+    else:
+        with Image.open(path) as f:
+            im = f.convert("RGB")
+    W, H = im.size
+    mx, my = (x1 - x0) * 0.25, (y1 - y0) * 0.25          # some of the surroundings, so connections can be seen
+    crop = im.crop((int(max(0, x0 - mx) * W / 1000), int(max(0, y0 - my) * H / 1000),
+                    int(min(1000, x1 + mx) * W / 1000), int(min(1000, y1 + my) * H / 1000)))
     s = CFG["judge_max_side"] / float(max(crop.size))
     crop = crop.resize((max(1, int(crop.width * s)), max(1, int(crop.height * s))))
     buf = io.BytesIO(); crop.save(buf, "JPEG", quality=90)
@@ -2144,9 +2219,9 @@ def zoom_on(path, media, d):
 
 def drop_unseen(media, defects, path=None):
     """A claim that costs points (major or moderate) only counts if a close-up of that spot, cut from the full-size
-    picture, still looks wrong. Asked without repeating the claim (a leading question gets a yes). Whole-frame and
-    minor claims, video frames, and claims the judge cannot place are kept."""
-    if not path or media[1]:
+    picture (for a video: from the frame it was seen in), still looks wrong. Asked without repeating the claim (a leading
+    question gets a yes). Whole-frame and minor claims, and claims the judge cannot place, are kept."""
+    if not path:
         return defects
     kept = []
     for d in defects:
@@ -2156,7 +2231,9 @@ def drop_unseen(media, defects, path=None):
                 fine = close is not None and _yes(([close], False),
                     "This is an enlarged close-up of part of a picture. Does it look correct and natural for the "
                     "picture's style? A part that goes behind something or out of the close-up is hidden, not broken. "
-                    "Answer yes if it looks right, no if something is clearly wrong.")
+                    + ("It is one frame of a video: a part blurred or smeared by fast movement is motion blur, which "
+                       "is natural, not broken. " if media[1] else "")
+                    + "Answer yes if it looks right, no if something is clearly wrong.")
             except Exception:
                 fine = False
             if fine:
@@ -2215,13 +2292,15 @@ def inspect_quality(media, goal, path=None):
             for d in items or []:
                 if isinstance(d, dict) and str(d.get("what", "")).strip() and d.get("severity") in PENALTY:
                     defects.append({"what": str(d["what"]).strip()[:140], "where": str(d.get("where", "")).strip()[:60],
-                                    "severity": d["severity"], "whole_frame": d.get("whole_frame") is True})
+                                    "severity": d["severity"], "whole_frame": d.get("whole_frame") is True,
+                                    "frame": d.get("frame") if isinstance(d.get("frame"), int) else 0})
             defects = defects[:12]
             answers = ask_quality_checks(media)
             # the body check alone said yes for fur and smooth skin that were fine: it counts only when the main look agrees
             if isinstance(raw, dict) and raw.get("body_incomplete") is not True:
                 answers["body_incomplete"] = False
             defects = apply_quality_checks(defects, answers)
+            defects = merge_repeats(defects)
             defects = drop_unseen(media, defects, path)
             # a claim only counts if a second look at that spot confirms it; the rest stays listed as minor
             if CFG["verify_defects"]:
