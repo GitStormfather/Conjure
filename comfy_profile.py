@@ -756,11 +756,6 @@ def _lora_layers(shapes):
     return {_norm_layer(k): (up[k][0], down[k][1]) for k in down if k in up}
 
 
-def _base_layers(shapes):
-    return {_norm_layer(k[:-len(".weight")]): (s[0], s[1]) for k, s in shapes.items()
-            if k.endswith(".weight") and len(s) >= 2}
-
-
 def _norm_layer(name):
     """A layer name in one spelling for LoRA and base files: 'lora_unet_double_blocks_0_img_attn_qkv' and
     'diffusion_model.double_blocks.0.img_attn.qkv' both become 'double_blocks_0_img_attn_qkv'."""
@@ -790,6 +785,28 @@ def _base_layers(shapes):
             if k.endswith(".weight") and len(s) >= 2}
 
 
+def _unpacked(bl, shapes, lora_layers):
+    """Base layer shapes as the model sees them. A quantised layer (ComfyUI marks one with a '<layer>.comfy_quant'
+    entry: nvfp4, int4 ...) stores several values per byte, so its stored input size is a fraction of the real one
+    (5376 is stored as 2688). The packing factor is the one that makes the same-named LoRA layers fit; every packed
+    layer of the file is read with it."""
+    packed = {_norm_layer(k[:-len(".comfy_quant")]) for k in shapes if k.endswith(".comfy_quant")}
+    packed &= set(bl)
+    if not packed:
+        return bl
+    from collections import Counter
+    votes = Counter()
+    for name in packed:
+        out, inn = bl[name]
+        for k, v in lora_layers.items():
+            if (name == k or name.endswith("_" + k)) and v[0] == out and inn and v[1] % inn == 0:
+                votes[v[1] // inn] += 1
+    factor = votes.most_common(1)[0][0] if votes else 1
+    if factor == 1:
+        return bl
+    return {k: ((v[0], v[1] * factor) if k in packed else v) for k, v in bl.items()}
+
+
 def lora_fit(base_path, lora_path):
     """('ok'|'no'|'unknown', reason): does every layer the LoRA edits exist, under its name and with the same shape,
     in the base model? A LoRA written with other layer names (another format, or another model) is told apart by
@@ -798,7 +815,7 @@ def lora_fit(base_path, lora_path):
     if not b or not l:
         return _arch_fit(base_path, lora_path, l, "cannot read tensor shapes")
     layers = {k: v for k, v in _lora_layers(l[1]).items() if min(v) >= 64}
-    bl = _base_layers(b[1])
+    bl = _unpacked(_base_layers(b[1]), b[1], layers)
     if len(layers) < 4 or len(bl) < 3:
         return _arch_fit(base_path, lora_path, l, "not enough layers to compare")
     # a LoRA layer name is the end of the base model's full name for it ('text_model_encoder_layers_0_mlp_fc1' is the
