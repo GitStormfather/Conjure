@@ -447,9 +447,21 @@ def unrunnable(g, info):
     if any(re.search(r"^Load(Video|Audio)", str(n.get("class_type"))) for n in g.values()):
         return "it starts from a video or sound file"
     for e in comfy_builder.validate(g, info):
-        if "is not installed" in e or ("is not a listed value" in e and FILE_RE.search(e)):
+        if "is not installed" in e:
             return e
+    missing = sorted({v for n in g.values() for f, v in (n.get("inputs") or {}).items()
+                      if not file_installed(info, n.get("class_type"), f, v)})
+    if missing:
+        return "model file%s not installed: %s" % ("s" if len(missing) > 1 else "", ", ".join(missing[:3]))
     return ""
+
+
+def file_installed(info, cls, field, v):
+    """False when v is a model file the node lists its choices for and it is not one of them (not installed)."""
+    if not (isinstance(v, str) and FILE_RE.search(v)):
+        return True
+    opts = comfy_builder.options_of(info, cls, field)
+    return not opts or v in opts or v.replace("\\", "/") in [str(o).replace("\\", "/") for o in opts]
 
 
 def load_examples(dirs, info, library=None, start_image=None):
@@ -1123,7 +1135,8 @@ class Agent:
         self.snapshot = None        # last graph that passed every check
         if self._start:             # repairing/improving: keep the base model and its matching parts
             self.locked = {nid for nid, n in self.g.nodes.items() if "Loader" in n["class_type"] and not SUPPORT_RE.search(n["class_type"])
-                           and (MODEL_FIELDS.match(next(iter(n["inputs"]), "")) or n["class_type"] in ("CheckpointLoaderSimple",))}
+                           and (MODEL_FIELDS.match(next(iter(n["inputs"]), "")) or n["class_type"] in ("CheckpointLoaderSimple",))
+                           and self.has_files(n)}
         self.stale = set()          # text copied from an example that must be rewritten for this request
         self.overview = self.cat.models_overview()
 
@@ -2163,7 +2176,8 @@ class Agent:
         if act == "load_example" and self.may_switch:
             self.locked = set()             # a new start: its own base model is locked from here on
         if not self.locked and act == "load_example" and (self._lock_next or self.may_switch):
-            self.locked = {nid for nid, n in self.g.nodes.items() if "Loader" in n["class_type"] and not SUPPORT_RE.search(n["class_type"])}
+            self.locked = {nid for nid, n in self.g.nodes.items() if "Loader" in n["class_type"] and not SUPPORT_RE.search(n["class_type"])
+                           and self.has_files(n)}
         pos, neg = comfy_profile.prompt_nodes(self.g.nodes)
         # the workflow author's own prompt shows the layout this model was made for (sections, labels, closing exclusions)
         texts = [str(self.g.nodes[nid]["inputs"][f]) for nid, f in pos]
@@ -2236,9 +2250,16 @@ class Agent:
             items.sort(key=lambda kv: graph_media(kv[1]) != self.media)
         return items
 
+    def has_files(self, n):
+        """Every model file the node loads is installed. A loader naming a missing file is never locked: ComfyUI
+        rejects it, so a repair must be free to change it."""
+        return all(file_installed(self.info, n["class_type"], f, v) for f, v in n["inputs"].items())
+
     def media_bases(self):
         """Base model files of the examples that make the requested kind of output."""
-        return sorted({m for g in self.examples.values() if not self.media or graph_media(g) == self.media for m in main_models(g)})
+        have = _installed(self.info)
+        return sorted({m for g in self.examples.values() if not self.media or graph_media(g) == self.media
+                       for m in main_models(g) if m in have or m.replace("\\", "/") in have})
 
     def unwired_bases(self):
         """Installed generator files (any loader: checkpoint, diffusion model, GGUF) that no working example uses yet,

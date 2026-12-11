@@ -436,7 +436,7 @@ MAIN_LOADER = re.compile(r"UNETLoader|UnetLoaderGGUF|CheckpointLoader", re.I)
 
 def learn(api, models, media):
     """What a ComfyUI example workflow shows about its files, kept in model_facts.json: where each file is downloaded
-    from, and what its one main model makes (a video template's model makes videos). Called for the template as
+    from, and what its one main model makes (a video template's model makes videos, a sound template's model sound). Called for the template as
     published and for its copy fitted to the installed files (so the installed file learns it too)."""
     for ms in models.values():
         for m in ms:
@@ -444,9 +444,13 @@ def learn(api, models, media):
                 comfy_facts.put(m["name"], url=m["url"])
     mains = {v for n in api.values() if MAIN_LOADER.search(n["class_type"])
              for v in n["inputs"].values() if isinstance(v, str) and comfy_models.FILE_RE.search(v)}
-    if len(mains) == 1 and media in ("image", "video"):
+    if len(mains) == 1 and media:
         f = next(iter(mains))
-        if comfy_facts.get(f).get("media_from", "").startswith("ComfyUI") or not comfy_facts.get(f).get("media"):
+        have = comfy_facts.get(f)
+        # a template is evidence and beats a guess; sound/3D never overrides a template that showed image or video
+        if (not have.get("media") or not have.get("media_from", "").startswith("ComfyUI")
+                or (have.get("media") == media) or media in ("image", "video")
+                and have.get("media") not in ("image", "video")):
             comfy_facts.put(f, media=media, media_from="ComfyUI's example workflow")
 
 

@@ -81,19 +81,20 @@ def _evidence(name, extra=""):
 
 
 MEDIA_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["makes"], "properties": {
-    "makes": {"type": "string", "enum": ["videos", "still pictures", "not a picture or video generator", "unknown"]}}}
+    "makes": {"type": "string", "enum": ["videos", "still pictures", "sound or music", "3D objects", "not a picture or video generator", "unknown"]}}}
 
 
 def media(name, evidence="", ask=True):
-    """"video" or "image": what a generator model file makes - from ComfyUI's templates that use it or earlier runs,
+    """"video" or "image" (None for sound, 3D or anything else): what a generator model file makes - from ComfyUI's templates that use it or earlier runs,
     else asked of the loaded model (its own knowledge and a web search). None when nothing tells."""
     m = get(name).get("media")
     if m or not ask or not ASK:
         return m or None
-    r = ASK("A model file for ComfyUI: %s\n%s\n\nDoes this model make videos or still pictures? Use the evidence and "
+    r = ASK("A model file for ComfyUI: %s\n%s\n\nWhat does this model make: videos, still pictures, sound or music, 3D objects, or something else? Use the evidence and "
             "what you know about this model or the model it is a copy or fine-tune of. JSON {\"makes\": ...}"
             % (_key(name), _evidence(name, evidence)), MEDIA_SCHEMA)
-    got = {"videos": "video", "still pictures": "image", "not a picture or video generator": "other"}.get(
+    got = {"videos": "video", "still pictures": "image", "sound or music": "audio", "3D objects": "3d",
+           "not a picture or video generator": "other"}.get(
         (r or {}).get("makes"))
     if got:
         put(name, media=got, media_from="the LM Studio model")
