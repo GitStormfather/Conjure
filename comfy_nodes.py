@@ -182,7 +182,8 @@ def _run_task(base, kind, params, log, wait_s=1200):
             _req(base, "/v2/manager/queue/task", {"ui_id": ui_id, "client_id": "conjure", "kind": kind, "params": params})
             _req(base, "/v2/manager/queue/start", {})
         else:
-            legacy = {"install": "/manager/queue/install", "disable": "/manager/queue/disable"}[kind]
+            legacy = {"install": "/manager/queue/install", "disable": "/manager/queue/disable",
+                      "uninstall": "/manager/queue/uninstall"}[kind]
             _req(base, legacy, dict(params, ui_id=ui_id))
             _req(base, "/manager/queue/start", {})
     except urllib.error.HTTPError as e:
@@ -237,3 +238,11 @@ def load_error(base, pack_id):
     if isinstance(got, dict):
         return str(got.get("msg") or got.get("error") or got.get("traceback") or "")[-600:]
     return str(got or "")[-600:]
+
+
+def uninstall(base, pack_id, log=print):
+    """Remove an installed pack from disk through ComfyUI-Manager: (ok, message). ComfyUI must restart to unload it."""
+    ok, msg = _run_task(base, "uninstall", {"node_name": pack_id, "id": pack_id}, log, wait_s=300)
+    if ok and pack_id in installed(base):
+        ok, msg = False, "ComfyUI-Manager reported %r but the pack is still listed as installed" % msg
+    return ok, msg
