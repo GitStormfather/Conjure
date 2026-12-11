@@ -1148,6 +1148,7 @@ class App:
                 "media": "video" if f.lower().endswith(VIDEO_EXT) else "image",
                 "edit": bool(run.get("start_image")) and not f.lower().endswith(VIDEO_EXT),
                 "judge_score": judge_score if isinstance(judge_score, (int, float)) else None,
+                "judge_match": v.get("match_score"), "judge_quality": v.get("quality_score"),
                 "judge_reason": v.get("reason") or "",
                 "judge_missing": v.get("missing") or [], "judge_wrong": v.get("wrong") or [],
                 "your_score": score, "why": text})

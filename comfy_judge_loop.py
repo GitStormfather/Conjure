@@ -1894,12 +1894,17 @@ def image_to_b64(path):
         with open(path, "rb") as f:
             return base64.b64encode(f.read()).decode()
 
+RUN_START = {}      # "when" the run started: corrections saved during a run reach the judge from the next run on,
+                    # so every result of one run is judged by the same standard (they replace their own scores at once)
+
+
 def feedback_note(is_video):
     """The user's own corrections of earlier scores (saved by the GUI's Disagree button), or ""."""
     if not CFG.get("use_feedback"):
         return ""
     try:
-        return comfy_feedback.prompt_block("video" if is_video else "image", editing(), CFG.get("feedback_examples", 6))
+        return comfy_feedback.prompt_block("video" if is_video else "image", editing(), CFG.get("feedback_examples", 6),
+                                           before=RUN_START.get("when"))
     except Exception:
         return ""
 
@@ -2464,7 +2469,7 @@ def overruled_by_checks(v, confirmed):
                    "are only about one of the checked parts (the same requirement, in any wording). A complaint that "
                    "is also about anything else is not listed. JSON {\"overruled\": [numbers]}" % (
                        "\n".join("- " + c["item"] for c in confirmed),
-                       "\n".join("%d. %s: %s" % (i, k, x) for i, (k, x) in enumerate(complaints))), OVERRULE_SCHEMA) or {}
+                       "\n".join("%d. %s: %s" % (i, k, x) for i, (k, x) in enumerate(complaints))), OVERRULE_SCHEMA, 0) or {}
     drop = {i for i in r.get("overruled") or [] if isinstance(i, int) and 0 <= i < len(complaints)}
     if not drop:
         return
@@ -2478,24 +2483,57 @@ def overruled_by_checks(v, confirmed):
             v["match_score"] = 8.5
 
 
-def check_request(media, goal, v):
+HEARD_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["heard"], "properties": {
+    "heard": {"type": "array", "items": {"type": "integer"}}}}
+_HEARD = {}
+
+
+def heard_items(items):
+    """The numbers of the request parts that are about sound (heard, not seen), asked once per list."""
+    key = tuple(items)
+    if key not in _HEARD:
+        r = ask_schema("Parts of a request for a video with sound:\n%s\n\nWhich parts are only about what is HEARD (a "
+                       "voice, laughter, speech, music, a sound effect), so that pictures cannot show them? A part about "
+                       "something seen that also makes a sound (an explosion, a clap) is not listed. JSON {\"heard\": "
+                       "[numbers]}" % "\n".join("%d. %s" % (i, t) for i, t in enumerate(items)), HEARD_SCHEMA, 0) or {}
+        _HEARD[key] = {i for i in r.get("heard") or [] if isinstance(i, int) and 0 <= i < len(items)}
+    return _HEARD[key]
+
+
+def check_request(media, goal, v, audio=None):
     """Check each part of the request on its own and lower the score for what is missing: the overall score alone
     lets a picture through that shows most of the request. Every answer gets a second opinion (does what the judge said
     it saw meet the item?), and a third look when the two differ, so a judge that errs either way is corrected."""
     items = request_checklist(goal)
     if not items:
         return
+    heard = heard_items(items) if media[1] else set()
+    sound = [items[i] for i in sorted(heard)]
+    items = [t for i, t in enumerate(items) if i not in heard]      # frames cannot show a sound
     try:
-        answers = check_items(media, items)
+        answers = check_items(media, items) if items else []
     except Exception as e:
         print("    could not check the request item by item: %s" % e)
         return
+    for item in sound:
+        if not audio:
+            continue                         # no sound analysis: left to the whole-video verdict
+        r = ask_schema("A part of a video request that is about sound: %s\nWhat an analysis of the video's sound track "
+                       "found:\n%s\n\nIs that part there? yes, partly (only some of it, or too faint) or no. The sound "
+                       "labels come from an automatic tagger that misses quiet or unusual sounds; a voice it does not "
+                       "name may still be there when speech or vocal sounds are found. JSON {\"answer\": "
+                       "\"yes|partly|no\"}" % (item, audio[:1500]), SEEN_ANSWER_SCHEMA, 0) or {}
+        if r.get("answer") in ("yes", "partly", "no"):
+            answers.append((item, r["answer"], "(heard) from the sound analysis"))
     final = []
     ask = ("Look closely at the %s. Is this true of it: %%s\nJudge only what is visible: if the viewpoint or the "
            "frame cannot show it and nothing visible contradicts it, answer yes. A style is about the medium (drawn, "
            "painted, photographed, 3D-modelled), not shading, gloss or detail." % ("video" if media[1] else "picture"))
     for item, answer, seen in answers:
         first = answer
+        if seen.startswith("(heard)"):
+            final.append({"item": item, "answer": answer, "seen": seen, "first": first})
+            continue
         # a second opinion on every part, whichever way the first one went (one look errs both ways): does what the
         # judge itself said it saw meet the item? Seeing and deciding apart: a judge can describe "a view looking
         # down" and still answer no to "seen from above". When the two differ, another look at the picture decides.
@@ -2504,7 +2542,7 @@ def check_request(media, goal, v):
                 "One part of a picture request: %s\nWhat the picture shows for it, as described by someone who looked: "
                 "%s\nDoes what is described meet that part? Judge the meaning, not the wording: a more specific kind "
                 "of the same thing, or the same thing in other words, meets it. yes, partly (only some of it) or no. "
-                "JSON {\"answer\": \"yes|partly|no\"}" % (item, seen), SEEN_ANSWER_SCHEMA) or {}).get("answer") if seen else None
+                "JSON {\"answer\": \"yes|partly|no\"}" % (item, seen), SEEN_ANSWER_SCHEMA, 0) or {}).get("answer") if seen else None
             if second in ("yes", "partly", "no") and second != first:
                 third = _yes(media, ask % item)
                 answer = "yes" if third else (first if first != "yes" else second)
@@ -2580,7 +2618,7 @@ def judge_image(path, goal, used, negative=""):
                 if request_misses:
                     v["score"] = min(float(v["score"]), 7.0)
                 if CFG["check_each"]:
-                    check_request(media, goal, v)
+                    check_request(media, goal, v, audio)
                 if audio: v["audio_analysis"] = audio
                 if CFG["inspect_quality"]:
                     q = inspect_quality(media, goal, path)
@@ -2691,14 +2729,14 @@ def _facts_search(query):
     return web_search(query) if CFG["research_syntax"] != "never" else []
 
 
-def ask_schema(text, schema):
+def ask_schema(text, schema, temperature=0.3):
     """Ask the loaded LM Studio model for JSON matching a schema (used by the workflow builder).
     Returns a dict or None. Forced schema first (fast, reliable), then a thinking pass."""
     needed = schema.get("required", [])
     url = "http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"]
     why = []
     for think in (False, True):
-        payload = {"model": JUDGE_ID, "temperature": 0.3, "max_tokens": 8000 if think else 5000,
+        payload = {"model": JUDGE_ID, "temperature": temperature, "max_tokens": 8000 if think else 5000,
                    "messages": [{"role": "user", "content": text}]}
         if think:
             payload["messages"][0]["content"] += "\nThink it through, then end with one JSON object using exactly those keys."
@@ -4867,6 +4905,7 @@ def main():
     run_dir = None
     if not a.check:
         run_dir = os.path.join(CFG["run_root"], time.strftime("run_%Y%m%d_%H%M%S"))
+        RUN_START["when"] = time.strftime("%Y-%m-%d %H:%M")
         os.makedirs(run_dir, exist_ok=True)
         log_path = os.path.abspath(os.path.join(run_dir, "log.txt"))
         start_run_log(log_path)

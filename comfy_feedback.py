@@ -50,10 +50,10 @@ def for_file(file, path=None):
     return next((e for e in load(path) if file and e.get("file") == file), None)
 
 
-def pick(media, edit, limit=6, path=None):
+def pick(media, edit, limit=6, path=None, before=None):
     """The corrections most worth showing the judge: same kind of output (image/video, edit or not) first,
-    newest first."""
-    items = load(path)
+    newest first. before ("YYYY-MM-DD HH:MM"): only corrections saved earlier, so one run is judged by one standard."""
+    items = [e for e in load(path) if not before or e.get("when", "") < before]
     items.sort(key=lambda e: (e.get("media") == media, bool(e.get("edit")) == bool(edit), e.get("when", "")), reverse=True)
     return items[:max(0, int(limit or 0))]
 
@@ -63,19 +63,24 @@ def _short(s, n):
     return s if len(s) <= n else s[:n - 3] + "..."
 
 
-def prompt_block(media, edit, limit=6, path=None):
-    """Text for the judge's instructions, or "" when there are none."""
-    items = pick(media, edit, limit, path)
+def prompt_block(media, edit, limit=6, path=None, before=None):
+    """Text for the judge's instructions, or "" when there are none. The judge's own old wording is left out: a
+    small judge copies it word for word onto a new result instead of looking."""
+    items = pick(media, edit, limit, path, before)
     if not items:
         return ""
+    num = lambda x: "%g" % x if isinstance(x, (int, float)) else None
     lines = []
     for e in items:
-        js, ys = e.get("judge_score"), e.get("your_score")
-        lines.append('- request "%s"%s: the judge gave %s%s; the user says %s, because: "%s"' % (
-            _short(e.get("request"), 120), " (an edit of the user's picture)" if e.get("edit") else "",
-            "%g" % js if isinstance(js, (int, float)) else "?",
-            (' ("%s")' % _short(e.get("judge_reason"), 160)) if e.get("judge_reason") else "",
-            "%g" % ys if isinstance(ys, (int, float)) else "a different score", _short(e.get("why"), 300)))
+        ys = e.get("your_score")
+        parts = [("%s for matching the request" % num(e["judge_match"])) if num(e.get("judge_match")) else "",
+                 ("%s for picture quality" % num(e["judge_quality"])) if num(e.get("judge_quality")) else ""]
+        judge = ", ".join(p for p in parts if p) or (num(e.get("judge_score")) or "?")
+        lines.append('- request "%s"%s: the judge gave %s; the user says %s, because: "%s"' % (
+            _short(e.get("request"), 120), " (an edit of the user's picture)" if e.get("edit") else "", judge,
+            num(ys) or "a different score", _short(e.get("why"), 300)))
     return ("\nTHE USER'S CORRECTIONS OF EARLIER SCORES. They are about OTHER results, not the ones in front of you; they "
             "show what this user counts as a real problem and what they think is fine. Hold these results to the same "
-            "standard (look for the same kinds of problems), but judge only what you can see here:\n" + "\n".join(lines))
+            "standard (look for the same kinds of problems), but judge only what you can see here, and describe it in "
+            "your own words - a result like one of those may well be better or worse in exactly that respect:\n"
+            + "\n".join(lines))
