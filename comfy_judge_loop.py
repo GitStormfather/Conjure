@@ -206,46 +206,55 @@ def read_request(goal):
 
 NAMED_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["named"], "properties": {
     "named": {"type": "array", "maxItems": 3, "items": {"type": "object", "additionalProperties": False,
-              "required": ["name", "from"], "properties": {"name": {"type": "string"}, "from": {"type": "string"}}}}}}
-LOOKS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["looks"], "properties": {
-    "looks": {"type": "string", "maxLength": 600}}}
+              "required": ["name", "from", "search_terms", "claims"], "properties": {
+                  "name": {"type": "string"}, "from": {"type": "string"},
+                  "search_terms": {"type": "string", "maxLength": 120},
+                  "claims": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 120}}}}}}}
+LOOKS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["confirmed", "contradicted", "looks"],
+                "properties": {"confirmed": {"type": "array", "items": {"type": "integer"}},
+                               "contradicted": {"type": "array", "items": {"type": "integer"}},
+                               "looks": {"type": "string", "maxLength": 600}}}
 
 
 def subject_facts(goal):
-    """What the specific characters, real people, creatures or places the request names look like, read by the LM
-    Studio model from a web search: a prompt writer that does not know one otherwise makes up a look (armour for a
-    character who wears none). Kept in request_facts.json with the request, so each request is looked up once.
-    Returns "" when the request names none, or nothing was found."""
+    """What the specific characters, real people, creatures or places the request names look like:
+    [{"name", "looks"}], "looks" "" when no look could be confirmed. Only what web pages say counts. What the loaded
+    model believes it knows is used to search better and as claims for the pages to confirm or contradict - never as
+    a source on its own (a model states a guess, armour for a character who wears none, as surely as a fact). Kept
+    in request_facts.json with the request, so each request is looked up once."""
     key = "subjects: " + re.sub(r"\s+", " ", goal or "").strip()
     try:
         known = json.load(open(REQUEST_FILE, encoding="utf-8"))
     except (OSError, ValueError):
         known = {}
-    if key in known:
+    if isinstance(known.get(key), list):
         return known[key]
     if CFG["research_syntax"] == "never":
-        return ""
+        return []
     if not LMS_LOADED:
         start_lms()
     r = ask_schema("REQUEST: %s\n\nDoes this request name a specific existing character, real person, creature, "
                    "place or thing from a book, film, game, show, history or the real world, whose look a picture "
-                   "must get right? List each one, with the work or field it is from (\"\" if the request does not "
-                   "say and you do not know). Generic things (a knight, a dragon, a castle) are not named. JSON "
-                   "{\"named\": [{\"name\", \"from\"}]}" % goal, NAMED_SCHEMA, 0) or {}
+                   "must get right? Generic things (a knight, a dragon, a castle) are not named. For each one:\n"
+                   "name = as the request names it;\nfrom = the work or field it is from (\"\" if you do not know);\n"
+                   "search_terms = a few words that would find pages about it (its full name, the series, other names "
+                   "it goes by);\nclaims = what you believe it looks like, as short separate claims (what it is - man, "
+                   "woman, creature, place -, hair, clothing, marks...). These are only checked against web pages, "
+                   "never used unchecked: leave out anything you are unsure of, [] if you do not know.\n"
+                   "JSON {\"named\": [...]}" % goal, NAMED_SCHEMA, 0) or {}
     out = []
     for n in (r.get("named") or [])[:3]:
         name, src = str(n.get("name") or "").strip(), str(n.get("from") or "").strip()
         if not name:
             continue
+        claims = [str(c).strip() for c in n.get("claims") or [] if str(c).strip()][:8]
+        terms = re.sub(r"\s+", " ", str(n.get("search_terms") or "")).strip()
         found = []
-        for q in ("%s %s appearance" % (name, src), "%s %s appearance hair eyes clothing" % (name, src)):
+        for q in ("%s %s appearance" % (name, src), "%s appearance hair eyes clothing" % (terms or name + " " + src)):
             try:
                 found += [x for x in web_search(re.sub(r"\s+", " ", q).strip())[:6] if x[0] not in {f[0] for f in found}]
             except Exception as e:
                 print("  search failed: %s" % str(e)[:160])
-        if not found:
-            continue
-        # snippets are mostly a biography: the top pages' own description sections hold the look
         pages = []
         for u, t, _sn in found[:8]:          # many wikis refuse automated reading: the ones that allow it
             txt = page_text(u, focus=r"\b(Appearance|Physical (description|appearance)|Description)\b", n=1800)
@@ -254,34 +263,54 @@ def subject_facts(goal):
             if len(pages) >= 2:
                 break
         print("  looked up what %s looks like (%d web results, %d pages read)" % (name, len(found), len(pages)))
-        a = ask_schema("What does %s%s look like? From these web search results:\n%s\n\nIn two to four short "
-                       "sentences, the look a picture of them needs. Start with what they are: man, woman, boy, girl, "
-                       "creature or place, and roughly how old (the results' he/she, his/her tell you). Then build, "
-                       "face, hair, skin, usual clothing and colours, what they carry, distinctive marks. Only looks: "
-                       "no story, rank or deeds. Only what the results (or well-known facts about them) support; "
-                       "where they say what this subject does NOT wear or have, say so. \"\" if the results are "
-                       "about something else. JSON {\"looks\": ...}" % (
-                           name, (" (from %s)" % src) if src else "",
-                           ("\n".join("- %s: %s" % (t, sn) for _u, t, sn in found)[:1500] + "\n\n" +
-                            "\n\n".join(pages))[:5500]), LOOKS_SCHEMA, 0) or {}
-        looks = str(a.get("looks") or "").strip()
-        if looks:
-            out.append("%s: %s" % (name, looks))
-    facts = " ".join(out)
-    known[key] = facts
+        looks = ""
+        if found:
+            a = ask_schema(
+                "What does %s%s look like? WEB SEARCH RESULTS AND PAGES:\n%s\n\nCLAIMS someone made from memory (they "
+                "may be wrong):\n%s\n\nconfirmed = numbers of the claims these results clearly support; contradicted = "
+                "numbers of the claims they go against;\nlooks = two to four short sentences on the look a picture "
+                "needs, using ONLY what these results say (a claim only if confirmed): first what it is - man, woman, "
+                "boy, girl, creature or place, and roughly how old (the results' he/she, his/her count) -, then build, "
+                "face, hair, skin, usual clothing and colours, what it carries, distinctive marks; where the results "
+                "say what it does NOT wear or have, say so. Only looks: no story, rank or deeds. Anything the results "
+                "do not say is left out, even if it seems likely. \"\" if the results say nothing about its look or "
+                "are about something else. JSON {\"confirmed\": [...], \"contradicted\": [...], \"looks\": ...}" % (
+                    name, (" (from %s)" % src) if src else "",
+                    ("\n".join("- %s: %s" % (t, sn) for _u, t, sn in found)[:1500] + "\n\n" + "\n\n".join(pages))[:5500],
+                    "\n".join("%d. %s" % (i, c) for i, c in enumerate(claims)) or "(none)"), LOOKS_SCHEMA, 0) or {}
+            looks = str(a.get("looks") or "").strip()
+            ok = {i for i in a.get("confirmed") or [] if isinstance(i, int) and 0 <= i < len(claims)}
+            bad = {i for i in a.get("contradicted") or [] if isinstance(i, int) and 0 <= i < len(claims)} - ok
+            if claims:
+                print("    what the model believed: %d confirmed by the pages, %d contradicted, %d unconfirmed (all "
+                      "but the confirmed ones are left out)%s" % (
+                          len(ok), len(bad), len(claims) - len(ok) - len(bad),
+                          (" - contradicted: " + "; ".join(claims[i] for i in sorted(bad))) if bad else ""))
+        out.append({"name": name, "looks": looks})
+    known[key] = out
     try:
         with open(REQUEST_FILE, "w", encoding="utf-8") as fh:
             json.dump(known, fh, indent=1, ensure_ascii=False)
     except OSError:
         pass
-    return facts
+    return out
+
+
+NAME_ONLY_NOTE = """
+NAMED SUBJECTS WHOSE LOOK COULD NOT BE CONFIRMED: {names}. Write them by their name only: do not give them
+clothing, armour, gear, colours or features (a guess is often wrong, and the image model may know them by name)."""
 
 
 def use_subject_facts(goal):
-    facts = subject_facts(goal)
-    SYNTAX["subject"] = SUBJECT_NOTE.format(facts=facts) if facts else ""
+    subjects = subject_facts(goal)
+    facts = " ".join("%s: %s" % (x["name"], x["looks"]) for x in subjects if x.get("looks"))
+    unknown = [x["name"] for x in subjects if not x.get("looks")]
+    SYNTAX["subject"] = ((SUBJECT_NOTE.format(facts=facts) if facts else "")
+                         + (NAME_ONLY_NOTE.format(names=", ".join(unknown)) if unknown else ""))
     if facts:
         print("  what the named subjects look like: %s" % facts[:400])
+    if unknown:
+        print("  no look could be confirmed for %s: the prompts name them without describing them" % ", ".join(unknown))
     return facts
 
 
@@ -5034,8 +5063,7 @@ def main():
         log_path = os.path.abspath(os.path.join(run_dir, "log.txt"))
         start_run_log(log_path)
         if SYNTAX.get("subject"):
-            print("  what the named subjects look like (looked up on the web): %s"
-                  % SYNTAX["subject"].split("(looked up on the web): ", 1)[-1].split("\nDescribe them", 1)[0][:600])
+            print("  named subjects (looked up on the web):%s" % " ".join(SYNTAX["subject"].split())[:700])
         with open(os.path.join(CFG["run_root"], "latest_log.txt"), "w", encoding="utf-8") as f:
             f.write(log_path + "\n")
         print("Run started %s" % time.strftime("%Y-%m-%d %H:%M:%S"))

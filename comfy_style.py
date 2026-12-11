@@ -117,7 +117,7 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True,
             "for black and white);\n"
             "subject_terms_against = terms of the positive prompt, copied exactly, that say something about the "
             "request's subjects that its words contradict (a different number of people, gender, pose or action)" +
-            (", or that the KNOWN LOOK below contradicts or does not support (clothing, gear or features a named "
+            (", or that what is KNOWN ABOUT THE NAMED SUBJECTS below contradicts or does not support (clothing, gear or features a named "
              "subject does not have)" if facts else "") + ";\n"
             "contradictions = groups of positive prompt terms that cannot all be true of one picture (for example two "
             "different poses or times of day), each {terms: copied exactly, keep: the one of them the request means, "
@@ -129,11 +129,11 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True,
             "exact text to WRITE INTO THE PROMPT that the guide documents for leaving that part out (for example "
             "\"field_name: value\"), never a sentence of instructions; \"\" if the guide documents none};\n"
             "lost_from_request = things the request asks for that the prompt does not say, written as the prompt would "
-            "say them" + (", and the parts of the KNOWN LOOK a picture needs that the prompt does not say" if facts
+            "say them" + (", and the parts of their known look a picture needs that the prompt does not say" if facts
                           else "") + ".%s")
             % (goal, str(guide or "(none found)")[:3000], str(positive)[:3500],
                str(negative)[:2500] if has_negative else "(this model has no negative prompt)",
-               ("\nKNOWN LOOK OF THE NAMED SUBJECTS: " + str(facts).strip()) if facts else ""), REVIEW_SCHEMA)
+               ("\nKNOWN ABOUT THE NAMED SUBJECTS: " + str(facts).strip()) if facts else ""), REVIEW_SCHEMA)
     if not r:
         return [], [], []
     inside = lambda t, text: str(t).strip() and str(t).strip() in str(text)
