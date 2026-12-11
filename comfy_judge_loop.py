@@ -2743,6 +2743,20 @@ def web_search(query):
         why.append("%s: %s" % (backend, "only redirect links" if hits else "no results"))
     raise RuntimeError("no usable results (%s)" % "; ".join(why))
 
+def remote_size_mb(url):
+    """Size of a file on the web in MB, from its first byte's Content-Range (following the site's redirects), or 0."""
+    if not public_url(url):
+        return 0
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-0"})
+        with urllib.request.build_opener(_PublicOnly).open(req, timeout=20) as r:
+            total = (r.headers.get("Content-Range") or "").rpartition("/")[2]
+            size = int(total) if total.isdigit() else int(r.headers.get("Content-Length") or 0) if r.status == 200 else 0
+        return round(size / 1048576) if size > 1 else 0
+    except Exception:
+        return 0
+
+
 def public_url(url):
     """Only ordinary public web pages - never this computer or the local network."""
     try:
@@ -3502,6 +3516,7 @@ def ask_user_model(run_dir, pick, folder, note=""):
         if os.path.isfile(f): os.remove(f)
     spec = {"suggestion": True, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
             "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"], "sha256": pick.get("sha256"),
+            "about": str(pick.get("about") or "")[:300],
             "why": "%s%s - %s%s" % (note, pick["name"], pick.get("why") or "made for what keeps failing",
                                   (" (a different model family: the run builds a new workflow for it, and asks for its own "
                                    "text encoder and VAE if they are not installed, each checked to fit this computer)")
@@ -3511,9 +3526,9 @@ def ask_user_model(run_dir, pick, folder, note=""):
     if CFG["notify"]:
         comfy_notify.engine_notify("Conjure: a model that may help", "%s (about %d MB) - see the console to download "
                                    "it or skip it." % (pick["name"], pick["size_mb"]))
-    print("\n  A MODEL THAT MAY HELP: %s (%s, %d MB)\n    why: %s\n    page: %s\n    save it as: %s\n  WAITING up to %d min "
+    print("\n  A MODEL THAT MAY HELP: %s (%s, %d MB)\n    what it is: %s\n    why: %s\n    page: %s\n    save it as: %s\n  WAITING up to %d min "
           "for an answer (Download in the window, or write download_response.json)" % (
-              pick["name"], pick["kind"], pick["size_mb"], spec["why"], pick["url"], os.path.join(folder, pick["file"]),
+              pick["name"], pick["kind"], pick["size_mb"], spec["about"] or "not known", spec["why"], pick["url"], os.path.join(folder, pick["file"]),
               CFG["suggest_wait_s"] // 60))
     t0 = time.time()
     answer = "timeout"
@@ -5035,6 +5050,16 @@ def main():
             return "No new model file is visible yet. Do not invent a filename. Continue without that stage, or call request_download again once the file is in the folder."
 
         def on_download(spec):
+            spec = dict(spec)
+            name = spec.get("filename") or ""
+            if name and spec.get("url") and not spec.get("size_mb"):
+                spec["size_mb"] = remote_size_mb(spec["url"])
+            if name and not spec.get("about"):
+                try:
+                    spec["about"] = comfy_facts.describe(name, "Folder: %s. Link: %s. Why the run wants it: %s" % (
+                        spec.get("folder_key") or "", spec.get("url") or "", spec.get("why") or ""), ask=bool(LMS_LOADED))
+                except Exception:
+                    pass
             if not CFG["ask_download"]:
                 return {"decision": "deny", "instructions": "Do not use a model that is not installed. Continue without that stage."}
             kind = spec.get("folder_key") or spec.get("filename") or ""

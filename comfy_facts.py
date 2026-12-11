@@ -279,3 +279,23 @@ def lora_strength(name, text, ask=True):
     put(name, strength=value)
     return value
 
+
+ABOUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["about"], "properties": {
+    "about": {"type": "string", "maxLength": 240}}}
+
+
+def describe(name, evidence="", ask=True):
+    """One or two plain sentences on what a model file is and does (what it makes, from what input, which model
+    family), for a download question. Asked once of the loaded model with a web search, kept in model_facts.json."""
+    have = get(name).get("about")
+    if have or not ask or not ASK:
+        return have or ""
+    r = ASK("A model file for ComfyUI: %s\n%s\n\nIn one or two plain sentences for someone deciding whether to "
+            "download it: what is it and what does it do (what it makes, from what input, which model it belongs to)? "
+            "Say only what the evidence or your knowledge supports. JSON {\"about\": ...}" % (_key(name), _evidence(name, evidence)),
+            ABOUT_SCHEMA)
+    about = str((r or {}).get("about") or "").strip()
+    if about:
+        put(name, about=about)
+    return about
+

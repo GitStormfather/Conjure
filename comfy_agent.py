@@ -157,6 +157,10 @@ def concrete_download(spec):
     return spec
 
 
+def human_mb(mb):
+    return "about %.1f GB" % (mb / 1024.0) if mb >= 1024 else "about %d MB" % mb
+
+
 def format_download_ask(spec, folder=""):
     """The question shown when a specific missing file can be named, linked, and placed."""
     filename = spec.get("filename") or ""
@@ -164,6 +168,8 @@ def format_download_ask(spec, folder=""):
     save_as = os.path.join(folder, filename) if folder and filename else (folder or "")
     lines = ["", "=" * 64, "A model file is not installed. Download this file.",
              "File: %s" % (filename or kind or "(unknown)"),
+             "What it is: %s" % one_line(spec.get("about") or "(not known)"),
+             "Size: %s" % (human_mb(spec["size_mb"]) if spec.get("size_mb") else "(not known)"),
              "Get it from: %s" % (spec.get("url") or "(unknown)"),
              "Save it as: %s" % (save_as or "(unknown folder)"),
              "Why: %s" % one_line(spec.get("why") or "the builder needs this file")]

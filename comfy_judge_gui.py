@@ -189,6 +189,33 @@ def dark_text(master, **kw):
     return tk_editing.make_undoable(t)
 
 
+def copyable_text(master, text, fg, font, bg=None):
+    """Read-only text that looks like a label but can be selected with the mouse and copied (Ctrl+C or right-click).
+    Its height follows the wrapped text."""
+    bg = bg or master.cget("bg")
+    t = tk.Text(master, bg=bg, fg=fg, font=font, relief="flat", highlightthickness=0, borderwidth=0, wrap="word",
+                selectbackground="#3a3a44", inactiveselectbackground="#3a3a44", cursor="xterm", height=1, padx=0, pady=0,
+                takefocus=0)
+    t.insert("1.0", text)
+    t.configure(state="disabled")
+
+    def fit(_e=None):
+        try:
+            n = t.count("1.0", "end", "displaylines")
+            t.configure(height=max(1, (n[0] if isinstance(n, tuple) else n) or 1))
+        except tk.TclError:
+            pass
+    t.bind("<Configure>", fit)
+    t.bind("<Control-c>", lambda e: (t.event_generate("<<Copy>>"), "break")[1])
+    menu = tk.Menu(t, tearoff=0)
+    menu.add_command(label="Copy", command=lambda: t.event_generate("<<Copy>>"))
+    menu.add_command(label="Select all", command=lambda: (t.tag_add("sel", "1.0", "end-1c"), t.focus_set()))
+    t.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+    t.bind("<Button-1>", lambda e: t.focus_set(), add="+")
+    t.after_idle(fit)
+    return t
+
+
 # ---------------------------------------------------------------------------------------------- downloads
 class Download(threading.Thread):
     """Fetch one model file into its ComfyUI folder: written as name.part, renamed when complete."""
@@ -324,17 +351,18 @@ class DownloadCard(tk.Frame):
         sugg = bool(req.get("suggestion"))
         tk.Label(top, text="A model that may help (scores are stuck below the pass score)" if sugg else
                  "A model needs to be downloaded", bg=CARD, fg=WARN, font=(FONT, 11, "bold")).pack(side="left")
-        tk.Label(self, text=name or req.get("file_kind") or "a model file", bg=CARD, fg=TEXT, font=(FONT, 10, "bold"),
-                 anchor="w").pack(fill="x", padx=14)
+        copyable_text(self, name or req.get("file_kind") or "a model file", TEXT, (FONT, 10, "bold"), CARD).pack(
+            fill="x", padx=14)
         info = []
+        mb = req.get("size_mb") or 0
+        info.append("What it is: " + (req.get("about") or "not known"))
+        info.append("Size: " + (("about %.1f GB" % (mb / 1024.0)) if mb >= 1024 else ("about %d MB" % mb) if mb else "not known"))
         if req.get("why"): info.append("Why: " + req["why"])
         if folder: info.append("Goes in: " + folder)
-        if req.get("size_mb"): info.append("Size: about %d MB" % req["size_mb"])
         if req.get("page") or req.get("url"): info.append("From: " + (req.get("page") or req["url"]))
         if sugg: info.append("The run carries on without it if you skip it (or do not answer within 15 minutes).")
         if req.get("installed"): info.append("Already installed of this kind: " + ", ".join(req["installed"]))
-        tk.Label(self, text="\n".join(info), bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
-                 wraplength=900).pack(fill="x", padx=14, pady=(2, 6))
+        copyable_text(self, "\n".join(info), MUTED, (FONT, 9), CARD).pack(fill="x", padx=14, pady=(2, 6))
 
         self.bar_row = tk.Frame(self, bg=CARD)
         self.bar = ttk.Progressbar(self.bar_row, mode="determinate", maximum=1000, style="Dark.Horizontal.TProgressbar")
