@@ -632,10 +632,18 @@ class App:
         self.canvas.bind("<Configure>", self._relayout)
         self.empty = tk.Label(self.canvas, text="", bg=BG, fg=MUTED, font=(FONT, 13), justify="center")
         self.empty_bar = ThinBar(self.canvas, height=8, width=360)      # the same progress, big, while nothing is shown yet
-        # detail panel
-        self.detail = tk.Frame(self.main, bg=PANEL, width=400)
-        self.detail.pack(side="right", fill="y", padx=(14, 0))
-        self.detail.pack_propagate(False)
+        # detail panel: all of it scrolls when the window is too short for it (the explanation text keeps its own
+        # scrolling too, and fills whatever room is left when everything fits)
+        self.douter = outer = tk.Frame(self.main, bg=PANEL, width=400)
+        outer.pack(side="right", fill="y", padx=(14, 0))
+        outer.pack_propagate(False)
+        self.dcanvas = tk.Canvas(outer, bg=PANEL, highlightthickness=0)
+        self.dsb = ttk.Scrollbar(outer, orient="vertical", command=self.dcanvas.yview, style="Dark.Vertical.TScrollbar")
+        self.dcanvas.configure(yscrollcommand=self._detail_scrolled)
+        self.dcanvas.pack(side="left", fill="both", expand=True)
+        self.detail = tk.Frame(self.dcanvas, bg=PANEL)
+        self.detail_win = self.dcanvas.create_window(0, 0, window=self.detail, anchor="nw")
+        self.dcanvas.bind("<Configure>", lambda e: self._fit_detail())
         bigbox = tk.Frame(self.detail, bg="#000", width=376, height=300)
         bigbox.pack(padx=12, pady=(12, 8))
         bigbox.pack_propagate(False)
@@ -912,13 +920,42 @@ class App:
             c.grid(row=i // cols, column=i % cols, padx=6, pady=6, sticky="n")
         self.canvas.itemconfigure(self.grid_win, width=max(width, 1))
 
+    def _fit_detail(self):
+        """The panel's content is as wide as the panel, and at least as tall as it (so the explanation text fills
+        the room that is left); taller content scrolls."""
+        c = self.dcanvas
+        self.detail.update_idletasks()
+        need = self.detail.winfo_reqheight()
+        self.dcanvas.itemconfigure(self.detail_win, width=max(c.winfo_width(), 1), height=max(c.winfo_height(), need))
+        c.configure(scrollregion=(0, 0, c.winfo_width(), max(c.winfo_height(), need)))
+
+    def _detail_scrolled(self, first, last):
+        """Show the panel's scrollbar only while its content does not fit."""
+        self.dsb.set(first, last)
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            if self.dsb.winfo_ismapped():
+                self.dsb.pack_forget()
+                self.douter.configure(width=400)
+        elif not self.dsb.winfo_ismapped():
+            # the panel grows by the scrollbar's width, so the preview and text keep their room
+            self.douter.configure(width=400 + max(self.dsb.winfo_reqwidth(), 12))
+            self.dsb.pack(side="right", fill="y", before=self.dcanvas)
+
     def _wheel(self, e):
         w = self.root.winfo_containing(e.x_root, e.y_root)
+        step = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
         while w is not None:
             if w is self.canvas:
-                self.canvas.yview_scroll(int(-e.delta / 120), "units")
+                self.canvas.yview_scroll(step, "units")
                 return
             if w is self.d_prompt:
+                top, bottom = self.d_prompt.yview()
+                if (step < 0 and top > 0.0) or (step > 0 and bottom < 1.0):
+                    return               # the text scrolls itself; at its end the whole panel scrolls on
+                self.dcanvas.yview_scroll(step, "units")
+                return
+            if w is self.dcanvas:
+                self.dcanvas.yview_scroll(step, "units")
                 return
             w = w.master
 
@@ -958,6 +995,7 @@ class App:
             self.big.configure(image="", text="(no file yet)")
 
     def _fill_detail(self):
+        self.root.after_idle(self._fit_detail)      # the new title, notes or video bar change the panel's height
         it = self.selected
         if not it:
             return
