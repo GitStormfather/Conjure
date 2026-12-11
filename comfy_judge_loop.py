@@ -149,8 +149,12 @@ PROMPT_STYLES = {
 SYNTAX_NOTE = """
 PROMPT SYNTAX REQUIRED BY THIS MODEL ({name}): {guide}
 EXAMPLE PROMPT (the workflow author's own; copy its format, NOT its subject): {example}
-suggested_prompt and negative_add must follow this syntax, even if the USER REQUEST is written differently."""
-SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru": False, "lead": []}
+suggested_prompt and negative_add must follow this syntax, even if the USER REQUEST is written differently.{subject}"""
+SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru": False, "lead": [], "subject": ""}
+SUBJECT_NOTE = """
+WHAT THE NAMED SUBJECTS OF THE REQUEST LOOK LIKE (looked up on the web): {facts}
+Describe them this way. Do not give them clothing, gear, colours or features that this does not say they have, and
+count anything that contradicts it as wrong."""
 
 def model_names(wf, loras):
     key = r"lora_name\d*$" if loras else r"(ckpt|unet|model|gguf)(_name)?\d*$"
@@ -198,6 +202,87 @@ def read_request(goal):
         pass
     REQ.update(out)
     return REQ
+
+
+NAMED_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["named"], "properties": {
+    "named": {"type": "array", "maxItems": 3, "items": {"type": "object", "additionalProperties": False,
+              "required": ["name", "from"], "properties": {"name": {"type": "string"}, "from": {"type": "string"}}}}}}
+LOOKS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["looks"], "properties": {
+    "looks": {"type": "string", "maxLength": 600}}}
+
+
+def subject_facts(goal):
+    """What the specific characters, real people, creatures or places the request names look like, read by the LM
+    Studio model from a web search: a prompt writer that does not know one otherwise makes up a look (armour for a
+    character who wears none). Kept in request_facts.json with the request, so each request is looked up once.
+    Returns "" when the request names none, or nothing was found."""
+    key = "subjects: " + re.sub(r"\s+", " ", goal or "").strip()
+    try:
+        known = json.load(open(REQUEST_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        known = {}
+    if key in known:
+        return known[key]
+    if CFG["research_syntax"] == "never":
+        return ""
+    if not LMS_LOADED:
+        start_lms()
+    r = ask_schema("REQUEST: %s\n\nDoes this request name a specific existing character, real person, creature, "
+                   "place or thing from a book, film, game, show, history or the real world, whose look a picture "
+                   "must get right? List each one, with the work or field it is from (\"\" if the request does not "
+                   "say and you do not know). Generic things (a knight, a dragon, a castle) are not named. JSON "
+                   "{\"named\": [{\"name\", \"from\"}]}" % goal, NAMED_SCHEMA, 0) or {}
+    out = []
+    for n in (r.get("named") or [])[:3]:
+        name, src = str(n.get("name") or "").strip(), str(n.get("from") or "").strip()
+        if not name:
+            continue
+        found = []
+        for q in ("%s %s appearance" % (name, src), "%s %s appearance hair eyes clothing" % (name, src)):
+            try:
+                found += web_search(re.sub(r"\s+", " ", q).strip())[:5]
+            except Exception as e:
+                print("  search failed: %s" % str(e)[:160])
+            if len(found) >= 6:
+                break
+        if not found:
+            continue
+        # snippets are mostly a biography: the top pages' own description sections hold the look
+        pages = []
+        for u, t, _sn in found[:4]:
+            txt = page_text(u, focus=r"\b(Appearance|Physical (description|appearance)|Description)\b", n=1800)
+            if txt:
+                pages.append("PAGE %s:\n%s" % (t, txt))
+            if len(pages) >= 2:
+                break
+        print("  looked up what %s looks like (%d web results, %d pages read)" % (name, len(found), len(pages)))
+        a = ask_schema("What does %s%s look like? From these web search results:\n%s\n\nIn two to four short "
+                       "sentences, the look a picture of them needs: build, face, hair, skin, usual clothing and "
+                       "colours, what they carry, distinctive marks. Only what the results (or well-known facts "
+                       "about them) support; where they say what this subject does NOT wear or have, say so. \"\" "
+                       "if the results are about something else. JSON {\"looks\": ...}" % (
+                           name, (" (from %s)" % src) if src else "",
+                           ("\n".join("- %s: %s" % (t, sn) for _u, t, sn in found)[:1500] + "\n\n" +
+                            "\n\n".join(pages))[:5500]), LOOKS_SCHEMA, 0) or {}
+        looks = str(a.get("looks") or "").strip()
+        if looks:
+            out.append("%s: %s" % (name, looks))
+    facts = " ".join(out)
+    known[key] = facts
+    try:
+        with open(REQUEST_FILE, "w", encoding="utf-8") as fh:
+            json.dump(known, fh, indent=1, ensure_ascii=False)
+    except OSError:
+        pass
+    return facts
+
+
+def use_subject_facts(goal):
+    facts = subject_facts(goal)
+    SYNTAX["subject"] = SUBJECT_NOTE.format(facts=facts) if facts else ""
+    if facts:
+        print("  what the named subjects look like: %s" % facts[:400])
+    return facts
 
 
 def requested_seconds(goal):
@@ -2809,7 +2894,9 @@ class _PublicOnly(urllib.request.HTTPRedirectHandler):
         if not public_url(newurl): return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-def page_text(url):
+def page_text(url, focus=None, n=3500):
+    """A web page's readable text (n characters). focus: a regex for a section heading (a wiki's "Appearance"); the
+    text then starts at its first match after the page's opening, when there is one."""
     if not public_url(url): return ""
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -2819,7 +2906,12 @@ def page_text(url):
     except Exception:
         return ""
     raw = re.sub(r"(?is)<(script|style|nav|header|footer|svg)\b.*?</\1>", " ", raw)
-    return " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw)).split())[:3500]
+    text = " ".join(html.unescape(re.sub(r"(?s)<[^>]+>", " ", raw)).split())
+    if focus:
+        hits = [m.start() for m in re.finditer(focus, text) if m.start() > 400]
+        if hits:
+            return text[hits[0]:hits[0] + n]
+    return text[:n]
 
 def model_family(models):
     """The model family of the first model file, as model sites name it: what Civitai files it under, else what was
@@ -3211,12 +3303,40 @@ def negative_conflicts(goal, terms):
     return [t for i, t in enumerate(terms) if i in pick]
 
 
+SENTENCE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["sentence"], "properties": {
+    "sentence": {"type": "string", "maxLength": 1500}}}
+
+
+def drop_phrase(text, phrase):
+    """text without phrase. Inside a sentence, the loaded model rewrites just that sentence without it, changing as
+    little as it can, so no torn grammar is left ("with a, and"); a bare list of terms loses the term and its comma."""
+    at = text.find(phrase)
+    if at < 0:
+        return text
+    starts = [0] + [m.end() for m in re.finditer(r"[.!?]\s+|\n+", text) if m.end() <= at]
+    a = starts[-1]
+    m = re.compile(r"[.!?](?=\s|$)|\n").search(text, at + len(phrase))
+    b = m.end() if m else len(text)
+    sentence = text[a:b]
+    before, after = text[a:at].rstrip(), text[at + len(phrase):b].lstrip()
+    whole_item = (not before or before.endswith((",", ";", ":"))) and (not after or after[:1] in ",;.!?\n")
+    if not whole_item and len(re.findall(r"\w+", before + " " + after)) >= 3:
+        r = ask_schema("Rewrite this sentence without the words \"%s\" (and without what they say), changing as little "
+                       "else as possible, so that it is still one complete, natural sentence:\n%s\nJSON {\"sentence\": "
+                       "...}" % (phrase, sentence.strip()), SENTENCE_SCHEMA, 0) or {}
+        new = str(r.get("sentence") or "").strip()
+        if new and phrase.lower() not in new.lower() and len(new) < len(sentence) + 40:
+            tail = sentence[len(sentence.rstrip()):]
+            return text[:a] + new + tail + text[b:]
+    return re.sub(r"\s*,?\s*" + re.escape(phrase), "", text, count=1)
+
+
 def review_prompts(goal, positive, negative="", has_negative=True):
     """(positive, negative) checked by the loaded LM Studio model against the request and the model's prompting guide:
     terms working against the request removed, and what the prompt lost or the guide says to add, added."""
     try:
         pos_rm, neg_rm, add = comfy_style.review_prompt(ask_schema, goal, positive, negative, SYNTAX.get("guide", ""),
-                                                        has_negative)
+                                                        has_negative, facts=SYNTAX.get("subject", ""))
     except Exception as e:
         print("  could not check the prompt against the request: %s" % e)
         return positive, negative
@@ -3227,7 +3347,7 @@ def review_prompts(goal, positive, negative="", has_negative=True):
             if len(kept) < len(comfy_tags.split_prompt(text)):
                 return comfy_tags.join_prompt(kept)
         for t in terms:                                  # a phrase inside a sentence prompt
-            text = re.sub(r"\s*,?\s*" + re.escape(t), "", text, count=1)
+            text = drop_phrase(text, t)
         return text.strip(" ,")
     pos_rm = [t for t in pos_rm if not protected(t)]
     if neg_rm:
@@ -4894,6 +5014,10 @@ def main():
         CFG["media"] = read_request(goal)["media"]
     if goal and not a.check:
         read_request(goal)          # video or picture, clip length: read once by the judge model and remembered
+        try:
+            use_subject_facts(goal)  # what a named character or person looks like, so no prompt makes it up
+        except Exception as e:
+            print("  could not look up the request's named subjects: %s" % e)
     build_mode = CFG["workflow_mode"] == "build"
     if a.build_only and not build_mode:
         ap.error("--build-only needs workflow_mode \"build\"")

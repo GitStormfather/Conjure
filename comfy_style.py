@@ -94,7 +94,7 @@ def unfit_models(ask, goal, makes):
     return out
 
 
-def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True):
+def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True, facts=""):
     """(positive terms to remove, negative terms to remove, pieces to add to the positive), checked against the request
     and the model's own prompting guide: terms asking for another look than the request, negative terms suppressing
     what it asks for, terms about the subjects that the request contradicts, terms that contradict each other, whole
@@ -116,7 +116,9 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True)
             "away something every picture of this request needs (for example colour, when the request does not ask "
             "for black and white);\n"
             "subject_terms_against = terms of the positive prompt, copied exactly, that say something about the "
-            "request's subjects that its words contradict (a different number of people, gender, pose or action);\n"
+            "request's subjects that its words contradict (a different number of people, gender, pose or action)" +
+            (", or that the KNOWN LOOK below contradicts or does not support (clothing, gear or features a named "
+             "subject does not have)" if facts else "") + ";\n"
             "contradictions = groups of positive prompt terms that cannot all be true of one picture (for example two "
             "different poses or times of day), each {terms: copied exactly, keep: the one of them the request means, "
             "or the first};\n"
@@ -127,9 +129,11 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True)
             "exact text to WRITE INTO THE PROMPT that the guide documents for leaving that part out (for example "
             "\"field_name: value\"), never a sentence of instructions; \"\" if the guide documents none};\n"
             "lost_from_request = things the request asks for that the prompt does not say, written as the prompt would "
-            "say them.")
+            "say them" + (", and the parts of the KNOWN LOOK a picture needs that the prompt does not say" if facts
+                          else "") + ".%s")
             % (goal, str(guide or "(none found)")[:3000], str(positive)[:3500],
-               str(negative)[:2500] if has_negative else "(this model has no negative prompt)"), REVIEW_SCHEMA)
+               str(negative)[:2500] if has_negative else "(this model has no negative prompt)",
+               ("\nKNOWN LOOK OF THE NAMED SUBJECTS: " + str(facts).strip()) if facts else ""), REVIEW_SCHEMA)
     if not r:
         return [], [], []
     inside = lambda t, text: str(t).strip() and str(t).strip() in str(text)
