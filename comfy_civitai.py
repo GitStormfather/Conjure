@@ -155,7 +155,7 @@ def _plain(html, n):
 
 def lora_info(path, log=print, refresh=False):
     """What a LoRA file was made for, from its Civitai page: {"name", "base_model", "trigger_words", "tags", "about",
-    "strength"} or None when Civitai does not know the file. Only the file's fingerprint and its Civitai model number
+    "page"} or None when Civitai does not know the file. Only the file's fingerprint and its Civitai model number
     are sent. Kept in civitai_cache.json."""
     cache = _load()
     try:
@@ -185,10 +185,7 @@ def lora_info(path, log=print, refresh=False):
                     desc = _plain(m.get("description"), 500)
                     if desc:
                         entry["about"] = desc
-                    hit = re.search(r"(?:strength|weight)\D{0,20}(\d(?:\.\d+)?)(?:\s*(?:-|to|~)\s*(\d(?:\.\d+)?))?",
-                                    _plain(m.get("description"), 4000), re.I)
-                    if hit:
-                        entry["strength"] = hit.group(0)[:60]
+                        entry["page"] = _plain(m.get("description"), 2500)   # read for its recommended strength
                 except Exception:
                     pass
         cache["loras"][h] = entry

@@ -56,8 +56,10 @@ The setup finds them (or you point at them) and only installs what is missing.
 - **Prefers what is fast on your PC.** It measures how long each model takes per picture or clip, and when two
   installed models can both do a job well it picks the clearly faster one (and switches mid-run if one has already
   proven itself at the same job several times faster). Speed LoRAs (turbo / lightning / hyper...) are offered to the
-  builder as an option only; if the checker finds the pictures clearly worse with one, it is taken out and not used
-  with that model again (setting `turbo_min_quality`). When it starts from a workflow that already does the job, it
+  builder as an option only. The first time one is used with a model, the best result is remade on the same seed
+  without it; if that is better, the speed LoRA is not used with that model again. When picture quality collapses
+  (setting `turbo_min_quality`), the LoRAs in use are tested the same way, one at a time. On a model stored below
+  16 bits (fp8, int8, 4-bit), LoRAs are loaded with ComfyUI's bypass loader, so they are not rounded into its weights. When it starts from a workflow that already does the job, it
   only writes the new prompt instead of rebuilding step by step, so a run reaches its first pictures in about a minute.
 - **Uses your LoRAs.** It reads what each installed LoRA was made for (its Civitai page, found by the file's fingerprint)
   and adds the ones that fit the chosen model and match what you asked for.

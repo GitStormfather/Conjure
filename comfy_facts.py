@@ -231,3 +231,28 @@ def speed_for(lora, base, evidence=""):
     d[b] = out
     put(lora, speed_for=dict(d), **({"speed": True} if out["speed"] else {}))
     return out
+
+
+STRENGTH_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["stated", "low", "high"], "properties": {
+    "stated": {"type": "boolean"}, "low": {"type": "number"}, "high": {"type": "number"}}}
+
+
+def lora_strength(name, text, ask=True):
+    """The strength a LoRA's own page recommends FOR THIS LoRA, as "0.8" or "0.6-0.85", or "" when it states none.
+    Read once by the loaded model (a page often gives numbers for other files it was used with, which a pattern would
+    pick up) and kept in model_facts.json."""
+    have = get(name)
+    if "strength" in have or not ask or not ASK or not text:
+        return have.get("strength", "")
+    r = ASK("A LoRA file: %s\nITS PAGE SAYS:\n%s\n\nDoes the page recommend a strength (weight) for THIS LoRA itself? "
+            "Numbers given for other files it was used with (another LoRA, a speed adapter, a model) do not count. "
+            "JSON: stated = true only if a strength for this LoRA is stated; low and high = the recommended range (the same "
+            "number twice for a single value; 0 when not stated)." % (_key(name), str(text)[:2500]), STRENGTH_SCHEMA)
+    if not r:
+        return ""
+    lo, hi = r.get("low") or 0, r.get("high") or 0
+    ok = r.get("stated") and 0 < lo <= hi <= 5
+    value = ("%g" % lo if lo == hi else "%g-%g" % (lo, hi)) if ok else ""
+    put(name, strength=value)
+    return value
+

@@ -365,7 +365,7 @@ def proven(task, book=None):
 
 # ----------------------------------------------------------------- speed LoRAs that cost too much quality
 def bad_speed_lora(model, lora, quality, path=None):
-    """Remember that this speed (turbo / lightning ...) LoRA made this model's pictures clearly worse."""
+    """Remember that this LoRA (a speed LoRA or any other) made this model's pictures clearly worse."""
     book = load(path)
     book.setdefault("bad_speed_loras", {}).setdefault(model, {})[lora] = {
         "quality": round(float(quality), 1), "when": time.strftime("%Y-%m-%d")}
@@ -373,5 +373,19 @@ def bad_speed_lora(model, lora, quality, path=None):
 
 
 def bad_speed_loras(model, path=None):
-    """{lora: {quality, when}} of speed LoRAs that lowered this model's picture quality before."""
+    """{lora: {quality, when}} of LoRAs (speed or not) that lowered this model's picture quality before."""
     return dict((load(path).get("bad_speed_loras") or {}).get(model) or {})
+
+
+def good_lora(model, lora, path=None):
+    """Remember that taking this LoRA out of this model's graph made the same seed worse: it helps."""
+    book = load(path)
+    book.setdefault("good_loras", {}).setdefault(model, {})[lora] = {"when": time.strftime("%Y-%m-%d")}
+    (book.get("bad_speed_loras") or {}).get(model, {}).pop(lora, None)
+    save(book, path)
+
+
+def lora_tested(model, lora, path=None):
+    """True when a same-seed test already showed whether this LoRA helps or harms this model."""
+    book = load(path)
+    return lora in ((book.get("good_loras") or {}).get(model) or {}) or lora in ((book.get("bad_speed_loras") or {}).get(model) or {})

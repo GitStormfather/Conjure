@@ -48,7 +48,7 @@ CFG = {
     "profiles_file":  "model_profiles.json",   # what the builder learned about each model's prompting (edit it, or set \"locked\": true on an entry)
     "improve_after":  2,        # build mode: rounds where the same judge complaint is still present before the builder must change the graph itself, not just the prompt (0 = never). A higher score does not reset this if that complaint remains.
     "max_improves":   2,        # most graph changes of this kind per workflow
-    "turbo_min_quality": 6.0,   # a speed LoRA (turbo / lightning / hyper / LCM ...) whose pictures the judge rates below this quality is removed and not suggested for that model again (0 = never)
+    "turbo_min_quality": 6.0,   # below this judge quality, the LoRAs in use are taken out one at a time and the best seed remade without each; one that was not helping is not suggested for that model again (0 = never). A speed LoRA is tested this way once per model even above it
     "speed_tries":    1,        # build mode: most times one run drops a workflow for another proven model that was measured to be several times faster (0 = never)
     "notify": True,             # a Windows notification whenever the run needs you (a download, a finished run, a plan)
     "fit_headroom_mb": 3072,    # a suggested base model must fit in the graphics memory ComfyUI reports it can use for a model (no spill-over into system memory, which is very slow); this allowance for the picture is only used until ComfyUI has run once
@@ -2813,7 +2813,7 @@ def speed_loras(base_file, info):
     None)], those whose layers surely fit first. The layers are checked from both files' headers; whether a LoRA is a
     speed adapter made for this exact model is answered once by the loaded LM Studio model (comfy_facts.speed_for)."""
     names = []
-    for node in ("LoraLoaderModelOnly", "LoraLoader"):
+    for node in ("LoraLoaderModelOnly", "LoraLoader", "LoraLoaderBypassModelOnly", "LoraLoaderBypass"):
         for n in comfy_builder.options_of(info, node, "lora_name"):
             if n not in names:
                 names.append(n)
@@ -2873,9 +2873,13 @@ def lora_about(name):
     path = comfy_profile.find_file(name, FILE_DIRS["loras"]) if FILE_DIRS["loras"] else None
     if path and os.path.isfile(path) and CFG["research_syntax"] != "never":
         ci = comfy_civitai.lora_info(path, print) or {}
-        for k in ("name", "trigger_words", "tags", "about", "strength"):
+        for k in ("name", "trigger_words", "tags", "about"):
             if ci.get(k):
                 about["civitai_" + k if k == "name" else k] = ci[k]
+        # the strength the page recommends for this LoRA itself, read by the loaded model (only while it is loaded)
+        strength = comfy_facts.lora_strength(name, ci.get("page") or ci.get("about"), ask=bool(LMS_LOADED))
+        if strength:
+            about["recommended_strength"] = strength
     return about
 
 
@@ -3815,13 +3819,40 @@ def negative_ignored(wf, sampler=None):
     return bool(cfgs) and all(abs(c - 1.0) < 1e-6 for c in cfgs)
 
 # ----------------------------- LoRAs -----------------------------------------
-LORA_NODES = ("LoraLoader", "LoraLoaderModelOnly")
+LORA_NODES = ("LoraLoader", "LoraLoaderModelOnly", "LoraLoaderBypass", "LoraLoaderBypassModelOnly")
+BYPASS = {"LoraLoader": "LoraLoaderBypass", "LoraLoaderModelOnly": "LoraLoaderBypassModelOnly"}
 MODEL_LOADERS = {"CheckpointLoaderSimple": 0, "CheckpointLoader": 0, "UNETLoader": 0, "UnetLoaderGGUF": 0}
 CLIP_LOADERS = {"CheckpointLoaderSimple": 1, "CheckpointLoader": 1, "CLIPLoader": 0, "DualCLIPLoader": 0,
                 "TripleCLIPLoader": 0, "CLIPLoaderGGUF": 0, "DualCLIPLoaderGGUF": 0}
 
 def used_loras(wf):
     return {nid: n["inputs"].get("lora_name") for nid, n in wf.items() if n.get("class_type") in LORA_NODES}
+
+
+def active_loras(wf, info):
+    """{node: LoRA file} of the LoRAs the graph really runs: one behind a switch that is turned off is not counted."""
+    try:
+        live = comfy_templates.resolve_switches(wf, info or {})
+    except Exception:
+        live = wf
+    return {nid: v for nid, v in used_loras(live).items() if nid in wf}
+
+
+def bypass_loras(wf, info):
+    """On a base model stored below 16 bits, load each LoRA with ComfyUI's bypass loader (it adds the LoRA while the
+    model runs, instead of merging it into the weights and rounding them back to the low precision). Returns the
+    LoRA files switched over."""
+    out = []
+    for nid, n in wf.items():
+        to = BYPASS.get(n.get("class_type"))
+        if not to or to not in (info or {}):
+            continue
+        bases = [b for b in comfy_agent.main_models(wf) if b]
+        if not any(comfy_profile.is_quantised(comfy_profile.find_file(b, FILE_DIRS["models"])) for b in bases):
+            return out
+        n["class_type"] = to
+        out.append(n["inputs"].get("lora_name"))
+    return out
 
 _MODEL_FILE = re.compile(r"\.(safetensors|sft|gguf|ckpt|pt|pth|bin)$", re.I)
 
@@ -4062,29 +4093,33 @@ def _match_name(name, names):
     return comfy_models.Index({}, folders={}).resolve(name, names) or name
 
 
-_LORA_NOISE = {"lora", "loras", "comfy", "safetensors", "step", "steps", "epoch", "final", "model", "version", "pruned",
-               "flux", "sdxl", "pony", "minimax", "qwen", "chroma", "wan", "illustrious", "noob", "base", "high", "low"}
+RELEVANT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["relates"], "properties": {
+    "relates": {"type": "boolean"}}}
+_RELEVANT = {}                     # (LoRA, request) -> True / False, asked once per run
 
-def _words(text):
-    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(text))          # AllInOne -> All In One
-    return [w for w in re.findall(r"[a-z]+", text.lower()) if len(w) >= 4 and w not in _LORA_NOISE]
 
 def lora_relevant(name, about, goal):
-    """'' when something known about the LoRA (your notes, its name, trigger words or training tags) relates to the request;
-    otherwise why not. A LoRA nothing is known about is a guess, and a wrong LoRA can wreck every output."""
+    """'' when the LoRA is made for something the request asks for (your notes, or the loaded model's reading of its
+    name, trigger words, tags and page); otherwise why not. A LoRA nothing is known about is a guess, and a wrong
+    LoRA can wreck every output."""
     if (about or {}).get("your_notes"):
         return ""
-    known = _words(os.path.splitext(os.path.basename(str(name).replace("\\", "/")))[0])
-    for key in ("modelspec.trigger_phrase", "common_training_tags", "civitai_name", "trigger_words", "tags"):
-        v = (about or {}).get(key)
-        known += _words(" ".join(v) if isinstance(v, list) else v or "")
-    want = _words(goal)
-    for k in known:
-        for w in want:
-            if k[:4] == w[:4] and (k.startswith(w[:5]) or w.startswith(k[:5]) or min(len(k), len(w)) == 4):
-                return ""
-    return ("nothing known about it (name, trigger words, tags%s) relates to the request; describe it in lora_choices "
-            "in the settings file to make it available" % (", your notes" if CFG["lora_choices"] else ""))
+    key = (name, goal)
+    if key not in _RELEVANT:
+        known = {k: v for k, v in (about or {}).items() if k != "recommended_strength" and v}
+        r = None
+        if LMS_LOADED:
+            r = ask_schema("A LoRA file for an image/video model: %s\nWHAT IS KNOWN ABOUT IT: %s\nREQUEST: %s\n\n"
+                           "Is this LoRA made for something the request asks for (an action, pose, body part, sound, "
+                           "object, character, clothing or style in it)? JSON {\"relates\": true or false}"
+                           % (name, json.dumps(known, ensure_ascii=False)[:1500] or "nothing", goal), RELEVANT_SCHEMA)
+        if r is None:
+            return "could not check what it is made for (the judge model is not loaded)"
+        _RELEVANT[key] = bool(r.get("relates"))
+    if _RELEVANT[key]:
+        return ""
+    return ("what is known about it (name, trigger words, tags, page%s) does not relate to the request; describe it in "
+            "lora_choices in the settings file to make it available" % (", your notes" if CFG["lora_choices"] else ""))
 
 def apply_lora_changes(wf, changes, catalog, goal="", pinned=()):
     applied = []
@@ -4732,7 +4767,7 @@ def main():
     library = {}                                          # ComfyUI's example workflows fitted to this computer
     tried, current_option = [], []                        # build mode: base model files already given up on
     last_built, repairs, fallback, last_error, improves = {}, 0, None, "", 0
-    turbo_drops = 0                                       # times this run removed a speed LoRA that cost quality
+    lora_tests = 0                                        # same-seed tests of a LoRA this run (taken out for a round)
     speed_tries = 0                                       # times this run asked the builder to make a slow workflow faster
     suggested = []                                        # models this run already offered (Civitai pages)
     offered = []                                          # suggestion searches done this run (one per run)
@@ -5080,6 +5115,10 @@ def main():
                 if CFG["tune_loras"]:
                     catalog = lora_catalog(base, info)
                     print("  %d LoRA(s) offered to the judge" % len(catalog))
+            switched = bypass_loras(wf, info)
+            if switched:
+                print("  the base model is stored below 16 bits: loading %s with the bypass LoRA loader (added while the "
+                      "model runs, not rounded into its weights)" % ", ".join(comfy_models.base(x) for x in switched if x))
             batch = []
             # a kept seed means one output: repeating it with the same setup would only duplicate it
             if gen_times.get("wf") is not wf:            # how long this workflow takes: a clip far slower than that is stuck
@@ -5258,12 +5297,25 @@ def main():
                     history.append({"round": rnd, "note": "a graph change (%s) was tested on the same seed and prompt as "
                                     "the best result and scored %.1f against %.1f, so it was undone - do not repeat it"
                                     % (t["what"], trial_c["score"], t["best"]["score"])})
+                    if t.get("lora"):
+                        print("  so the LoRA %s helps this model - it stays" % comfy_models.base(t["lora"]))
+                        try:
+                            comfy_recipes.good_lora(t["base"], t["lora"])
+                        except Exception as e:
+                            print("  could not save that: %s" % e)
                     wf = t["wf"]
                     adopt(wf)
                     stage_best, stage_wf = t["best"], wf
                     pinned.discard(t.get("chosen"))
                     since_improve = max(since_improve, 1)
                 else:
+                    if t.get("lora"):
+                        print("  the result is better without the LoRA %s - it stays out, and is not suggested "
+                              "for %s again" % (comfy_models.base(t["lora"]), comfy_models.base(t["base"])))
+                        try:
+                            comfy_recipes.bad_speed_lora(t["base"], t["lora"], t.get("quality") or 0)
+                        except Exception as e:
+                            print("  could not save that: %s" % e)
                     print("  the graph change (%s) %s: the same seed and prompt now score %.1f, against %.1f before" % (
                         t["what"], "helped" if trial_c["score"] > t["best"]["score"] else
                         "is kept (you downloaded it, and it did not make the result clearly worse)",
@@ -5314,40 +5366,65 @@ def main():
                         cur_model, faster[0][1], min(times), faster[0][0])})
                     made = {"note": "switched to a faster proven model"}
                     continue
-            speed_used = [n for n in used_loras(wf).values() if n and comfy_facts.is_speed_lora(n, ask=False)]
+            live = active_loras(wf, info)                   # LoRAs the graph really runs (not ones switched off)
             qualities = [c["quality_score"] for c in scored if isinstance(c.get("quality_score"), (int, float))]
-            if (speed_used and qualities and CFG["turbo_min_quality"] and max(qualities) < CFG["turbo_min_quality"]
-                    and not done and build_mode and CFG["builder"] == "agent" and rnd < CFG["max_rounds"] and turbo_drops < 2):
-                # speed LoRAs often cost a lot of quality: the judge says this one did, so the model runs without it
-                turbo_drops += 1
-                q = max(qualities)
-                for n in speed_used:
-                    try:
-                        comfy_recipes.bad_speed_lora(cur_model, n, q)
-                    except Exception as e:
-                        print("  could not save that: %s" % e)
-                print("  picture quality is only %.1f/10 with the speed LoRA %s - removing it (it will not be suggested for "
-                      "%s again)" % (q, ", ".join(comfy_models.base(n) for n in speed_used), comfy_models.base(cur_model)))
+            collapsed = bool(qualities and CFG["turbo_min_quality"] and max(qualities) < CFG["turbo_min_quality"])
+
+            def suspicion(item):
+                nid, n = item              # a speed LoRA first, then the strongest
+                try:
+                    st = abs(float(wf[nid]["inputs"].get("strength_model", 1)))
+                except (TypeError, ValueError):
+                    st = 1.0
+                return (not comfy_facts.is_speed_lora(n, ask=False), -st)
+            untested = sorted([(nid, n) for nid, n in live.items() if n and not comfy_recipes.lora_tested(cur_model, n)
+                               and n not in pinned], key=suspicion)
+            if not collapsed:
+                # a speed LoRA is tested once per model even when the pictures look fine: it often costs quality
+                untested = [x for x in untested if comfy_facts.is_speed_lora(x[1], ask=False)]
+            if (untested and trial is None and stage_best and stage_best.get("seed") is not None and not done
+                    and build_mode and CFG["builder"] == "agent" and rnd < CFG["max_rounds"] and lora_tests < 3):
+                # take ONE LoRA out and remake the best result's seed and prompt: the next round shows whether it helps
+                lora_tests += 1
+                nid, name = untested[0]
+                q = max(qualities) if qualities else stage_best.get("quality_score", 0)
+                speed = comfy_facts.is_speed_lora(name, ask=False)
+                print("  %s - testing %s %s: the next round remakes the best result's seed without it" % (
+                    "picture quality is only %.1f/10" % q if collapsed else "the speed LoRA has not been tested with this model",
+                    "the speed LoRA" if speed else "the LoRA", comfy_models.base(name)))
                 stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
-                defects = "; ".join("%s: %s" % (d["severity"], d["what"]) for c in scored for d in c.get("defects", [])
-                                    if not d.get("unconfirmed"))[:600]
-                complaint = ("The judge rates the picture QUALITY of this graph only %.1f/10 (defects: %s). The graph uses the "
-                             "speed LoRA %s, and speed LoRAs often lower quality a lot. Remove that LoRA node (connect the "
-                             "nodes it fed straight to the model it was given), then set the sampler back to this model's "
-                             "normal steps, cfg and scheduler - the working examples of this model show them (peek_example). "
-                             "Keep everything else." % (q, defects or "none listed", ", ".join(speed_used)))
-                turbo_wf = copy.deepcopy(wf)
-                before = json.dumps(turbo_wf, sort_keys=True)
-                if build_phase(baseline, problem=complaint, start=copy.deepcopy(turbo_wf),
-                               title="THE GRAPH BELOW USES A SPEED LORA THAT LOWERS PICTURE QUALITY. Remove it:"):
-                    still = [n for n in used_loras(wf).values() if n in speed_used]
-                    if structural_change(json.loads(before), wf) and not still:
+                old_wf, old_best = copy.deepcopy(wf), stage_best
+                removed = False
+                if speed:
+                    # its steps / cfg go with it: the builder sets the model's normal ones back
+                    complaint = ("Remove the speed LoRA %s from this graph (connect the nodes it fed straight to the model "
+                                 "it was given; if a switch turns it on, turn that switch off instead), then set the "
+                                 "sampler back to this model's normal steps, cfg and scheduler - the working examples of "
+                                 "this model show them (peek_example). Keep everything else." % name)
+                    if build_phase(baseline, problem=complaint, start=copy.deepcopy(old_wf),
+                                   title="TAKE THE SPEED LORA OUT OF THE GRAPH BELOW (a test of what it costs):"):
+                        removed = structural_change(old_wf, wf) and name not in active_loras(wf, info).values()
+                    if not removed:
+                        print("  the builder did not take the speed LoRA out")
+                        wf = old_wf
+                        adopt(wf)
+                else:
+                    remove_lora(wf, nid)
+                    adopt(wf)
+                    removed = True
+                if removed:
+                    trial = start_trial(old_wf, old_best, "took out the LoRA %s" % name)
+                    if trial:
+                        trial.update(lora=name, base=cur_model, quality=q)
                         stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
-                        made = {"note": "removed the speed LoRA %s (quality %.1f/10)" % (", ".join(speed_used), q)}
+                        made = {"note": "testing the result without the LoRA %s" % name}
                         continue
-                    print("  the builder did not remove the speed LoRA")
-                wf = turbo_wf
-                adopt(wf)
+                    if speed and collapsed:
+                        comfy_recipes.bad_speed_lora(cur_model, name, q)    # no fair test possible: trust the judge
+                        stage_best, stage_wf, since_improve, kept_seed = None, None, 0, None
+                        continue
+                    wf = old_wf                                 # no fair test possible: keep it
+                    adopt(wf)
                 start_lms()          # the build step unloaded the judge model; the planning step below needs it
             if (not done and build_mode and CFG["suggest_models"] and rnd < CFG["max_rounds"] and rnd >= CFG["suggest_after"]
                     and since_improve >= 1 and not offered):

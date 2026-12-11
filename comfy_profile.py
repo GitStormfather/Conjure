@@ -719,6 +719,29 @@ def read_header(path):
     return _HDR[key]
 
 
+def is_quantised(path):
+    """True when a .safetensors model stores its weights below 16 bits (fp8, int8, 4-bit: ComfyUI marks such layers
+    with '<layer>.comfy_quant', or the weights are 8-bit / packed bytes). ComfyUI then adds a merged LoRA by unpacking
+    each weight, adding the change and rounding it back, which loses or blurs a small LoRA change; a bypass LoRA loader
+    adds it while the model runs instead. GGUF files are not counted: their loader adds a LoRA to the unpacked weights."""
+    if not path or not path.lower().endswith((".safetensors", ".sft")) or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n > 200_000_000:
+                return False
+            h = json.loads(f.read(n))
+    except Exception:
+        return False
+    h.pop("__metadata__", None)
+    if any(k.endswith(".comfy_quant") or k.endswith("scaled_fp8") for k in h):
+        return True
+    w = [v.get("dtype", "") for k, v in h.items() if isinstance(v, dict) and k.endswith(".weight") and len(v.get("shape") or []) >= 2]
+    low = sum(1 for d in w if d.startswith("F8") or d in ("I8", "U8", "F4", "U4"))
+    return bool(w) and low * 2 > len(w)
+
+
 def find_file(name, dirs):
     n = str(name).replace("\\", os.sep).replace("/", os.sep)
     for d in dirs:
