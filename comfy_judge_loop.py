@@ -4855,6 +4855,7 @@ def main():
     made = {}                                             # what led to the round being run
     kept_seed = None                      # set when the judge wants to reuse a seed
     trial = None                          # a graph change on test: {"wf" (the graph before), "best", "seed", "what"}
+    undo_point = None                     # the planner's last settings / LoRA changes: {"wf" (the graph before), "what"}
     pinned = set()                        # LoRAs the user downloaded during this run: the planner may not remove them
     node_offers, new_pack = 0, False      # node packs offered this run; a pack just put to use
 
@@ -5280,6 +5281,22 @@ def main():
                 comfy_proc = None
             else:
                 comfy_proc = release_comfy(gate, comfy_proc, baseline)
+            if not batch and last_error and undo_point:
+                # the graph ran last round and fails now: the planner's changes since then broke it - undo them
+                # instead of asking the builder to find the fault in a message that may not name it
+                what, wf_ok = undo_point["what"], undo_point["wf"]
+                undo_point = None
+                print("  the workflow ran last round and fails after the planner's changes (%s) - undoing them"
+                      % "; ".join(what)[:300])
+                history.append({"round": rnd, "note": "these changes made the workflow fail to run, so they were undone "
+                                "- do not make them again: %s. ComfyUI said: %s" % ("; ".join(what)[:400], last_error[:300])})
+                keep_prompt, keep_negative = active_prompt, active_negative
+                wf = wf_ok
+                adopt(wf)
+                active_prompt, active_negative = keep_prompt, keep_negative
+                last_error = ""
+                made = {"note": "undid changes that made the workflow fail: %s" % "; ".join(what)[:300]}
+                continue
             if not batch and build_mode and last_error and repairs < CFG["repair_tries"]:
                 # ComfyUI refused to run the built graph: give the builder the exact error and let it fix it
                 repairs += 1
@@ -5305,6 +5322,7 @@ def main():
             if not batch:
                 print("No outputs this round - stopping. See errors above."); break
             results.extend(batch)
+            undo_point = None                   # the graph as changed ran: nothing to undo
 
             # ---- Phase B: LM Studio only ----
             start_lms()
@@ -5821,6 +5839,7 @@ def main():
             if nn:
                 active_negative = planned_negative
             applied = []
+            before_changes = copy.deepcopy(wf)
             if CFG["tune_settings"]:
                 applied = apply_changes(wf, plan.get("changes"), info)
                 for a_ in applied: print("  change %s" % a_)
@@ -5830,6 +5849,7 @@ def main():
                 for a_ in lora_done: print("  change %s" % a_)
                 applied = applied + lora_done
             made = {"diagnosis_before": plan.get("diagnosis"), "changes_made": applied}
+            undo_point = {"wf": before_changes, "what": applied} if applied else None
             kept_seed = stage_best["seed"] if plan.get("seed_action") == "keep" else None
             unchanged = (active_prompt == stage_best["prompt"] and active_negative == stage_best["negative"]
                          and tunable_settings(wf) == tunable_settings(stage_wf)
