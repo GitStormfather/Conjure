@@ -216,6 +216,14 @@ LOOKS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["c
                                "looks": {"type": "string", "maxLength": 600}}}
 
 
+SUBJECT_LOG = []      # the lookup's lines: it runs before the run's log file is open, so they are written there later
+
+
+def _slog(line):
+    print(line)
+    SUBJECT_LOG.append(line)
+
+
 def subject_facts(goal):
     """What the specific characters, real people, creatures or places the request names look like:
     [{"name", "looks"}], "looks" "" when no look could be confirmed. Only what web pages say counts. What the loaded
@@ -228,6 +236,8 @@ def subject_facts(goal):
     except (OSError, ValueError):
         known = {}
     if isinstance(known.get(key), list):
+        if known[key]:
+            _slog("  named subjects: what was looked up for this request before (request_facts.json)")
         return known[key]
     if CFG["research_syntax"] == "never":
         return []
@@ -239,7 +249,7 @@ def subject_facts(goal):
                    "name = as the request names it;\nfrom = the work or field it is from (\"\" if you do not know);\n"
                    "search_terms = a few words that would find pages about it (its full name, the series, other names "
                    "it goes by);\nclaims = what you believe it looks like, as short separate claims (what it is - man, "
-                   "woman, creature, place -, hair, clothing, marks...). These are only checked against web pages, "
+                   "woman, creature, place, object, garment -, then its look). These are only checked against web pages, "
                    "never used unchecked: leave out anything you are unsure of, [] if you do not know.\n"
                    "JSON {\"named\": [...]}" % goal, NAMED_SCHEMA, 0) or {}
     out = []
@@ -254,7 +264,7 @@ def subject_facts(goal):
             try:
                 found += [x for x in web_search(re.sub(r"\s+", " ", q).strip())[:6] if x[0] not in {f[0] for f in found}]
             except Exception as e:
-                print("  search failed: %s" % str(e)[:160])
+                _slog("  search failed: %s" % str(e)[:160])
         pages = []
         for u, t, _sn in found[:8]:          # many wikis refuse automated reading: the ones that allow it
             txt = page_text(u, focus=r"\b(Appearance|Physical (description|appearance)|Description)\b", n=1800)
@@ -262,7 +272,7 @@ def subject_facts(goal):
                 pages.append("PAGE %s:\n%s" % (t, txt))
             if len(pages) >= 2:
                 break
-        print("  looked up what %s looks like (%d web results, %d pages read)" % (name, len(found), len(pages)))
+        _slog("  looked up what %s looks like (%d web results, %d pages read)" % (name, len(found), len(pages)))
         looks = ""
         if found:
             a = ask_schema(
@@ -270,8 +280,10 @@ def subject_facts(goal):
                 "may be wrong):\n%s\n\nconfirmed = numbers of the claims these results clearly support; contradicted = "
                 "numbers of the claims they go against;\nlooks = two to four short sentences on the look a picture "
                 "needs, using ONLY what these results say (a claim only if confirmed): first what it is - man, woman, "
-                "boy, girl, creature or place, and roughly how old (the results' he/she, his/her count) -, then build, "
-                "face, hair, skin, usual clothing and colours, what it carries, distinctive marks; where the results "
+                "boy, girl, creature, place, object or garment, and for a person roughly how old (the results' he/she, "
+                "his/her count) -, then its look (for a person: build, face, hair, skin, usual clothing and colours, "
+                "what they carry, distinctive marks). Describe only it: for an object or garment, not a person shown "
+                "with it. Where the results "
                 "say what it does NOT wear or have, say so. Only looks: no story, rank or deeds. Anything the results "
                 "do not say is left out, even if it seems likely. \"\" if the results say nothing about its look or "
                 "are about something else. JSON {\"confirmed\": [...], \"contradicted\": [...], \"looks\": ...}" % (
@@ -282,7 +294,7 @@ def subject_facts(goal):
             ok = {i for i in a.get("confirmed") or [] if isinstance(i, int) and 0 <= i < len(claims)}
             bad = {i for i in a.get("contradicted") or [] if isinstance(i, int) and 0 <= i < len(claims)} - ok
             if claims:
-                print("    what the model believed: %d confirmed by the pages, %d contradicted, %d unconfirmed (all "
+                _slog("    what the model believed: %d confirmed by the pages, %d contradicted, %d unconfirmed (all "
                       "but the confirmed ones are left out)%s" % (
                           len(ok), len(bad), len(claims) - len(ok) - len(bad),
                           (" - contradicted: " + "; ".join(claims[i] for i in sorted(bad))) if bad else ""))
@@ -307,10 +319,8 @@ def use_subject_facts(goal):
     unknown = [x["name"] for x in subjects if not x.get("looks")]
     SYNTAX["subject"] = ((SUBJECT_NOTE.format(facts=facts) if facts else "")
                          + (NAME_ONLY_NOTE.format(names=", ".join(unknown)) if unknown else ""))
-    if facts:
-        print("  what the named subjects look like: %s" % facts[:400])
     if unknown:
-        print("  no look could be confirmed for %s: the prompts name them without describing them" % ", ".join(unknown))
+        _slog("  no look could be confirmed for %s: the prompts name them without describing them" % ", ".join(unknown))
     return facts
 
 
@@ -5062,8 +5072,10 @@ def main():
         os.makedirs(run_dir, exist_ok=True)
         log_path = os.path.abspath(os.path.join(run_dir, "log.txt"))
         start_run_log(log_path)
+        for line in SUBJECT_LOG:          # the lookup ran before this log file was opened
+            print(line)
         if SYNTAX.get("subject"):
-            print("  named subjects (looked up on the web):%s" % " ".join(SYNTAX["subject"].split())[:700])
+            print("  " + " ".join(SYNTAX["subject"].split())[:900])
         with open(os.path.join(CFG["run_root"], "latest_log.txt"), "w", encoding="utf-8") as f:
             f.write(log_path + "\n")
         print("Run started %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
