@@ -981,8 +981,9 @@ class Wizard:
             messagebox.showerror("Setup", "Could not save the settings: %s" % e)
             return
         self.say("Settings saved to %s" % SETTINGS)
+        exe = self.make_launcher()
         if self.shortcut_var.get():
-            self.make_shortcut()
+            self.make_shortcut(exe)
         self.status(self.f_st, True, "saved")
         gui = os.path.join(HERE, "comfy_judge_gui.py")
         pyw = os.path.join(HERE, "venv", "Scripts", "pythonw.exe")
@@ -990,11 +991,54 @@ class Wizard:
             subprocess.Popen([pyw if os.path.isfile(pyw) else VENV_PY, gui], cwd=HERE)
             self.root.destroy()
 
-    def make_shortcut(self):
+    def make_launcher(self):
+        """Build Conjure.exe next to the program with the C# compiler that comes with Windows (.NET Framework 4), so
+        Conjure opens with a double-click and no console window. Returns its path, or None if it could not be built."""
+        exe = os.path.join(HERE, "Conjure.exe")
+        src = os.path.join(HERE, "setup", "launcher.cs")
+        windir = os.environ.get("WINDIR") or r"C:\Windows"
+        csc = next((c for c in (os.path.join(windir, "Microsoft.NET", fw, "v4.0.30319", "csc.exe")
+                                for fw in ("Framework64", "Framework")) if os.path.isfile(c)), None)
+        if not (csc and os.path.isfile(src)):
+            self.say("Conjure.exe was not made (%s) - the shortcut opens Conjure directly instead." %
+                     ("the C# compiler that comes with Windows was not found" if not csc else "setup\\launcher.cs is missing"))
+            return None
+        tmp = exe + ".new"
+        cmd = [csc, "/nologo", "/target:winexe", "/optimize+", "/out:" + tmp, "/reference:System.Windows.Forms.dll"]
+        ico = os.path.join(HERE, "conjure.ico")
+        if os.path.isfile(ico):
+            cmd.append("/win32icon:" + ico)
+        code, out = run(cmd + [src], 120)
+        if code != 0 or not os.path.isfile(tmp):
+            self.say("Could not make Conjure.exe: %s" % out.strip()[:300])
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return exe if os.path.isfile(exe) else None
+        try:
+            os.replace(tmp, exe)
+        except OSError:                       # the old one is open: it still works, so keep it
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            self.say("Conjure.exe is in use, so the one already there is kept.")
+            return exe
+        self.say("Made Conjure.exe - double-click it to open Conjure.")
+        return exe
+
+    def make_shortcut(self, exe=None):
         desk = os.path.join(os.path.expanduser("~"), "Desktop", "Conjure.lnk")
-        target = os.path.join(HERE, "Conjure.bat")
-        ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%s'); $s.TargetPath = '%s'; $s.WorkingDirectory = '%s'; "
-              "$s.WindowStyle = 7; $s.Save()" % (desk.replace("'", "''"), target.replace("'", "''"), HERE.replace("'", "''")))
+        if exe:
+            target, args = exe, ""
+        else:                                 # no Conjure.exe: open the window with the program's own Python
+            target = os.path.join(HERE, "venv", "Scripts", "pythonw.exe")
+            args = '"%s"' % os.path.join(HERE, "comfy_judge_gui.py")
+        q = lambda x: x.replace("'", "''")
+        ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%s'); $s.TargetPath = '%s'; $s.Arguments = '%s'; "
+              "$s.WorkingDirectory = '%s'; $s.IconLocation = '%s'; $s.Save()"
+              % (q(desk), q(target), q(args), q(HERE), q(os.path.join(HERE, "conjure.ico"))))
         code, out = run(["powershell", "-NoProfile", "-Command", ps], 60)
         self.say("Desktop shortcut made." if code == 0 else "Could not make the desktop shortcut: %s" % out[:200])
 

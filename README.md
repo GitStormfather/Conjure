@@ -161,7 +161,9 @@ in the program) to change any of it.
 
 ## Use
 
-Double-click **`Conjure.bat`** (or the desktop shortcut the setup made).
+Double-click **`Conjure.exe`** (or the desktop shortcut the setup made). The setup builds `Conjure.exe` on your
+computer, with the C# compiler that comes with Windows, at the end of its first run; `Setup.bat` is only needed that
+first time (and `Conjure.bat` still works too).
 
 - Type what you want, choose **Image** or **Video**, and press **Make** (or Enter; Shift+Enter starts a new line).
 - Results appear as they are made. Click one to see it, **Why this score**, and the prompt the model got.
@@ -218,7 +220,7 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | File | What it is |
 |---|---|
 | `Setup.bat`, `setup/`, `setup_wizard.py` | the setup |
-| `Conjure.bat`, `comfy_judge_gui.py` | the program's window |
+| `Conjure.exe` (made by the setup from `setup/launcher.cs`), `Conjure.bat`, `comfy_judge_gui.py` | the program's window |
 | `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
