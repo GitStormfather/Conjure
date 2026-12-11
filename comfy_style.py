@@ -129,8 +129,9 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True,
             "exact text to WRITE INTO THE PROMPT that the guide documents for leaving that part out (for example "
             "\"field_name: value\"), never a sentence of instructions; \"\" if the guide documents none};\n"
             "lost_from_request = things the request asks for that the prompt does not say, written as the prompt would "
-            "say them" + (", and the parts of their known look a picture needs that the prompt does not say" if facts
-                          else "") + ".%s")
+            "say them, as concrete things a picture shows (never a placeholder such as 'the specific design of X'); leave out "
+            "what the prompt already says in other words" + (", and the parts of their known look a picture needs that "
+                                                             "the prompt does not say" if facts else "") + ".%s")
             % (goal, str(guide or "(none found)")[:3000], str(positive)[:3500],
                str(negative)[:2500] if has_negative else "(this model has no negative prompt)",
                ("\nKNOWN ABOUT THE NAMED SUBJECTS: " + str(facts).strip()) if facts else ""), REVIEW_SCHEMA)

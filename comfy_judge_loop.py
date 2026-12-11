@@ -211,8 +211,10 @@ NAMED_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["n
                   "name": {"type": "string"}, "from": {"type": "string"},
                   "search_terms": {"type": "string", "maxLength": 120},
                   "claims": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 120}}}}}}}
-LOOKS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["confirmed", "contradicted", "looks"],
-                "properties": {"confirmed": {"type": "array", "items": {"type": "integer"}},
+LOOKS_SCHEMA = {"type": "object", "additionalProperties": False,
+                "required": ["described", "confirmed", "contradicted", "looks"],
+                "properties": {"described": {"type": "boolean"},
+                               "confirmed": {"type": "array", "items": {"type": "integer"}},
                                "contradicted": {"type": "array", "items": {"type": "integer"}},
                                "looks": {"type": "string", "maxLength": 600}}}
 
@@ -280,7 +282,8 @@ def subject_facts(goal):
         if found:
             a = ask_schema(
                 "What does %s%s look like? WEB SEARCH RESULTS AND PAGES:\n%s\n\nCLAIMS someone made from memory (they "
-                "may be wrong):\n%s\n\nconfirmed = numbers of the claims these results clearly support; contradicted = "
+                "may be wrong):\n%s\n\ndescribed = true only if these results say something about what it LOOKS like; confirmed = "
+                "numbers of the claims these results clearly support; contradicted = "
                 "numbers of the claims they go against;\nlooks = two to four short sentences on the look a picture "
                 "needs, using ONLY what these results say (a claim only if confirmed): first what it is - man, woman, "
                 "boy, girl, creature, place, object or garment, and for a person roughly how old (the results' he/she, "
@@ -289,11 +292,14 @@ def subject_facts(goal):
                 "with it. Where the results "
                 "say what it does NOT wear or have, say so. Only looks: no story, rank or deeds. Anything the results "
                 "do not say is left out, even if it seems likely. \"\" if the results say nothing about its look or "
-                "are about something else. JSON {\"confirmed\": [...], \"contradicted\": [...], \"looks\": ...}" % (
+                "are about something else. JSON {\"described\": true/false, \"confirmed\": [...], \"contradicted\": [...], \"looks\": ...}" % (
                     name, (" (from %s)" % src) if src else "",
                     ("\n".join("- %s: %s" % (t, sn) for _u, t, sn in found)[:1500] + "\n\n" + "\n\n".join(pages))[:5500],
                     "\n".join("%d. %s" % (i, c) for i, c in enumerate(claims)) or "(none)"), LOOKS_SCHEMA, 0) or {}
-            looks = str(a.get("looks") or "").strip()
+            looks = str(a.get("looks") or "").strip() if a.get("described") is not False else ""
+            if re.search(r"\b(do(es)? not (contain|describe|say|mention|specify)|no (description|information)|not "
+                         r"(described|mentioned|specified)|results (are|were) about)\b", looks, re.I) and len(looks) < 200:
+                looks = ""                    # an answer that only says nothing was found is not a look
             ok = {i for i in a.get("confirmed") or [] if isinstance(i, int) and 0 <= i < len(claims)}
             bad = {i for i in a.get("contradicted") or [] if isinstance(i, int) and 0 <= i < len(claims)} - ok
             if claims:
@@ -312,8 +318,10 @@ def subject_facts(goal):
 
 
 NAME_ONLY_NOTE = """
-NAMED SUBJECTS WHOSE LOOK COULD NOT BE CONFIRMED: {names}. Write them by their name only: do not give them
-clothing, armour, gear, colours or features (a guess is often wrong, and the image model may know them by name)."""
+NAMED SUBJECTS WHOSE LOOK COULD NOT BE CONFIRMED: {names}. Write them with their name and the plain words the
+request itself uses for them (for a garment or object, those words say what it is: what it is made of, its colour,
+who wears it), and nothing more: do not give them armour, gear, colours, features or a style the request does not
+say (a guess is often wrong, and the image model may know them by name)."""
 
 
 def use_subject_facts(goal):
@@ -3449,6 +3457,23 @@ def review_prompts(goal, positive, negative="", has_negative=True):
     if neg_rm:
         print("  removed from the negative prompt (works against the request): %s" % ", ".join(neg_rm))
         negative = cut(negative, set(neg_rm))
+    def content(t):
+        return {w for w in re.findall(r"[a-z]{3,}", t.lower())} - {"the", "and", "with", "his", "her", "its", "are",
+                                                                    "for", "from", "that", "this"}
+    have = content(positive)
+    kept_add = []
+    for x in add:
+        c = content(x)
+        if not c or re.search(r"\b(specific|exact|particular) (design|details?|look|appearance)\b", x, re.I):
+            continue                         # a placeholder, not something a picture can show
+        if len(c & have) >= 0.7 * len(c):
+            continue                         # the prompt already says it in other words
+        kept_add.append(x)
+        have |= c
+    if len(kept_add) < len(add):
+        print("  not added (already in the prompt, or nothing a picture can show): %s"
+              % " | ".join(x for x in add if x not in kept_add))
+    add = kept_add
     if add:
         print("  added to the prompt (for the request, in the model's own syntax): %s" % " | ".join(add))
         lines = "\n" in positive.strip()
