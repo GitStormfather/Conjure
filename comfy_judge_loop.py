@@ -153,7 +153,8 @@ suggested_prompt and negative_add must follow this syntax, even if the USER REQU
 SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru": False, "lead": [], "subject": ""}
 SUBJECT_NOTE = """
 WHAT THE NAMED SUBJECTS OF THE REQUEST LOOK LIKE (looked up on the web): {facts}
-Describe them this way. Do not give them clothing, gear, colours or features that this does not say they have, and
+Describe them this way; for a named garment, object or mark, write what it looks like, not only its name (an image
+model does not know a story's terms). Do not give them clothing, gear, colours or features that this does not say they have, and
 count anything that contradicts it as wrong."""
 
 def model_names(wf, loras):
@@ -245,7 +246,9 @@ def subject_facts(goal):
         start_lms()
     r = ask_schema("REQUEST: %s\n\nDoes this request name a specific existing character, real person, creature, "
                    "place or thing from a book, film, game, show, history or the real world, whose look a picture "
-                   "must get right? Generic things (a knight, a dragon, a castle) are not named. For each one:\n"
+                   "must get right? Also list clothing, objects, marks or places the request names with terms from "
+                   "such a work (a uniform, weapon or symbol from a story), which an image model would not know by "
+                   "name. Generic things (a knight, a dragon, a castle, a leather vest) are not named. For each one:\n"
                    "name = as the request names it;\nfrom = the work or field it is from (\"\" if you do not know);\n"
                    "search_terms = a few words that would find pages about it (its full name, the series, other names "
                    "it goes by);\nclaims = what you believe it looks like, as short separate claims (what it is - man, "
@@ -4648,7 +4651,8 @@ BEST SO FAR (your changes are applied on top of this): {best}
 SETTINGS YOU MAY CHANGE (current value, and valid options or range): {settings}
 A sampler setting marked works_with_this_model lists the values known to work with this model: other values are refused
 (fast few-step and distilled models break with other samplers, schedulers, cfg or step counts).
-The verdicts also list DEFECTS found in the picture itself. Those are not part of the request. If the same requested relation has been missing in every round, raising its weight will not create it: leave the wording and change a seed, a fitting LoRA, or a setting instead.
+The verdicts also list DEFECTS found in the picture itself. Those are not part of the request. If the same requested part has been missing in every round, saying the same idea again in other words or raising its weight will not create it. Either describe it as concrete things the picture would show instead (where each end of an object is in the frame and what it touches or rests on, which way it leans, what each hand does), or change a seed, a fitting LoRA, or a setting.
+Names and terms from a story, game or film (a uniform, weapon, mark or place) mean nothing to an image model: write what they look like (materials, shape, colour) instead of, or next to, the name.
 Decide what is most likely to fix the remaining problems: the prompt, the negative prompt, settings,
 or a combination. Consider what this particular model needs. Change only what you have a reason to change.
 Also decide the seed. The best output's seed was {seed}.
