@@ -154,7 +154,8 @@ SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru"
 SUBJECT_NOTE = """
 WHAT THE NAMED SUBJECTS OF THE REQUEST LOOK LIKE (looked up on the web): {facts}
 The USER REQUEST wins wherever it says something different (its age, hair, clothing or pose); this fills in only
-what it leaves open. Describe them this way; for a named garment, object or mark, write what it looks like, not only its name (an image
+what it leaves open. Keep their names in the prompt too (the image model may know them by name), next to the
+description. Describe them this way; for a named garment, object or mark, write what it looks like, not only its name (an image
 model does not know a story's terms). Do not give them clothing, gear, colours or features that this does not say they have, and
 count anything that contradicts it as wrong."""
 
