@@ -240,16 +240,14 @@ def subject_facts(goal):
         found = []
         for q in ("%s %s appearance" % (name, src), "%s %s appearance hair eyes clothing" % (name, src)):
             try:
-                found += web_search(re.sub(r"\s+", " ", q).strip())[:5]
+                found += [x for x in web_search(re.sub(r"\s+", " ", q).strip())[:6] if x[0] not in {f[0] for f in found}]
             except Exception as e:
                 print("  search failed: %s" % str(e)[:160])
-            if len(found) >= 6:
-                break
         if not found:
             continue
         # snippets are mostly a biography: the top pages' own description sections hold the look
         pages = []
-        for u, t, _sn in found[:4]:
+        for u, t, _sn in found[:8]:          # many wikis refuse automated reading: the ones that allow it
             txt = page_text(u, focus=r"\b(Appearance|Physical (description|appearance)|Description)\b", n=1800)
             if txt:
                 pages.append("PAGE %s:\n%s" % (t, txt))
@@ -257,10 +255,12 @@ def subject_facts(goal):
                 break
         print("  looked up what %s looks like (%d web results, %d pages read)" % (name, len(found), len(pages)))
         a = ask_schema("What does %s%s look like? From these web search results:\n%s\n\nIn two to four short "
-                       "sentences, the look a picture of them needs: build, face, hair, skin, usual clothing and "
-                       "colours, what they carry, distinctive marks. Only what the results (or well-known facts "
-                       "about them) support; where they say what this subject does NOT wear or have, say so. \"\" "
-                       "if the results are about something else. JSON {\"looks\": ...}" % (
+                       "sentences, the look a picture of them needs. Start with what they are: man, woman, boy, girl, "
+                       "creature or place, and roughly how old (the results' he/she, his/her tell you). Then build, "
+                       "face, hair, skin, usual clothing and colours, what they carry, distinctive marks. Only looks: "
+                       "no story, rank or deeds. Only what the results (or well-known facts about them) support; "
+                       "where they say what this subject does NOT wear or have, say so. \"\" if the results are "
+                       "about something else. JSON {\"looks\": ...}" % (
                            name, (" (from %s)" % src) if src else "",
                            ("\n".join("- %s: %s" % (t, sn) for _u, t, sn in found)[:1500] + "\n\n" +
                             "\n\n".join(pages))[:5500]), LOOKS_SCHEMA, 0) or {}
@@ -5033,6 +5033,9 @@ def main():
         os.makedirs(run_dir, exist_ok=True)
         log_path = os.path.abspath(os.path.join(run_dir, "log.txt"))
         start_run_log(log_path)
+        if SYNTAX.get("subject"):
+            print("  what the named subjects look like (looked up on the web): %s"
+                  % SYNTAX["subject"].split("(looked up on the web): ", 1)[-1].split("\nDescribe them", 1)[0][:600])
         with open(os.path.join(CFG["run_root"], "latest_log.txt"), "w", encoding="utf-8") as f:
             f.write(log_path + "\n")
         print("Run started %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -5151,6 +5154,8 @@ def main():
         nonlocal comfy_proc, info, catalog, current_option, active_prompt, active_negative
         if PLAN and not problem:
             notes = (notes + " " if notes else "") + plan_note(PLAN)
+        if SYNTAX.get("subject"):          # what a named character looks like: the first prompt must not make it up
+            notes = (notes + " " if notes else "") + SYNTAX["subject"].strip()
         if comfy_proc is None or comfy_proc.poll() is not None:
             comfy_proc = start_comfy(gate)
         if CFG.get("start_image") and not START["name"]:

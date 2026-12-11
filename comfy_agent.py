@@ -2540,7 +2540,9 @@ class Agent:
         prof = self.profile or {}
         text = ("Write the prompt text for this request. The workflow is already built and works; only its prompt text "
                 "changes.\nUSER REQUEST: %s\nMODEL: %s\nPROMPT STYLES (use the one for this model):\n%s\n"
-                "THE WORKING GRAPH'S OWN PROMPT (copy its FORMAT - layout, quality tags, sections - never its subject):\n%s\n"
+                "THE WORKING GRAPH'S OWN PROMPT (copy its FORMAT - layout, quality tags, sections - never its subject; "
+                "tags for who or how many are in the picture, such as 1girl, 1boy, solo or 2girls, are subject, not "
+                "format: write the ones THIS request's subjects need):\n%s\n"
                 "%s%s%s\n"
                 "Reply with JSON: positive = the prompt for THIS request in that format; negative = %s." % (
                     self.goal, ", ".join(main_models(self.g.nodes)), styles,
