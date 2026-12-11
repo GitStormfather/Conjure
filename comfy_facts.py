@@ -87,9 +87,18 @@ MEDIA_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["m
 def media(name, evidence="", ask=True):
     """"video" or "image" (None for sound, 3D or anything else): what a generator model file makes - from ComfyUI's templates that use it or earlier runs,
     else asked of the loaded model (its own knowledge and a web search). None when nothing tells."""
-    m = get(name).get("media")
+    rec = get(name)
+    m = rec.get("media")
+    if not m or rec.get("media_from") == "the LM Studio model":
+        # a guess gives way to evidence: a file with exactly the same weight layout whose media a ComfyUI template shows
+        same = layout_media(name)
+        if same and same != m:
+            put(name, media=same, media_from="a file with the same weight layout in ComfyUI's example workflows")
+            m = same
+    if m in ("image", "video"):
+        return m
     if m or not ask or not ASK:
-        return m or None
+        return None
     r = ASK("A model file for ComfyUI: %s\n%s\n\nWhat does this model make: videos, still pictures, sound or music, 3D objects, or something else? Use the evidence and "
             "what you know about this model or the model it is a copy or fine-tune of. JSON {\"makes\": ...}"
             % (_key(name), _evidence(name, evidence)), MEDIA_SCHEMA)
@@ -99,6 +108,20 @@ def media(name, evidence="", ask=True):
     if got:
         put(name, media=got, media_from="the LM Studio model")
     return got if got in ("video", "image") else None
+
+
+def layout_media(name):
+    """What files with exactly this file's weight layout make, when ComfyUI's example workflows show it and they agree;
+    None otherwise. Only exact layouts count (a 'layout-...' fingerprint of every tensor): a broad architecture name is
+    shared by models that do different jobs (a pose detector built on a picture model, say)."""
+    arch = get(name).get("arch") or ""
+    if not arch.startswith("layout-"):
+        return None
+    key = _key(name)
+    seen = {f.get("media") for k, f in _load()["files"].items()
+            if k != key and f.get("arch") == arch and f.get("media")
+            and str(f.get("media_from", "")).startswith("ComfyUI")}
+    return seen.pop() if len(seen) == 1 else None
 
 
 def is_video(name, evidence="", ask=True):

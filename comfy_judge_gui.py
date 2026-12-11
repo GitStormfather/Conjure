@@ -1443,16 +1443,24 @@ class App:
             return
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
+        self._in_header = False
         for line in self.all_lines:
             self._log_insert(line)
         self.log.see("end")
         self.log.configure(state="disabled")
 
     def _log_insert(self, line):
+        # a round's header holds the new prompt, which can run over several lines: they keep its colour until the
+        # run's own (indented) output starts again
+        if line.startswith("==="):
+            self._in_header = True
+        elif line[:1] in (" ", "\t") or not getattr(self, "_in_header", False):
+            self._in_header = False
+        header = getattr(self, "_in_header", False)
         important = not re.match(r"\s*(\[agent\]|\[gate\]|searching:|search failed|Loading weights|warnings\.warn|.*UserWarning)", line)
         if not important and not self.details.get():
             return
-        tag = ("round" if line.startswith("===") else "score" if "judge cand" in line or "PASS" in line
+        tag = ("round" if header else "score" if "judge cand" in line or "PASS" in line
                else "err" if re.search(r"Traceback|Error|failed|FAIL", line) else "warn" if re.search(r"WARN|!!|stuck", line)
                else "dim" if not important else "")
         self.log.insert("end", line, tag)

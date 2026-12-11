@@ -536,6 +536,34 @@ def _const(g, v):
     return v
 
 
+def switch_variants(g, info, limit=6):
+    """The graph with each constant on/off switch flipped (a Primitive feeding several switches flips them together),
+    settled with resolve_switches: the branches a template has switched off, e.g. a second model it offers."""
+    out, done = [], set()
+    for nid, n in g.items():
+        ins = n.get("inputs") or {}
+        if "Switch" not in n["class_type"] or "on_true" not in ins or "on_false" not in ins:
+            continue
+        v = ins.get("switch")
+        on = _const(g, v)
+        src = str(v[0]) if isinstance(v, list) and len(v) == 2 else nid
+        if not isinstance(on, bool) or src in done:
+            continue
+        done.add(src)
+        h = copy.deepcopy(g)
+        if src == nid:
+            h[nid]["inputs"]["switch"] = not on
+        else:
+            h[src]["inputs"]["value"] = not on
+        try:
+            out.append(resolve_switches(h, info))
+        except Exception:
+            continue
+        if len(out) >= limit:
+            break
+    return out
+
+
 def active_nodes(g):
     """Nodes that feed a sampler or guider through the branches that are switched on."""
     seen, stack = set(), [nid for nid, n in g.items() if re.search(r"Sampler|Guider", n["class_type"])]
@@ -670,10 +698,15 @@ class Library:
                     continue
                 if not api:
                     continue
+                raw = api
                 try:
                     api = resolve_switches(api, self.info)
                 except Exception:
                     pass
+                for alt in switch_variants(raw, self.info):
+                    # a template that offers two models behind a switch shows what the switched-off one makes too
+                    if media_of(alt):
+                        learn(alt, {}, media_of(alt))
                 if any((self.info.get(n["class_type"]) or {}).get("api_node") for n in api.values()):
                     continue
                 media = media_of(api)
