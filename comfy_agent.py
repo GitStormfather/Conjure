@@ -14,7 +14,7 @@ exact error message instead of silently building a broken graph. Fully offline.
 """
 import copy, math, difflib, json, os, random, re, time
 
-import comfy_builder, comfy_facts, comfy_models, comfy_profile, comfy_recipes, comfy_templates
+import comfy_builder, comfy_civitai, comfy_facts, comfy_models, comfy_profile, comfy_recipes, comfy_templates
 
 
 class AgentError(Exception):
@@ -2537,16 +2537,31 @@ class Agent:
             return False
         neg_now = str(self.g.nodes[neg[0][0]]["inputs"][neg[0][1]]) if neg else ""
         styles = "\n".join("  %s: %s" % (k, v) for k, v in self.guides.items())
+        # the format to copy: real prompts made with this exact model file (Civitai) beat the working graph's own
+        # prompt, which may be one an earlier run wrote in the wrong format
+        fmt = (self.example_prompt or str(self.g.nodes[pos[0][0]]["inputs"][pos[0][1]]))[:1500]
+        fmt_from = "THE WORKING GRAPH'S OWN PROMPT"
+        try:
+            mains = main_models(self.g.nodes)
+            entry = self.community(mains[0]) if self.community and mains else None
+            prof = comfy_profile.community_profile(mains[0], entry) if entry else None
+            if prof:
+                ex = comfy_civitai.examples(entry, 2, keep=comfy_profile.typical(prof))
+                if ex:
+                    fmt = "\n---\n".join(ex)[:1500]
+                    fmt_from = ("PROMPTS OTHER USERS WROTE FOR THIS EXACT MODEL FILE (its real prompt format: %s)"
+                                % {"tags": "short tags", "sentences": "full descriptive sentences"}.get(prof.get("style"), "as shown"))
+        except Exception:
+            pass
         prof = self.profile or {}
         text = ("Write the prompt text for this request. The workflow is already built and works; only its prompt text "
                 "changes.\nUSER REQUEST: %s\nMODEL: %s\nPROMPT STYLES (use the one for this model):\n%s\n"
-                "THE WORKING GRAPH'S OWN PROMPT (copy its FORMAT - layout, quality tags, sections - never its subject; "
+                "%s (copy its FORMAT - layout, length, tags or sentences, sections - never its subject; "
                 "tags for who or how many are in the picture, such as 1girl, 1boy, solo or 2girls, are subject, not "
                 "format: write the ones THIS request's subjects need):\n%s\n"
                 "%s%s%s\n"
                 "Reply with JSON: positive = the prompt for THIS request in that format; negative = %s." % (
-                    self.goal, ", ".join(main_models(self.g.nodes)), styles,
-                    (self.example_prompt or str(self.g.nodes[pos[0][0]]["inputs"][pos[0][1]]))[:1500],
+                    self.goal, ", ".join(main_models(self.g.nodes)), styles, fmt_from, fmt,
                     ("Terms this model's prompt always needs at the start: %s\n" % ", ".join(prof["positive_required"]))
                     if prof.get("positive_required") else "",
                     ("Its current negative prompt: %s\n" % neg_now[:600]) if neg else "",

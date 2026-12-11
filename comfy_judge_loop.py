@@ -3370,6 +3370,51 @@ def drop_phrase(text, phrase):
     return re.sub(r"\s*,?\s*" + re.escape(phrase), "", text, count=1)
 
 
+FORM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["wants"], "properties": {
+    "wants": {"type": "string", "enum": ["tags", "sentences", "either"]}}}
+REWRITE_FORM_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["prompt"], "properties": {
+    "prompt": {"type": "string", "maxLength": 3000}}}
+
+
+def is_tag_list(text):
+    """True for a prompt that is a list of short comma-separated terms rather than sentences."""
+    parts = [p.strip() for p in re.split(r"[,\n]", str(text or "")) if p.strip()]
+    if len(parts) < 8:
+        return False
+    words = sorted(len(p.split()) for p in parts)
+    return words[len(words) // 2] <= 3 and len(re.findall(r"[.!?](\s|$)", text)) <= 2
+
+
+def fit_prompt_form(prompt):
+    """A tag list rewritten as descriptive sentences when this model is prompted in sentences (its users' own prompts
+    or its documentation say so), keeping every detail and adding none. The prompt unchanged otherwise."""
+    if not is_tag_list(prompt):
+        return prompt
+    wants = SYNTAX.get("name") if SYNTAX.get("name") in ("tags", "sentences") else None
+    if SYNTAX.get("booru"):
+        return prompt
+    if wants != "sentences":
+        r = ask_schema("A model's prompting guide and an example prompt:\nGUIDE: %s\nEXAMPLE: %s\n\nDoes this model want "
+                       "its prompts as short comma-separated tags, as full descriptive sentences, or either? JSON "
+                       "{\"wants\": \"tags|sentences|either\"}" % (str(SYNTAX.get("guide") or "")[:2500],
+                                                                 str(SYNTAX.get("example") or "(none)")[:800]),
+                       FORM_SCHEMA, 0) or {}
+        wants = r.get("wants")
+    if wants != "sentences":
+        return prompt
+    r = ask_schema("This model is prompted with full descriptive sentences, but this prompt is a tag list:\n%s\n\n"
+                   "EXAMPLE OF THE MODEL'S PROMPTS (copy the form and length, never the subject): %s\n\nRewrite the "
+                   "prompt as natural descriptive sentences in that form. Keep every detail it gives (subjects, look, "
+                   "clothing, pose, setting, light, camera, style); add nothing it does not say. Tags that only count "
+                   "subjects (1boy, solo, male focus) become plain words (a man, alone). JSON {\"prompt\": ...}" % (
+                       prompt[:2500], str(SYNTAX.get("example") or "(none)")[:800]), REWRITE_FORM_SCHEMA, 0) or {}
+    new = str(r.get("prompt") or "").strip()
+    if len(new) < 40 or is_tag_list(new):
+        return prompt
+    print("  rewrote the prompt from tags into sentences (this model is prompted in sentences)")
+    return new
+
+
 def review_prompts(goal, positive, negative="", has_negative=True):
     """(positive, negative) checked by the loaded LM Studio model against the request and the model's prompting guide:
     terms working against the request removed, and what the prompt lost or the guide says to add, added."""
@@ -3404,7 +3449,13 @@ def review_prompts(goal, positive, negative="", has_negative=True):
     if add:
         print("  added to the prompt (for the request, in the model's own syntax): %s" % " | ".join(add))
         lines = "\n" in positive.strip()
+        prose = not lines and not is_tag_list(positive) and len(re.findall(r"[.!?](\s|$)", positive)) >= 1
         for x in add:
+            if prose and not re.match(r"^\w+\s*:", x):       # a sentence prompt gets a sentence, not a tag
+                x = x.strip().rstrip(".")
+                positive = positive.rstrip(" ,") + ("" if positive.rstrip().endswith((".", "!", "?")) else ".") \
+                    + " " + x[:1].upper() + x[1:] + "."
+                continue
             positive = positive.rstrip(" ,") + ("\n\n" + x if lines or "\n" in x or re.match(r"^\w+\s*:", x)
                                               else ", " + x)
     return positive, negative
@@ -5394,6 +5445,10 @@ def main():
                     except Exception as e:
                         print("  could not check the prompt's tags: %s" % e)
                 if CFG["research_syntax"] != "never":
+                    try:
+                        active_prompt = keep_protected(fit_prompt_form(active_prompt), active_prompt)
+                    except Exception as e:
+                        print("  could not check the prompt's form: %s" % e)
                     active_prompt, reviewed = review_prompts(goal, active_prompt, active_negative if nn else "", bool(nn))
                     if nn: active_negative = reviewed
             finally:
