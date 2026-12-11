@@ -153,7 +153,8 @@ suggested_prompt and negative_add must follow this syntax, even if the USER REQU
 SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru": False, "lead": [], "subject": ""}
 SUBJECT_NOTE = """
 WHAT THE NAMED SUBJECTS OF THE REQUEST LOOK LIKE (looked up on the web): {facts}
-Describe them this way; for a named garment, object or mark, write what it looks like, not only its name (an image
+The USER REQUEST wins wherever it says something different (its age, hair, clothing or pose); this fills in only
+what it leaves open. Describe them this way; for a named garment, object or mark, write what it looks like, not only its name (an image
 model does not know a story's terms). Do not give them clothing, gear, colours or features that this does not say they have, and
 count anything that contradicts it as wrong."""
 
@@ -290,12 +291,14 @@ def subject_facts(goal):
                 "his/her count) -, then its look (for a person: build, face, hair, skin, usual clothing and colours, "
                 "what they carry, distinctive marks). Describe only it: for an object or garment, not a person shown "
                 "with it. Where the results "
-                "say what it does NOT wear or have, say so. Only looks: no story, rank or deeds. Anything the results "
+                "say what it does NOT wear or have, say so. Only looks: no story, rank or deeds. Only its usual look: "
+                "not powers, glows or other passing states, and one outfit, not a list of alternatives. Leave out "
+                "whatever this REQUEST already decides (its age, hair, clothing, pose): %s\nAnything the results "
                 "do not say is left out, even if it seems likely. \"\" if the results say nothing about its look or "
                 "are about something else. JSON {\"described\": true/false, \"confirmed\": [...], \"contradicted\": [...], \"looks\": ...}" % (
                     name, (" (from %s)" % src) if src else "",
                     ("\n".join("- %s: %s" % (t, sn) for _u, t, sn in found)[:1500] + "\n\n" + "\n\n".join(pages))[:5500],
-                    "\n".join("%d. %s" % (i, c) for i, c in enumerate(claims)) or "(none)"), LOOKS_SCHEMA, 0) or {}
+                    "\n".join("%d. %s" % (i, c) for i, c in enumerate(claims)) or "(none)", goal), LOOKS_SCHEMA, 0) or {}
             looks = str(a.get("looks") or "").strip() if a.get("described") is not False else ""
             if re.search(r"\b(do(es)? not (contain|describe|say|mention|specify)|no (description|information)|not "
                          r"(described|mentioned|specified)|results (are|were) about)\b", looks, re.I) and len(looks) < 200:
