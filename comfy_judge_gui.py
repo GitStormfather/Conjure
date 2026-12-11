@@ -2006,25 +2006,34 @@ class App:
                         r = json.load(fh)
                 except Exception:
                     continue
-                best = r.get("best") or {}
-                f = best.get("file") or ""
-                path = os.path.join(d, os.path.basename(f)) if f else None
-                m = re.match(r"run_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)", name)
-                when = "%s-%s-%s %s:%s" % m.groups() if m else name
-                req = (r.get("prompt") or "").strip()
-                score = best.get("score")
-                out.append({"title": (req[:30] + "...") if len(req) > 30 else req, "when": when, "request": req,
-                            "used": best.get("prompt") or "", "file": path, "dir": d,
-                            "score": float(score) if isinstance(score, (int, float)) else None,
-                            "notes": "; ".join(str(x) for x in (best.get("missing") or []) + (best.get("wrong") or [])) or "",
-                            "media": "video" if path and path.lower().endswith(VIDEO_EXT) else "image",
-                            "start_image": r.get("start_image")})
-                if r.get("start_image"):
-                    out[-1]["notes"] = ("%s %s. " % ("Started from" if out[-1]["media"] == "video" else "Edited from",
-                                                     os.path.basename(r["start_image"]))) + out[-1]["notes"]
+                try:
+                    out.append(self._history_entry(name, d, r))
+                except Exception:
+                    continue                      # one damaged results file never keeps the window from opening
         self.history = out
         if self.view == "library":
             self.render()
+
+    @staticmethod
+    def _history_entry(name, d, r):
+        best = r.get("best") or {}
+        f = best.get("file") or ""
+        path = os.path.join(d, os.path.basename(f)) if f else None
+        m = re.match(r"run_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)", name)
+        when = "%s-%s-%s %s:%s" % m.groups() if m else name
+        req = (r.get("prompt") or "").strip()
+        score = best.get("score")
+        listed = lambda x: x if isinstance(x, list) else [x] if x else []
+        e = {"title": (req[:30] + "...") if len(req) > 30 else req, "when": when, "request": req,
+                    "used": best.get("prompt") or "", "file": path, "dir": d,
+                    "score": float(score) if isinstance(score, (int, float)) else None,
+                    "notes": "; ".join(str(x) for x in listed(best.get("missing")) + listed(best.get("wrong"))) or "",
+                    "media": "video" if path and path.lower().endswith(VIDEO_EXT) else "image",
+                    "start_image": r.get("start_image")}
+        if r.get("start_image"):
+            e["notes"] = ("%s %s. " % ("Started from" if e["media"] == "video" else "Edited from",
+                                       os.path.basename(r["start_image"]))) + e["notes"]
+        return e
 
     # ---------------------------------------------------------------- closing
     def on_close(self):

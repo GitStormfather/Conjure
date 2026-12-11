@@ -2112,6 +2112,12 @@ def judge_once(media, goal, used, negative, think=False, audio=None):
 def _terms(x):
     return [t.strip() for t in x if isinstance(t, str) and t.strip()] if isinstance(x, list) else []
 
+def _complaints(x):
+    """The judge's missing/wrong as a list of sentences: a model can answer one sentence where a list was asked for."""
+    if isinstance(x, str):
+        x = [x]
+    return [str(t).strip() for t in x if str(t).strip()] if isinstance(x, list) else []
+
 def edit_negative(current, add, remove, goal):
     """Comma-separated term editing; untouched terms are kept as they were."""
     drop = {t.lower() for t in remove}
@@ -2133,7 +2139,7 @@ def parse_verdict(content, with_audio=False):
         v = json.loads(t[a:b + 1])
         clamp = lambda x: max(0.0, min(10.0, float(x)))
         out = {"score": clamp(v["score"]),
-                "missing": v.get("missing", []), "wrong": v.get("wrong", []),
+                "missing": _complaints(v.get("missing")), "wrong": _complaints(v.get("wrong")),
                 "artifacts": v.get("artifacts") is True,
                 "reason": str(v.get("reason") or "").strip()[:600],
                 "suggested_prompt": str(v.get("suggested_prompt") or "").strip(),
