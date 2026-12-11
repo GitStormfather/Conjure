@@ -96,10 +96,13 @@ def human(n):
 class Pill(tk.Canvas):
     """A rounded button. Selected pills are white with dark text, like Grok's toggles."""
 
-    def __init__(self, master, text, command=None, selected=False, big=False, bg=PANEL, width=None):
+    ICON = 16          # the box a shape icon is drawn in
+
+    def __init__(self, master, text, command=None, selected=False, big=False, bg=PANEL, width=None, icon=None):
         self.font = (FONT, 11 if big else 10, "bold" if big else "normal")
+        self.icon = icon   # (width, height) of a shape to draw before the text, or "any" for a dashed square
         tmp = tk.Label(master, text=text, font=self.font)
-        w = width or tmp.winfo_reqwidth() + (34 if big else 22)
+        w = width or tmp.winfo_reqwidth() + (34 if big else 22) + (self.ICON + 6 if icon else 0)
         tmp.destroy()
         h = 38 if big else 30
         super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, cursor="hand2")
@@ -138,17 +141,33 @@ class Pill(tk.Canvas):
         self.create_oval(0, 0, 2 * r, h - 1, fill=fill, outline=fill)
         self.create_oval(w - 2 * r - 1, 0, w - 1, h - 1, fill=fill, outline=fill)
         self.create_rectangle(r, 0, w - r, h - 1, fill=fill, outline=fill)
-        self.create_text(w // 2, h // 2, text=self.text, fill=fg, font=self.font)
+        if not self.icon:
+            self.create_text(w // 2, h // 2, text=self.text, fill=fg, font=self.font)
+            return
+        # the shape, scaled so its longer side fills the icon box, then the text after it
+        box, x0 = self.ICON, 11
+        cx, cy = x0 + box / 2.0, h / 2.0
+        if self.icon == "any":
+            iw = ih = box - 4
+            dash = (2, 2)
+        else:
+            a, b = self.icon
+            iw, ih = (box, box * b / float(a)) if a >= b else (box * a / float(b), box)
+            dash = None
+        self.create_rectangle(cx - iw / 2, cy - ih / 2, cx + iw / 2, cy + ih / 2, outline=fg, width=1.5,
+                              **({"dash": dash} if dash else {}))
+        self.create_text(x0 + box + 6 + (w - x0 - box - 6 - 11) // 2, h // 2, text=self.text, fill=fg, font=self.font)
 
 
 class Segmented(tk.Frame):
     """A row of pills where one is chosen."""
 
-    def __init__(self, master, options, value, on_change=None, bg=PANEL):
+    def __init__(self, master, options, value, on_change=None, bg=PANEL, icons=None):
         super().__init__(master, bg=bg)
         self.value, self.on_change, self.pills = value, on_change, {}
         for opt in options:
-            p = Pill(self, opt, command=lambda o=opt: self.choose(o), selected=(opt == value), bg=bg)
+            p = Pill(self, opt, command=lambda o=opt: self.choose(o), selected=(opt == value), bg=bg,
+                     icon=(icons or {}).get(opt))
             p.pack(side="left", padx=2)
             self.pills[opt] = p
 
@@ -777,7 +796,9 @@ class App:
         self.shape_box = tk.Frame(bar, bg=PANEL)
         self.shape_box.pack(side="left")
         tk.Label(self.shape_box, text="Shape", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
-        self.shape_seg = Segmented(self.shape_box, ["Auto", "1:1", "16:9", "9:16", "4:3", "3:4"], self.state.get("shape", "Auto"))
+        shapes = ["Auto", "1:1", "16:9", "9:16", "4:3", "3:4"]
+        self.shape_seg = Segmented(self.shape_box, shapes, self.state.get("shape", "Auto"), icons=dict(
+            {s: tuple(int(x) for x in s.split(":")) for s in shapes if ":" in s}, Auto="any"))
         self.shape_seg.pack(side="left")
         self.make_btn = Pill(bar, "Make", command=self.make_or_stop, selected=True, big=True, width=110)
         self.make_btn.pack(side="right")
