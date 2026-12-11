@@ -4111,7 +4111,9 @@ def lora_relevant(name, about, goal):
         if LMS_LOADED:
             r = ask_schema("A LoRA file for an image/video model: %s\nWHAT IS KNOWN ABOUT IT: %s\nREQUEST: %s\n\n"
                            "Is this LoRA made for something the request asks for (an action, pose, body part, sound, "
-                           "object, character, clothing or style in it)? JSON {\"relates\": true or false}"
+                           "object, character, clothing or style in it)? Answer true only when what is known about it "
+                           "names such a thing; a LoRA made for a different act, subject or style, or one nothing "
+                           "tells about, is false. JSON {\"relates\": true or false}"
                            % (name, json.dumps(known, ensure_ascii=False)[:1500] or "nothing", goal), RELEVANT_SCHEMA)
         if r is None:
             return "could not check what it is made for (the judge model is not loaded)"
