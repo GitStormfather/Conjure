@@ -3429,6 +3429,23 @@ def fit_prompt_form(prompt):
     return new
 
 
+def work_into(prompt, additions):
+    """A sentence prompt with these details worked in as natural sentences by the loaded model (not stuck on the end
+    as fragments), or None when the answer lost or changed what the prompt already said."""
+    if not additions:
+        return None
+    r = ask_schema("A picture prompt written in sentences:\n%s\n\nWork these details into it, as natural sentences in "
+                   "the places they belong (each said once; no ellipses or fragments):\n%s\n\nKeep everything the "
+                   "prompt already says, in its words where possible; add nothing else. JSON {\"prompt\": ...}" % (
+                       prompt, "\n".join("- " + x for x in additions)), REWRITE_FORM_SCHEMA, 0) or {}
+    new = str(r.get("prompt") or "").strip()
+    words = lambda t: set(re.findall(r"[a-z]{4,}", t.lower()))
+    old = words(prompt)
+    if not new or "..." in new or len(old & words(new)) < 0.85 * len(old):
+        return None
+    return new
+
+
 def review_prompts(goal, positive, negative="", has_negative=True):
     """(positive, negative) checked by the loaded LM Studio model against the request and the model's prompting guide:
     terms working against the request removed, and what the prompt lost or the guide says to add, added."""
@@ -3481,6 +3498,11 @@ def review_prompts(goal, positive, negative="", has_negative=True):
         print("  added to the prompt (for the request, in the model's own syntax): %s" % " | ".join(add))
         lines = "\n" in positive.strip()
         prose = not lines and not is_tag_list(positive) and len(re.findall(r"[.!?](\s|$)", positive)) >= 1
+        if prose:
+            merged = work_into(positive, [x for x in add if not re.match(r"^\w+\s*:", x)])
+            if merged:
+                positive = merged
+                add = [x for x in add if re.match(r"^\w+\s*:", x)]
         for x in add:
             if prose and not re.match(r"^\w+\s*:", x):       # a sentence prompt gets a sentence, not a tag
                 x = x.strip().rstrip(".")
