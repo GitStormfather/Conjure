@@ -2728,18 +2728,20 @@ def ask_schema(text, schema):
 def web_search(query):
     """(url, title, snippet) results. One search engine often answers 'no results' at random: others are tried."""
     from ddgs import DDGS
-    err = None
-    for backend in ("auto", "duckduckgo", "brave", "bing"):
+    why = []
+    # engines answer differently from hour to hour: one times out, another returns only its own redirect links
+    # ("/go/..."), which cannot be opened - each is tried briefly until one gives real addresses
+    for backend in ("auto", "bing", "brave", "yahoo", "google", "duckduckgo"):
         try:
-            hits = DDGS().text(query, max_results=5, backend=backend)
-            hits = [h for h in hits or [] if str(h.get("href", "")).startswith(("http://", "https://"))]
-            if hits:
-                return [(r.get("href", ""), r.get("title", ""), r.get("body", "")) for r in hits]
+            hits = DDGS(timeout=8).text(query, max_results=5, backend=backend) or []
         except Exception as e:
-            err = e
-    if err:
-        raise err
-    return []
+            why.append("%s: %s" % (backend, "timed out" if "timed out" in str(e) else str(e)[:60]))
+            continue
+        good = [h for h in hits if str(h.get("href", "")).startswith(("http://", "https://"))]
+        if good:
+            return [(r.get("href", ""), r.get("title", ""), r.get("body", "")) for r in good]
+        why.append("%s: %s" % (backend, "only redirect links" if hits else "no results"))
+    raise RuntimeError("no usable results (%s)" % "; ".join(why))
 
 def public_url(url):
     """Only ordinary public web pages - never this computer or the local network."""
@@ -4035,15 +4037,59 @@ def same_miss(prev, new):
     return bool(old and now and (old & now))
 
 
+BETTER_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["better", "model", "why"], "properties": {
+    "better": {"type": "boolean"}, "model": {"type": "string"}, "why": {"type": "string", "maxLength": 200}}}
+
+
+def better_model(goal, current, tried, info, history, best, want):
+    """{"model", "why"} for an installed base model that is likely to do THIS job better than the current one, or None.
+    Asked of the loaded model with what each candidate makes, whether the job starts from the user's picture, and how
+    each model did in this run. No candidate: None (the run keeps the current model and changes more boldly)."""
+    cands = []
+    for m in base_files(info)[:60]:
+        if m in current or m in tried:
+            continue
+        a = comfy_models.arch_of(m, comfy_profile.find_file(m, FILE_DIRS["models"]))
+        if a and comfy_facts.media(m, "Its weights are laid out like a %r model." % a) == want:
+            cands.append(m)
+    if not cands:
+        return None
+    per = {}
+    for h in history:
+        if h.get("model") and isinstance(h.get("best_score"), (int, float)):
+            per[h["model"]] = max(per.get(h["model"], 0), h["best_score"])
+    lines = []
+    for m in cands:
+        makes = model_makes(m, search=False) or ""
+        lines.append("- %s%s%s" % (m, (": " + makes) if makes else "", (" (best in this run %.1f)" % per[m]) if m in per else ""))
+    start = ("It must start from the user's picture (the picture is the first frame / the subject to animate). "
+             if CFG.get("start_image") else "")
+    r = ask_schema("REQUEST: %s\nJOB: make %s. %s\nCURRENT MODEL: %s - best score in this run %.1f/10; still wrong: %s\n"
+                   "OTHER INSTALLED MODELS:\n%s\n\nIs one of the other models clearly likely to do THIS job better than "
+                   "the current one - made for this kind of job (what it takes as input and what it makes), and able to "
+                   "do what is still wrong? Use what you know about each model. Different editions of one model made "
+                   "for other input modes are not better for this job. When unsure, better = false (the current model "
+                   "keeps improving with other wording, LoRAs and settings). JSON {better, model (exactly as listed, "
+                   "or \"\"), why (one sentence)}" % (
+                       goal, want or "the requested output", start, ", ".join(current) or "unknown",
+                       (best or {}).get("score", 0), "; ".join(str(x) for x in list((best or {}).get("missing") or [])
+                                                             + list((best or {}).get("wrong") or []))[:300] or "nothing listed",
+                       "\n".join(lines)), BETTER_SCHEMA)
+    if not r or not r.get("better") or r.get("model") not in cands:
+        return None
+    return {"model": r["model"], "why": str(r.get("why") or "")[:200]}
+
+
 def cleared_stall(prev, new, threshold):
-    """A round counts as progress only if it passes, or it scores higher AND no longer names the old complaint."""
+    """A round counts as progress if it passes, scores clearly higher (a full point: the judge's scores of one picture
+    vary by less), or scores higher and no longer names the old complaint."""
     if prev is None:
         return True
     if (new or {}).get("score", 0) >= threshold:
         return True
     if (new or {}).get("score", 0) <= prev.get("score", 0):
         return False
-    return not same_miss(prev, new)
+    return new.get("score", 0) >= prev.get("score", 0) + 1 or not same_miss(prev, new)
 
 
 _STRUCTURE_SKIP = {"text", "prompt", "positive", "negative", "string", "wildcard", "seed", "noise_seed"}
@@ -4841,7 +4887,8 @@ def main():
     declined = {}                  # model kinds the user said not to download in this run
     stage_best, stage_wf, since_improve = None, None, 0   # best result of the CURRENT workflow
     gen_times = {}                                        # seconds per output of the current workflow
-    relation_stuck = 0                                    # rounds the requested relation is still missing
+    relation_stuck = 0                                    # rounds in a row the same part of the request is still missing
+    last_rnd_best = None                                  # the previous round's best result
     stuck_relation = ""
     history, info, catalog = [], {}, {}
     new_model_note = ""                                   # a model of another family the user downloaded mid-run
@@ -5311,8 +5358,22 @@ def main():
                         made = {"note": "builder repaired a graph that failed to run"}
                         continue
                     # the builder kept the graph ComfyUI rejected: running it again would fail the same way
+                    blamed = [m for m in comfy_agent.main_models(broken)
+                              if m in err_text or os.path.basename(m.replace("\\", "/")) in err_text]
+                    if not blamed and stage_wf is not None:
+                        # the error does not name the model, and a graph with it ran in this run: go back to that one
+                        print("  the repair kept the workflow ComfyUI rejected; the error does not name the model, and "
+                              "a workflow with it ran earlier in this run - going back to that workflow")
+                        history.append({"round": rnd, "note": "a changed workflow failed to run and could not be "
+                                        "repaired (%s); went back to the last workflow that ran" % err_text[:300]})
+                        keep_prompt, keep_negative = active_prompt, active_negative
+                        wf = copy.deepcopy(stage_wf)
+                        adopt(wf)
+                        active_prompt, active_negative = keep_prompt, keep_negative
+                        made = {"note": "went back to the last workflow that ran"}
+                        continue
                     print("  the repair kept the workflow ComfyUI rejected - building a different one")
-                    tried.extend(m for m in comfy_agent.main_models(broken) if m not in tried)
+                    tried.extend(m for m in blamed or comfy_agent.main_models(broken) if m not in tried)
                     if build_phase(baseline, notes="A workflow using %s failed to run here (%s). Build a different one."
                                    % (", ".join(comfy_agent.main_models(broken)) or "other models", err_text[:300])) \
                             and not same(wf, broken):
@@ -5383,7 +5444,7 @@ def main():
             else:
                 if rnd_best["score"] > stage_best["score"]:
                     stage_best, stage_wf = rnd_best, graphs[rnd_best["file"]]
-                    print("  score rose to %.1f but the same complaint is still there - not counting that as progress" % rnd_best["score"])
+                    print("  score rose to %.1f, under a point, and the same complaint is still there - not counting that as progress" % rnd_best["score"])
                 since_improve += 1
             if trial:
                 t, trial = trial, None
@@ -5421,7 +5482,14 @@ def main():
                         trial_c["score"], t["best"]["score"]))
             req_miss = [w for w in list(rnd_best.get("missing") or []) + list(rnd_best.get("wrong") or [])
                         if not str(w).startswith("defect (")]
-            relation_stuck = relation_stuck + 1 if req_miss else 0
+            if not req_miss:
+                relation_stuck = 0
+            elif last_rnd_best is not None and same_miss(last_rnd_best, rnd_best) \
+                    and rnd_best["score"] <= last_rnd_best["score"]:
+                relation_stuck += 1                 # the same part of the request is still missing, no better
+            else:
+                relation_stuck = 1                  # a new complaint, or the score rose: count afresh
+            last_rnd_best = rnd_best
             if req_miss:
                 stuck_relation = ("The previous model never drew this requested relation, after several rounds: %s. "
                                   "Choose a different installed model that follows detailed spatial instructions. "
@@ -5779,17 +5847,29 @@ def main():
             # build mode: the current workflow has stopped improving, so build a different one from scratch
             if (not done and build_mode and rnd < CFG["max_rounds"] and CFG["rebuild_after"]
                     and (since_improve >= CFG["rebuild_after"] or relation_stuck >= CFG["rebuild_after"])):
-                stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
                 label = ", ".join(current_option) or "the current workflow"
-                why_stuck = "the requested relation is still missing" if relation_stuck >= CFG["rebuild_after"] else "no better score"
-                print("  %s for %d rounds with %s - building a different workflow" % (why_stuck, max(since_improve, relation_stuck), label))
-                tried.extend(m for m in current_option if m not in tried)
-                fallback = (wf, stage_best, stage_wf, since_improve)
-                wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
-                history.append({"round": rnd, "note": "gave up on %s after %d rounds without improvement"
-                                % (label, CFG["rebuild_after"])})
-                made = {"note": "switched workflow after %s stalled" % label}
-                continue
+                why_stuck = "the same part of the request is still missing" if relation_stuck >= CFG["rebuild_after"] else "no better score"
+                alt = better_model(goal, current_option, tried, info, history, stage_best,
+                                   "video" if is_video_workflow(wf) else "image")
+                if not alt:
+                    # no installed model is a better fit for this job: keep this one and change more boldly
+                    print("  %s for %d rounds with %s, but no other installed model suits this job better - staying "
+                          "with it and trying bigger changes" % (why_stuck, max(since_improve, relation_stuck), label))
+                    history.append({"round": rnd, "note": "%s for several rounds, and no other installed model suits "
+                                    "this job better: keep %s and make bigger changes - other wording, a LoRA made for "
+                                    "what is missing, other settings" % (why_stuck, label)})
+                    since_improve, relation_stuck = 0, 0
+                else:
+                    stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
+                    print("  %s for %d rounds with %s - building a different workflow (%s may suit this job better: %s)"
+                          % (why_stuck, max(since_improve, relation_stuck), label, alt["model"], alt["why"]))
+                    tried.extend(m for m in current_option if m not in tried)
+                    fallback = (wf, stage_best, stage_wf, since_improve)
+                    wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
+                    history.append({"round": rnd, "note": "gave up on %s after %d rounds without improvement; %s may "
+                                    "suit this job better" % (label, CFG["rebuild_after"], alt["model"])})
+                    made = {"note": "switched workflow after %s stalled" % label}
+                    continue
             if not done and rnd < CFG["max_rounds"]:
                 # next attempt builds on the best result of THIS workflow, so a bad change is not carried forward
                 wf = copy.deepcopy(stage_wf)

@@ -312,14 +312,14 @@ def broken_inputs(g, info):
 def media_of(g):
     """'video', 'image', 'audio', '3d' or '' from the graph's save node."""
     classes = [n["class_type"] for n in g.values()]
+    if any(re.search(r"Save.*(GLB|Mesh|3D)", c, re.I) for c in classes):
+        return "3d"                                  # a 3D model is the product; its preview pictures are not
     if any(VIDEO_SAVERS.search(c) for c in classes):
         return "video"
     if any(IMAGE_SAVERS.search(c) for c in classes):
         return "image"
     if any(re.search(r"SaveAudio", c) for c in classes):
         return "audio"
-    if any(re.search(r"Save.*(GLB|Mesh|3D)", c, re.I) for c in classes):
-        return "3d"
     return ""
 
 
@@ -434,6 +434,9 @@ def load_template(name, dirs, base_url=None, cache_dir=None):
 MAIN_LOADER = re.compile(r"UNETLoader|UnetLoaderGGUF|CheckpointLoader", re.I)
 
 
+MEDIA_RULES = 3          # how learn() reads a template's media; a record made by older rules is read again
+
+
 def learn(api, models, media):
     """What a ComfyUI example workflow shows about its files, kept in model_facts.json: where each file is downloaded
     from, and what its one main model makes (a video template's model makes videos, a sound template's model sound). Called for the template as
@@ -447,11 +450,16 @@ def learn(api, models, media):
     if len(mains) == 1 and media:
         f = next(iter(mains))
         have = comfy_facts.get(f)
-        # a template is evidence and beats a guess; sound/3D never overrides a template that showed image or video
-        if (not have.get("media") or not have.get("media_from", "").startswith("ComfyUI")
-                or (have.get("media") == media) or media in ("image", "video")
-                and have.get("media") not in ("image", "video")):
-            comfy_facts.put(f, media=media, media_from="ComfyUI's example workflow")
+        if media in ("image", "video") and needs_input_media(api) and not comfy_profile.prompt_nodes(api)[0]:
+            media = "other"     # it turns a given picture or video into something (a pose map, a mask): not a generator
+        # a template is evidence and beats a guess. Among templates: video beats image (a video model also makes
+        # single pictures, never the reverse), and image or video beats sound, 3D or a tool. A record made by older
+        # rules is read again.
+        rank = {"video": 3, "image": 2}
+        fresh = (not have.get("media") or not have.get("media_from", "").startswith("ComfyUI")
+                 or have.get("media_rules") != MEDIA_RULES)
+        if fresh or rank.get(media, 1) > rank.get(have.get("media"), 1):
+            comfy_facts.put(f, media=media, media_from="ComfyUI's example workflow", media_rules=MEDIA_RULES)
 
 
 def _remote(wanted):
@@ -669,9 +677,11 @@ class Library:
                 if any((self.info.get(n["class_type"]) or {}).get("api_node") for n in api.values()):
                     continue
                 media = media_of(api)
-                if not media or broken_inputs(api, self.info):
+                if not media:
                     continue
-                learn(api, models, media)
+                learn(api, models, media)            # what its model makes holds even if it cannot run here as it is
+                if broken_inputs(api, self.info):
+                    continue
                 fitted, swaps, missing = adapt(api, models, self.info, self.index)
                 learn(fitted, {}, media)
                 bad_classes = [c for c in missing_cls if c not in UI_ONLY]
