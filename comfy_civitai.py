@@ -109,8 +109,8 @@ def lookup(path, log=print, refresh=False):
 
 def version_prompts(version_id, want=MAX_PROMPTS, pages=3):
     """The prompts of the most-liked pictures made with one Civitai model version: [{"prompt", "negative", "sampler",
-    "cfg", "steps"}]. Every rating ("X" = up to and including X): Civitai shows only safe-rated pictures unless asked,
-    which would leave many models with few or no prompts to learn from."""
+    "cfg", "steps"}]. Pictures of every content rating (browsingLevel 31 = all of Civitai's levels): Civitai shows only
+    its lowest rating unless asked, which would leave many models with few or no prompts to learn from."""
     url = "%s/images?%s" % (API, urllib.parse.urlencode({"modelVersionId": version_id, "sort": "Most Reactions",
                                                         "period": "AllTime", "browsingLevel": 31, "withMeta": "true", "limit": 100}))
     out, seen = [], set()
