@@ -268,8 +268,11 @@ first time (and `Conjure.bat` still works too).
   corrections before scoring later results, so it learns what you count as a problem. They are kept on your computer
   in `judge_feedback.json`; open the dialog again to change or remove one. While the run is still going, your score
   replaces the judge's once it finishes the round it is on: it decides the best result and whether the run passes, and
-  the next round is planned from what you said. Scoring a result lower than the judge did also takes back the win of
-  the recipe that made it.
+  the next round is planned from what you said. If the run has already ended and passed, and you score its passing
+  result below the pass mark (with nothing else in it passing), the run carries on from where it ended: its next
+  round is planned from your correction, in the same run folder, with the rounds it had left (or as many again if it
+  had used them all). If another run is going, it carries on once that one ends. Scoring a result lower than the
+  judge did also takes back the win of the recipe that made it.
 - **Stop** ends a run cleanly: ComfyUI and the AI models are shut down, and everything made so far is kept.
 - **Activity** shows the full log. **Settings** has the number of rounds, results per round, pass score and more.
 

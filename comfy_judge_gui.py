@@ -681,6 +681,8 @@ class App:
         self.download_card = None
         self.plan_card = None            # the next plan a run below the pass score proposed
         self.plan_file = None            # the plan the next run follows (--plan)
+        self.resume_dir = None           # the run the next start carries on (--resume)
+        self.pending_resume = None       # a run to carry on once the one going now ends
         self.start_image = None          # your picture: the next video starts from it, or the next image edits it
         self.chip_path = None
         self._verdicts = {}              # results.json path -> (mtime, data)
@@ -1240,8 +1242,10 @@ class App:
         tk.Label(w, text=("This run is still going: once the judge finishes the round it is on, your score replaces the "
                           "judge's (so it decides which result is best and whether the run has passed), and the next "
                           "round's prompt is planned from what you say here. " if live else
-                          "This run has ended, so its best result stays as it is. If the run passed and you score it "
-                          "lower, the workflow that made it loses that win, so it is less likely to be chosen again. ") +
+                          "This run has ended. If you score its passing result below the pass mark (and nothing else "
+                          "in it passes), the run carries on from where it ended, planning its next round from what you "
+                          "say here. The workflow that made it also loses that win, so it is less likely to be chosen "
+                          "again. ") +
                          "The judge also reads your corrections before scoring later results, so it learns what you "
                          "count as a problem. They stay on this computer (judge_feedback.json).",
                  bg=PANEL, fg=FAINT, font=(FONT, 8), wraplength=460, justify="left").pack(anchor="w", padx=16, pady=(6, 0))
@@ -1280,6 +1284,8 @@ class App:
             if self.view == "create":
                 sel = self.selected; self._mark_best(); self.selected = sel
                 self.render()
+            if not live:
+                self._resume_after_correction(f, judge_score, score)
 
         def drop():
             comfy_feedback.remove(it["file"])
@@ -1648,6 +1654,26 @@ class App:
         cmd = [python_exe(), "-u", SCRIPT, "--settings", self.settings_path.get()]
         if check:
             return cmd + ["--check"]
+        if self.resume_dir:              # the same options the run was started with, carried on in its folder
+            argv = []
+            try:
+                with open(os.path.join(self.resume_dir, "results.json"), encoding="utf-8") as fh:
+                    argv = list(json.load(fh).get("argv") or [])
+            except Exception:
+                pass
+            if argv:
+                keep, skip = [], False
+                for x in argv:
+                    if skip:
+                        skip = False
+                        continue
+                    if x in ("--settings", "--resume", "--plan"):
+                        skip = True
+                        continue
+                    if x == "--build-only":
+                        continue
+                    keep.append(x)
+                return cmd + keep + ["--resume", self.resume_dir]
         video = self.media_seg.value == "Video"
         cmd += ["--prompt", self.prompt_text(), "--video" if video else "--image"]
         if self.style_var.get() != "auto": cmd += ["--style", self.style_var.get()]
@@ -1668,7 +1694,57 @@ class App:
             cmd += ["--start-image", self.start_image]
         if self.plan_file:
             cmd += ["--plan", self.plan_file]
+        if self.resume_dir:
+            cmd += ["--resume", self.resume_dir]
         return cmd
+
+    def resume_run(self, run_dir):
+        """Carry on with an ended run from the round after its last one (same request, picture and settings)."""
+        if self.proc and self.proc.poll() is None:
+            self.pending_resume = run_dir
+            self.set_stage("The run you corrected will carry on once this run ends")
+            return
+        try:
+            with open(os.path.join(run_dir, "results.json"), encoding="utf-8") as fh:
+                r = json.load(fh)
+        except Exception as e:
+            messagebox.showerror("Conjure", "Could not read that run's results: %s" % e)
+            return
+        if r.get("prompt"):
+            self.set_prompt(r["prompt"])
+        start = r.get("start_image")
+        self.set_start_image(start if start and os.path.isfile(start) else None)
+        if r.get("media") in ("image", "video"):
+            self.media_seg.choose("Video" if r["media"] == "video" else "Image")
+        self.resume_dir = run_dir
+        try:
+            self.start()
+        finally:
+            self.resume_dir = None
+
+    def _resume_after_correction(self, f, judge_score, score):
+        """You scored a finished run's passing result below the pass mark, and nothing else in it passes: the run
+        has not really passed, so it carries on from where it ended."""
+        thr = self._thr()
+        if not (isinstance(judge_score, (int, float)) and judge_score >= thr > score):
+            return
+        run_dir = os.path.dirname(os.path.abspath(f))
+        try:
+            with open(os.path.join(run_dir, "results.json"), encoding="utf-8") as fh:
+                r = json.load(fh)
+        except Exception:
+            return
+        mine = {os.path.normcase(os.path.abspath(e["file"])): e["your_score"] for e in comfy_feedback.load()
+                if e.get("file") and isinstance(e.get("your_score"), (int, float))}
+        def eff(c):
+            k = os.path.normcase(os.path.abspath(c.get("file") or ""))
+            return mine.get(k, c.get("score"))
+        if any(isinstance(eff(c), (int, float)) and eff(c) >= thr for c in r.get("candidates") or []):
+            return                           # another result of that run still passes
+        busy = self.proc and self.proc.poll() is None
+        self.log_line("[window] you scored the run's passing result %.1f (pass mark %.1f): %s\n" % (
+            score, thr, "it carries on once the current run ends" if busy else "carrying the run on from where it ended"))
+        self.resume_run(run_dir)
 
     def run_plan(self, path, plan):
         """Start the next run with the plan an earlier run proposed (same request and picture)."""
@@ -2115,6 +2191,9 @@ class App:
             self.root.bell()
         except tk.TclError:
             pass
+        if self.pending_resume:
+            run_dir, self.pending_resume = self.pending_resume, None
+            self.root.after(1500, lambda: self.resume_run(run_dir))
 
     # ---------------------------------------------------------------- library (earlier runs)
     def refresh_history(self):

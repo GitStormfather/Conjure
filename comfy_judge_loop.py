@@ -5284,6 +5284,36 @@ def start_run_log(path):
 
 
 # ----------------------------- main loop -------------------------------------
+def load_resume(run_dir):
+    """What an earlier run left in its folder, to carry it on: its request, results, workflows and history."""
+    path = os.path.join(run_dir, "results.json")
+    if not os.path.isfile(path):
+        sys.exit("No results.json in %s - that is not a run that can be resumed." % run_dir)
+    with open(path, encoding="utf-8") as fh:
+        r = json.load(fh)
+    cands = [c for c in r.get("candidates") or [] if isinstance(c, dict) and c.get("file")]
+    if not cands or not r.get("prompt"):
+        sys.exit("The run in %s has no results to carry on from." % run_dir)
+    graphs = {}
+    for name in {c.get("graph") for c in cands if c.get("graph")}:
+        try:
+            with open(os.path.join(run_dir, os.path.basename(name)), encoding="utf-8") as fh:
+                graphs[name] = json.load(fh)
+        except (OSError, ValueError):
+            pass
+    best_graph = None
+    try:                                  # runs from before each workflow was kept: the best one is still there
+        with open(os.path.join(run_dir, "best_workflow_api.json"), encoding="utf-8") as fh:
+            best_graph = json.load(fh)
+    except (OSError, ValueError):
+        pass
+    media = r.get("media") or ("video" if any(str(c["file"]).lower().endswith((".mp4", ".webm", ".mov", ".gif"))
+                                              for c in cands) else "image")
+    return {"prompt": r["prompt"], "start_image": r.get("start_image"), "media": media, "edit": r.get("edit"),
+            "candidates": cands, "graphs": graphs, "best_graph": best_graph, "history": r.get("history"),
+            "last_round": max(int(c.get("round") or 0) for c in cands)}
+
+
 def main():
     comfy_facts.ASK, comfy_facts.SEARCH = ask_schema, _facts_search      # what model files are, when nothing else tells
     ap = argparse.ArgumentParser(description="Conjure: plain words in, a judged picture or video out (ComfyUI + LM Studio, all local)")
@@ -5292,6 +5322,8 @@ def main():
     ap.add_argument("--workflow", help="use this API-format workflow file instead of building one (sets workflow_mode to file)")
     ap.add_argument("--build-only", action="store_true", help="build the workflow from --prompt, save it, and stop (no generation)")
     ap.add_argument("--plan", metavar="FILE", help="follow a next_plan.json that an earlier run proposed")
+    ap.add_argument("--resume", metavar="RUN_DIR", help="carry on with an earlier run in its own folder, from the round after "
+                    "the last one it made (for example after you scored its passing result below the pass score)")
     ap.add_argument("--style", help="override prompt_style")
     kind = ap.add_mutually_exclusive_group()
     kind.add_argument("--video", action="store_true", help="make a video (build mode), whatever the prompt says")
@@ -5345,12 +5377,23 @@ def main():
     if a.plan:
         with open(a.plan, encoding="utf-8") as fh:
             PLAN.update(json.load(fh))
+    resumed = None
+    if a.resume:                          # the request, picture and media of the run being carried on
+        resumed = load_resume(a.resume)
+        a.prompt = resumed["prompt"]
+        if resumed.get("start_image") and os.path.isfile(resumed["start_image"]):
+            a.start_image, a.edit_image = None, None
+            CFG["start_image"] = resumed["start_image"]
+        if resumed.get("media") in ("image", "video"):
+            CFG["media"] = resumed["media"]
     if a.workflow: CFG["workflow_file"] = a.workflow; CFG["workflow_mode"] = "file"
     if a.style: CFG["prompt_style"] = a.style
     if a.video: CFG["media"] = "video"
     if a.image: CFG["media"] = "image"
     if a.edit_image: CFG["start_image"] = a.edit_image
     if a.start_image: CFG["start_image"] = a.start_image
+    if resumed and resumed.get("edit") and CFG.get("start_image"):
+        CFG["media"] = "image"
     if CFG["start_image"]:
         CFG["start_image"] = os.path.abspath(str(CFG["start_image"]))
         if not os.path.isfile(CFG["start_image"]):
@@ -5382,7 +5425,7 @@ def main():
     media = requested_media(goal) if build_mode else ("video" if wf is not None and is_video_workflow(wf) else "image")
     run_dir = None
     if not a.check:
-        run_dir = os.path.join(CFG["run_root"], time.strftime("run_%Y%m%d_%H%M%S"))
+        run_dir = os.path.abspath(a.resume) if resumed else os.path.join(CFG["run_root"], time.strftime("run_%Y%m%d_%H%M%S"))
         RUN_START["when"] = time.strftime("%Y-%m-%d %H:%M")
         os.makedirs(run_dir, exist_ok=True)
         log_path = os.path.abspath(os.path.join(run_dir, "log.txt"))
@@ -5394,6 +5437,9 @@ def main():
         with open(os.path.join(CFG["run_root"], "latest_log.txt"), "w", encoding="utf-8") as f:
             f.write(log_path + "\n")
         print("Run started %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
+        if resumed:
+            print("Resuming the run in %s after round %d (%d result(s) so far)" % (
+                run_dir, resumed["last_round"], len(resumed["candidates"])))
         print("Log: %s" % log_path)
         print("Prompt: %s" % goal)
         if CFG["start_image"]:
@@ -5721,10 +5767,24 @@ def main():
         print("  built: %d nodes | models: %s" % (len(built["workflow"]), built["option"]))
         return True
 
+    graph_files = {}                      # id of a graph -> the file it is kept in (so a run can be resumed)
+
     def save_state():
+        for c in results:
+            g = graphs.get(c.get("file"))
+            if g is None:
+                continue
+            name = graph_files.get(id(g))
+            if not name:
+                name = graph_files[id(g)] = "graph_%02d_api.json" % (len(graph_files) + 1)
+            with open(os.path.join(run_dir, name), "w", encoding="utf-8") as f:   # rewritten: settings change in place
+                json.dump(g, f, indent=2, ensure_ascii=False)
+            c["graph"] = name
         with open(os.path.join(run_dir, "results.json"), "w", encoding="utf-8") as f:
-            json.dump({"prompt": goal, "start_image": CFG.get("start_image"), "best": best, "candidates": results},
-                      f, indent=2, ensure_ascii=False)
+            json.dump({"prompt": goal, "start_image": CFG.get("start_image"), "media": media,
+                       "edit": bool(editing()) if CFG.get("start_image") else False,
+                       "best": best, "candidates": results, "history": history[-40:],
+                       "argv": [x for x in sys.argv[1:]]}, f, indent=2, ensure_ascii=False, default=str)
         if best_wf:
             with open(os.path.join(run_dir, "best_workflow_api.json"), "w", encoding="utf-8") as f:
                 json.dump(best_wf, f, indent=2, ensure_ascii=False)
@@ -5741,8 +5801,48 @@ def main():
     time.sleep(3)
     baseline = check_start_vram()
     comfy_agent.VRAM_GB = round((total_vram_mb() or 0) / 1024) or None
+    first_round = 1
+    if resumed:
+        results[:] = resumed["candidates"]
+        for c in results:
+            g = resumed["graphs"].get(c.get("graph"))
+            if g is not None:
+                graphs[c["file"]] = g
+        fixed = user_corrections(results)
+        scored = [c for c in results if isinstance(c.get("score"), (int, float)) and c.get("file") in graphs] or \
+                 [c for c in results if isinstance(c.get("score"), (int, float))]
+        if not scored:
+            sys.exit("The run in %s has no scored results to carry on from." % run_dir)
+        best = max(scored, key=lambda c: c["score"])
+        best_wf = graphs.get(best["file"]) or resumed.get("best_graph")
+        if best_wf is None:
+            sys.exit("The run in %s has no saved workflow to carry on with." % run_dir)
+        graphs.setdefault(best["file"], best_wf)
+        history[:] = resumed.get("history") or [
+            {"round": c["round"], "prompt": c.get("prompt"), "negative": c.get("negative"), "best_score": c.get("score"),
+             "problems_seen": {k: c.get(k) for k in ("missing", "wrong") if c.get(k)}}
+            for c in sorted(scored, key=lambda c: (c["round"], -c["score"])) if c is max(
+                [x for x in scored if x["round"] == c["round"]], key=lambda x: x["score"])]
+        if fixed:
+            history.append({"round": resumed["last_round"], "user_corrections": [
+                {"result": "round %d output %d" % (c["round"], c["cand"]), "judge_score": c.get("judge_score"),
+                 "user_score": c["user_score"], "user_says": c["user_why"]} for c in fixed]})
+        first_round = resumed["last_round"] + 1
+        if first_round > CFG["max_rounds"]:               # it had used all its rounds: give it as many again
+            CFG["max_rounds"] = resumed["last_round"] + CFG["max_rounds"]
+        print("  best so far: round %d output %d, %.1f%s - %d more round(s), up to round %d" % (
+            best["round"], best["cand"], best["score"], " (your score)" if best.get("user_score") is not None else "",
+            CFG["max_rounds"] - first_round + 1, CFG["max_rounds"]))
+        active_prompt = best.get("prompt") or ""
+        wf = copy.deepcopy(best_wf)
+        stage_best, stage_wf, last_rnd_best = best, wf, best
     if wf is not None:
         adopt(wf)
+    if resumed:
+        if nn and best.get("negative") is not None:
+            active_negative = best["negative"]
+            wf[nn]["inputs"][field_of(wf, nn, "negative")] = active_negative
+        stage_wf = wf
 
     try:
         if a.build_only:
@@ -5762,7 +5862,44 @@ def main():
                     use_guide_required(wf, guide)
                 finally:
                     stop_lms(baseline)
-        for rnd in range(1, CFG["max_rounds"] + 1):
+        if resumed:                       # plan the first new round from the result you corrected
+            comfy_proc = start_comfy(gate)
+            info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
+            find_dirs(base)
+            if CFG["tune_loras"]:
+                catalog = lora_catalog(base, info)
+            comfy_proc = release_comfy(gate, comfy_proc, baseline)
+            start_lms()
+            plan = None
+            try:
+                verdicts = [{k: best.get(k) for k in ("score", "missing", "wrong", "artifacts", "audio_problems",
+                                                      "quality_score", "defects")}]
+                plan = plan_next(best, goal, wf, info, verdicts, history,
+                                 {"score": best["score"], "prompt": best["prompt"], "negative": best["negative"],
+                                  "seed": best["seed"]}, catalog)
+                if plan is not None:
+                    plan["_next"] = next_prompts(plan, best, goal, nn)
+            finally:
+                stop_lms(baseline)
+            if plan is None:
+                print("  no usable plan - carrying on with the best setup and new seeds")
+                made = {"note": "resumed after the user's correction; best setup rerun with new seeds"}
+            else:
+                print("  judge's diagnosis: %s" % plan.get("diagnosis"))
+                active_prompt, planned_negative = plan["_next"]
+                if nn:
+                    active_negative = planned_negative
+                applied = []
+                if CFG["tune_settings"]:
+                    applied = apply_changes(wf, plan.get("changes"), info)
+                if CFG["tune_loras"]:
+                    applied += apply_lora_changes(wf, plan.get("lora_changes"), catalog, goal, pinned)
+                for a_ in applied:
+                    print("  change %s" % a_)
+                made = {"diagnosis_before": plan.get("diagnosis"), "changes_made": applied,
+                        "note": "resumed after the user's correction"}
+                kept_seed = best["seed"] if plan.get("seed_action") == "keep" and applied else None
+        for rnd in range(first_round, CFG["max_rounds"] + 1):
             if wf is None:
                 repairs = 0
                 if not build_phase(baseline, notes=" ".join(x for x in (stuck_relation, new_model_note) if x)):
