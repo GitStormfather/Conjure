@@ -3737,6 +3737,28 @@ def is_online_pack(c):
     return r.get("online_service") is True
 
 
+def comfy_python():
+    """The Python ComfyUI runs with (where a node pack's packages go), or None when it cannot be told."""
+    try:
+        with open(SERVER_CMD_FILE, encoding="utf-8") as fh:
+            p = json.load(fh).get("python")
+        if p and os.path.isfile(p):
+            return p
+    except (OSError, ValueError):
+        pass
+    launch = CFG.get("comfyui_launch")
+    parts = launch if isinstance(launch, list) else [str(launch or "").strip('"')]
+    for x in parts:
+        if str(x).lower().endswith(("python.exe", "python")) and os.path.isfile(str(x)):
+            return str(x)
+    for x in parts:                                   # ComfyUI Portable: its own Python sits next to the ComfyUI folder
+        if str(x).lower().endswith("main.py"):
+            p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(str(x)))), "python_embeded", "python.exe")
+            if os.path.isfile(p):
+                return p
+    return None
+
+
 def ask_user_node(run_dir, pack):
     """Offer one node pack in the window (or console); wait up to suggest_wait_s. Returns "install", "deny" or "timeout"."""
     req, resp = os.path.join(run_dir, "download_request.json"), os.path.join(run_dir, "download_response.json")
@@ -3744,15 +3766,19 @@ def ask_user_node(run_dir, pack):
         os.remove(resp)
     spec = dict({k: pack[k] for k in ("id", "name", "version", "about", "nodes", "downloads", "stars", "page",
                                       "repository", "requirements", "why")}, node_pack=True, suggestion=True)
+    try:
+        spec["size"] = comfy_nodes.pack_size(pack, comfy_python())["text"]
+    except Exception as e:
+        spec["size"] = "not known (%s)" % e
     with open(req, "w", encoding="utf-8") as fh:
         json.dump(spec, fh, indent=2, ensure_ascii=False)
     if CFG["notify"]:
         comfy_notify.engine_notify("Conjure: a node pack that may help", "%s - see the console to install it or skip it."
                                    % pack["name"])
-    print("\n  A NODE PACK THAT MAY HELP: %s (version %s, %d downloads)\n    why: %s\n    page: %s\n    code: %s\n"
+    print("\n  A NODE PACK THAT MAY HELP: %s (version %s, %d downloads)\n    why: %s\n    size: %s\n    page: %s\n    code: %s\n"
           "  Installing adds code that runs inside ComfyUI. WAITING up to %d min for an answer (Install in the window, "
           "or write {\"decision\": \"install\"} to download_response.json)" % (
-              pack["name"], pack["version"], pack["downloads"], pack["why"], pack["page"], pack["repository"],
+              pack["name"], pack["version"], pack["downloads"], pack["why"], spec["size"], pack["page"], pack["repository"],
               CFG["suggest_wait_s"] // 60))
     answer, t0 = "timeout", time.time()
     while time.time() - t0 < CFG["suggest_wait_s"]:

@@ -324,19 +324,19 @@ class NodePackCard(tk.Frame):
         top.pack(fill="x", padx=14, pady=(10, 2))
         tk.Label(top, text="A custom node pack that may help (scores are stuck below the pass score)", bg=CARD, fg=WARN,
                  font=(FONT, 11, "bold")).pack(side="left")
-        tk.Label(self, text="%s  (version %s)" % (req.get("name") or req.get("id"), req.get("version") or "?"), bg=CARD,
-                 fg=TEXT, font=(FONT, 10, "bold"), anchor="w").pack(fill="x", padx=14)
+        copyable_text(self, "%s  (version %s)" % (req.get("name") or req.get("id"), req.get("version") or "?"), TEXT,
+                      (FONT, 10, "bold"), CARD).pack(fill="x", padx=14)
         info = []
         if req.get("why"): info.append("Why: " + req["why"])
         if req.get("about"): info.append("What it is: " + req["about"])
+        info.append("Size: " + (req.get("size") or "not known"))
         if req.get("nodes"): info.append("Adds nodes such as: " + ", ".join(req["nodes"][:8]))
         info.append("Downloads: %s   GitHub stars: %s   Its newest version passed the Comfy Registry's review."
                     % (req.get("downloads", "?"), req.get("stars", "?")))
         if req.get("requirements"): info.append("Python packages it installs: " + ", ".join(req["requirements"][:10]))
         info.append("Installing it adds code that runs inside ComfyUI, and ComfyUI restarts to load it. If it fails to "
                     "load, the run switches it off again. The run carries on without it if you skip it.")
-        tk.Label(self, text="\n".join(info), bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
-                 wraplength=900).pack(fill="x", padx=14, pady=(2, 6))
+        copyable_text(self, "\n".join(info), MUTED, (FONT, 9), CARD).pack(fill="x", padx=14, pady=(2, 6))
         btns = tk.Frame(self, bg=CARD)
         btns.pack(fill="x", padx=12, pady=(0, 10))
         Pill(btns, "Install", command=lambda: self._answer({"decision": "install"}), selected=True, bg=CARD).pack(side="left", padx=2)

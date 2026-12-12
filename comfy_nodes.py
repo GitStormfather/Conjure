@@ -78,6 +78,106 @@ def _platform_ok(meta, gpu_vendor="nvidia"):
     return not accs or not want or any(want in a or a in ("cpu", "any") for a in accs)
 
 
+def _size(url, timeout=20):
+    """Bytes of a file on the web (from its first byte's Content-Range), or 0."""
+    try:
+        req = urllib.request.Request(url, headers=dict(UA, Range="bytes=0-0"))
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            total = (r.headers.get("Content-Range") or "").rpartition("/")[2]
+            return int(total) if total.isdigit() else int(r.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
+
+def _requirement_args(reqs):
+    """The plain package requirements of a pack (what pip would be asked for), without comments or options."""
+    out = []
+    for line in reqs or []:
+        line = str(line).split("#")[0].strip()
+        if line and not line.startswith(("-", "git+", "http")) and re.match(r"[A-Za-z0-9_.\-]+", line):
+            out.append(line)
+    return out
+
+
+def pip_would_install(python, reqs, timeout=240):
+    """What pip in ComfyUI's own Python would download for these requirements: [(name, version, bytes)], [] when it
+    already has everything, None when it cannot tell. A dry run: nothing is installed, and only ready-built packages
+    are considered (building one from source would run its code just to read its metadata)."""
+    args = _requirement_args(reqs)
+    if not args:
+        return []
+    if not (python and os.path.isfile(python)):
+        return None
+    import subprocess, tempfile
+    fd, report = tempfile.mkstemp(suffix=".json", prefix="conjure_pip_")
+    os.close(fd)
+    try:
+        r = subprocess.run([python, "-m", "pip", "install", "--dry-run", "--quiet", "--only-binary", ":all:",
+                            "--disable-pip-version-check", "--report", report] + args, capture_output=True, text=True,
+                           timeout=timeout, creationflags=0x08000000 if os.name == "nt" else 0)
+        if r.returncode != 0:
+            return None
+        with open(report, encoding="utf-8") as fh:
+            items = json.load(fh).get("install") or []
+    except Exception:
+        return None
+    finally:
+        try: os.remove(report)
+        except OSError: pass
+    out = []
+    for it in items:
+        meta, url = it.get("metadata") or {}, (it.get("download_info") or {}).get("url") or ""
+        out.append((meta.get("name") or "?", meta.get("version") or "", _size(url) if url.startswith("https://") else 0))
+    return out
+
+
+def pack_size(pack, python=None):
+    """How much disk a node pack takes: {"download_mb", "unpacked_mb" (None if not measured), "packages":
+    [(name, version, MB)] it would add to ComfyUI's Python (None if that could not be worked out), "text"}."""
+    mb = lambda b: b / 1048576.0
+    def human(b):
+        return ("%d KB" % max(1, round(b / 1024.0))) if b < 1048576 else ("%.1f MB" % mb(b)) if b < 1024 ** 3 else \
+            ("%.1f GB" % (b / 1024.0 ** 3))
+    url, zip_b, unpacked = "", 0, None
+    try:
+        for v in _get("%s/nodes/%s/versions" % (REGISTRY, urllib.parse.quote(pack["id"]))):
+            if v.get("version") == pack.get("version"):
+                url = v.get("downloadUrl") or ""
+                break
+    except Exception:
+        pass
+    if url:
+        zip_b = _size(url)
+        if 0 < zip_b <= 60 * 1048576:            # small enough to read: the exact size once unpacked
+            try:
+                import io, zipfile
+                with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
+                    unpacked = sum(i.file_size for i in zipfile.ZipFile(io.BytesIO(r.read())).infolist())
+            except Exception:
+                unpacked = None
+    pk = pip_would_install(python, pack.get("requirements"))
+    parts = []
+    if zip_b:
+        parts.append("the pack: %s to download%s" % (human(zip_b), (", %s once unpacked" % human(unpacked))
+                                                     if unpacked else ""))
+    else:
+        parts.append("the pack: size not known")
+    if pk is None:
+        listed = _requirement_args(pack.get("requirements"))
+        parts.append("Python packages: %s" % (("it lists %s; their size could not be worked out" % ", ".join(listed[:8]))
+                                               if listed else "none listed"))
+    elif not pk:
+        parts.append("Python packages: none to add (ComfyUI already has what it needs)")
+    else:
+        total = sum(b for _, _, b in pk)
+        parts.append("Python packages it adds to ComfyUI: %s - %s to download, more once installed" % (
+            ", ".join("%s %s" % (n, v) for n, v, _ in pk[:8]) + (" and %d more" % (len(pk) - 8) if len(pk) > 8 else ""),
+            human(total)))
+    return {"download_mb": round(mb(zip_b), 1), "unpacked_mb": round(mb(unpacked), 1) if unpacked else None,
+            "packages": [(n, v, round(mb(b), 1)) for n, v, b in pk] if pk is not None else None,
+            "text": "; ".join(parts)}
+
+
 def node_classes(pack_id, version):
     """The node types a pack version adds, as the registry lists them ([] when it has not listed them)."""
     try:
