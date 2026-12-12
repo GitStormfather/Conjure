@@ -2367,6 +2367,45 @@ def zoom_on(path, media, d):
     return base64.b64encode(buf.getvalue()).decode()
 
 
+ASKED_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["asked_for"], "properties": {
+    "asked_for": {"type": "array", "maxItems": 12, "items": {"type": "object", "additionalProperties": False,
+                  "required": ["item", "request_words"], "properties": {
+                      "item": {"type": "integer"}, "request_words": {"type": "string", "maxLength": 160}}}}}}
+
+
+def drop_asked_for(defects, goal):
+    """The flaw inspector is not told the request (so that it judges only how well the picture is made), and so it
+    calls an unusual thing the request asks for a flaw - heads that are logos 'lack facial features', a requested plain
+    background is 'an empty setting', a requested style 'looks unfinished'. Those flaws are dropped here: read by the
+    loaded LM Studio model against the request's own words. A flaw in HOW that thing is made still counts.
+    Returns (kept defects, [(dropped what, the request's words)])."""
+    if not defects or not goal:
+        return defects, []
+    r = ask_schema(("REQUEST: %s\nA QUALITY INSPECTOR WHO WAS NOT SHOWN THE REQUEST CALLED THESE FLAWS (numbered):\n%s\n\n"
+                    "Which of them only describe something the REQUEST'S OWN WORDS ask for - an unusual subject, a part "
+                    "that is replaced or missing on purpose, a style, a plain or empty setting the request asks for - "
+                    "so that it is what was wanted, not a flaw? Give each with the request's words that ask for it. A "
+                    "flaw in how that thing is made still counts and is NOT listed: smeared, melted, merged with another "
+                    "part, detached or floating where it should be attached, duplicated, the wrong number of it. A flaw "
+                    "about anything the request does not mention is NOT listed. JSON {\"asked_for\": [{\"item\": n, "
+                    "\"request_words\": ...}]}, [] if none.")
+                   % (goal, "\n".join("%d. %s (%s)" % (n, d["what"], d.get("where") or "") for n, d in enumerate(defects))),
+                   ASKED_SCHEMA, temperature=0)
+    gone = {}
+    for a in (r or {}).get("asked_for") or []:
+        n = a.get("item") if isinstance(a, dict) else None
+        words = str(a.get("request_words") or "").strip() if isinstance(a, dict) else ""
+        # the words must really be in the request: an answer that only restates the flaw is not a reason
+        if isinstance(n, int) and 0 <= n < len(defects) and words and _content_words(words) & _content_words(goal):
+            gone[n] = words
+    return [d for n, d in enumerate(defects) if n not in gone], [(defects[n]["what"], w) for n, w in sorted(gone.items())]
+
+
+def _content_words(text):
+    return {w for w in re.findall(r"[a-z]{3,}", str(text).lower())} - {"the", "and", "with", "for", "that", "this", "are",
+                                                                         "its", "their", "his", "her", "each", "other"}
+
+
 def drop_unseen(media, defects, path=None):
     """A claim that costs points (major or moderate) only counts if a close-up of that spot, cut from the full-size
     picture (for a video: from the frame it was seen in), still looks wrong. Asked without repeating the claim (a leading
@@ -2451,6 +2490,12 @@ def inspect_quality(media, goal, path=None):
                 answers["body_incomplete"] = False
             defects = apply_quality_checks(defects, answers)
             defects = merge_repeats(defects)
+            try:
+                defects, asked = drop_asked_for(defects, goal)
+            except Exception:
+                asked = []
+            for what, words in asked:
+                print("    not a flaw - the request asks for it (%s): %s" % (words[:80], what[:120]))
             defects = drop_unseen(media, defects, path)
             # a claim only counts if a second look at that spot confirms it; the rest stays listed as minor
             if CFG["verify_defects"]:
