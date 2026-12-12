@@ -59,6 +59,7 @@ CFG = {
     "hf_bases": {},             # extra {"Civitai base model name": ["owner/repo", ...]} for the Hugging Face search
     "suggest_models": True,     # scores stuck below the pass score: look on Civitai (and Hugging Face) for a LoRA or checkpoint made for what keeps failing and offer it (sends only a few search words and the base model name)
     "suggest_after":  2,        # rounds in a row without a better score before models are suggested
+    "family_try_rounds": 2,     # rounds an installed model of another family gets to beat the best result so far
     "suggest_wait_s": 900,      # how long a run waits for your answer to a suggested model before carrying on without it
     "next_plan":      True,     # a run that ends below the pass score proposes a new plan you can start with one click
     "repair_tries":   3,        # times a graph that ComfyUI refuses to run is sent back to the builder to fix
@@ -3769,20 +3770,11 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
         if chosen:
             print("  other model families that may do better: %s" % "; ".join("%s (%s)" % c for c in chosen))
         current = set(comfy_agent.main_models(wf))
-        book, task = comfy_recipes.load(), comfy_recipes.task_of(wf)
-        secs = comfy_recipes.timings(task, book)
-
-        def record_here(f):
-            """How an installed model has done this kind of job on this computer: its learned recipes and speed."""
-            recs = [comfy_recipes.describe(r) for r in book.get("recipes", {}).values()
-                    if r.get("model") == f and r.get("task") == task]
-            return (" Here before: " + "; ".join(recs)[:220] + "." if recs else " Not used for this kind of job here yet.") + \
-                (" It takes about %d s per output here." % secs[f] if secs.get(f) else "")
         for name, why_fam in chosen:
             # one you already have comes first: nothing to download
             for f in base_files(info):
                 path = comfy_profile.find_file(f, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
-                if f in current or f in skip or not path or comfy_civitai.known_base_model(path) != name:
+                if f in current or "installed:" + f in skip or not path or comfy_civitai.known_base_model(path) != name:
                     continue
                 seen.add("installed:" + f)
                 cands.append({"name": os.path.basename(f), "kind": "Checkpoint" if "checkpoints" in path.replace("\\", "/").lower().split("/") else "DiffusionModel",
@@ -3791,7 +3783,7 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
                               "other_family": name, "family_why": why_fam,
                               "about": "ALREADY INSTALLED (no download). " + "; ".join(
                                   "%s: %s" % (k, v) for k, v in (_styles().get(os.path.basename(f)) or {}).items()
-                                  if k in ("style", "makes", "about") and v)[:200] + record_here(f)})
+                                  if k in ("style", "makes", "about") and v)[:300]})
             found = []
             if CFG["search_hf"]:
                 found += comfy_hf.search_models(name, "", list(info or {}), CFG.get("hf_bases"), 6,
@@ -3830,9 +3822,9 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
     p = ask_schema("Request: %s\nWhat keeps failing: %s\nThese models were found. Those for the model in use (LoRAs, "
                    "better versions) help only if clearly MADE FOR what fails (judge by name, tags and description; a "
                    "character, a costume or an unrelated style does not help). Those of ANOTHER MODEL FAMILY replace the "
-                   "model in use: pick one only if that family is clearly better at what fails, preferring one marked "
-                   "ALREADY INSTALLED (among those, the one whose results here were best), then well-known, "
-                   "much-downloaded general models. Every pick's own style (anime, "
+                   "model in use: pick one only if that family is clearly better at what fails, preferring ones marked "
+                   "ALREADY INSTALLED (each is tried in turn, best suited first), then well-known, much-downloaded "
+                   "general models. Every pick's own style (anime, "
                    "cartoon, photo-realistic, painterly...) must suit the request: a model made for a style the request "
                    "does not ask for is no help, and when the request names no style, a general model is better than "
                    "one made for a single style. Judge each by its own description, not by its family. Give up to %d "
@@ -5512,6 +5504,24 @@ def main():
     speed_tries = 0                                       # times this run asked the builder to make a slow workflow faster
     suggested = []                                        # models this run already offered (Civitai pages)
     offered = []                                          # suggestion searches done this run (one per run)
+    family_trial = None          # installed models of another family being tried in turn: {"queue", "from", "score", "back"}
+
+    def try_installed(pick, rnd):
+        """Build a workflow for an installed model of another family; the trial check after each round keeps it only
+        if it beats the best result from before the switch."""
+        nonlocal wf, stage_best, stage_wf, since_improve, kept_seed, new_model_note, made
+        note = "trying your installed %s (%s family) - building a new workflow for it" % (pick["file"], pick["other_family"])
+        print("  " + note + ("\n    why: %s" % pick["why"] if pick.get("why") else ""))
+        cur = comfy_recipes.main_model(wf) if wf else None
+        if cur and cur not in tried:
+            tried.append(cur)
+        new_model_note = ("Build the workflow around the installed base model %s (the %s family): it should do better at "
+                          "what keeps failing. Use the loader, text encoder and VAE that belong to it." % (
+                              pick["file"], pick["other_family"]))
+        stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
+        wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
+        made = {"note": note}
+        history.append({"round": rnd, "note": note})
     made = {}                                             # what led to the round being run
     kept_seed = None                      # set when the judge wants to reuse a seed
     trial = None                          # a graph change on test: {"wf" (the graph before), "best", "seed", "what"}
@@ -6315,6 +6325,36 @@ def main():
                     wf = old_wf                                 # no fair test possible: keep it
                     adopt(wf)
                 start_lms()          # the build step unloaded the judge model; the planning step below needs it
+            if family_trial and wf is not None and rnd >= family_trial["from"]:
+                ft = family_trial
+                if done or (stage_best and stage_best["score"] > ft["score"]):
+                    print("  %s beat the best result from before it (%.1f, was %.1f) - keeping it" % (
+                        ft["model"], stage_best["score"] if stage_best else best["score"], ft["score"]))
+                    family_trial = None
+                elif rnd - ft["from"] + 1 >= CFG["family_try_rounds"] and rnd < CFG["max_rounds"]:
+                    if ft["model"] not in tried:
+                        tried.append(ft["model"])
+                    if ft["queue"]:
+                        nxt = ft["queue"].pop(0)
+                        print("  %s did not beat %.1f in %d round(s) - trying the next one" % (
+                            ft["model"], ft["score"], rnd - ft["from"] + 1))
+                        history.append({"round": rnd, "note": "%s did not beat %.1f" % (ft["model"], ft["score"])})
+                        ft.update(model=nxt["file"], **{"from": rnd + 1})
+                        try_installed(nxt, rnd)
+                        continue
+                    wf, stage_best, stage_wf, since_improve = ft["back"]
+                    stage_wf = stage_wf if stage_wf is not None else copy.deepcopy(wf)
+                    adopt(wf)
+                    if stage_best:
+                        active_prompt, active_negative = stage_best["prompt"], stage_best["negative"]
+                    new_model_note, kept_seed, family_trial = "", None, None
+                    note = ("none of your installed models of that family beat %.1f - going back to the workflow that "
+                            "made it" % ft["score"])
+                    print("  " + note)
+                    history.append({"round": rnd, "note": note})
+                    made = {"note": note}
+                    offered.clear()                   # a download may be suggested later instead
+                    continue
             if (not done and build_mode and CFG["suggest_models"] and rnd < CFG["max_rounds"] and rnd >= CFG["suggest_after"]
                     and since_improve >= 1 and not offered):
                 # several rounds below the pass score and the last one did not improve: maybe the model cannot draw it
@@ -6330,20 +6370,15 @@ def main():
                 for pick in picks[:1]:
                     suggested.append(pick["url"])
                     if pick.get("installed"):
-                        # a model of the suggested family is already here: build a workflow for it, nothing to download
-                        note = "switching to your installed %s (%s family) - building a new workflow for it" % (
-                            pick["file"], pick["other_family"])
-                        print("  " + note + ("\n    why: %s" % pick["why"] if pick.get("why") else ""))
-                        if comfy_recipes.main_model(wf) and comfy_recipes.main_model(wf) not in tried:
-                            tried.append(comfy_recipes.main_model(wf))
-                        new_model_note = ("Build the workflow around the installed base model %s (the %s family): it "
-                                          "should do better at what keeps failing. Use the loader, text encoder and VAE "
-                                          "that belong to it." % (pick["file"], pick["other_family"]))
-                        fallback = (wf, stage_best, stage_wf, since_improve)
-                        stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
-                        wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
-                        made = {"note": note}
-                        history.append({"round": rnd, "note": note})
+                        # models of the suggested family are already here: try them in turn, nothing to download
+                        family_trial = {"queue": [p for p in picks[1:] if p.get("installed")], "from": rnd + 1,
+                                        "score": best["score"], "model": pick["file"],
+                                        "back": (copy.deepcopy(best_wf), best, copy.deepcopy(best_wf), 0)
+                                        if best_wf is not None else
+                                        (copy.deepcopy(stage_wf if stage_wf is not None else wf), stage_best,
+                                         copy.deepcopy(stage_wf) if stage_wf is not None else None, since_improve)}
+                        suggested.extend(p["url"] for p in family_trial["queue"])
+                        try_installed(pick, rnd)
                         offered.append({"used": True})
                         break
                     folders = [suggest_folder(pick["kind"])]

@@ -203,9 +203,12 @@ from your next run.
 - **Looks beyond the model you use.** When scores stay stuck, it also asks which *other* model families are likely to
   do better at what keeps failing (for example one that follows exact poses or text better), and offers the best
   version of such a model that fits your computer. The families come from what is most downloaded on Civitai at the
-  time (read once a day), so new models are considered as they appear; families built on the same architecture as
-  yours are skipped, as they share its limits. If you download it, a new workflow is built around it, and its own
-  text encoder and VAE are asked for if you do not have them (`"search_other_models": False` turns this off).
+  time (read once a day), so new models are considered as they appear. A model's style has to suit your request (an
+  anime model is not offered for a request that does not ask for anime). Models of that family you already have come
+  first: each gets a couple of rounds (`"family_try_rounds"`) to beat the best result so far; if none does, the run
+  goes back to the workflow that made that result, and a download may be offered later. If you download one, a new
+  workflow is built around it, and its own text encoder and VAE are asked for if you do not have them
+  (`"search_other_models": False` turns this off).
 - **Redraws the part that is wrong.** When one area of the picture keeps failing (a hand, a face, an object), the
   builder may add a stage that finds that area and redraws it, using whatever installed nodes can find an area
   (detectors, text-prompted segmenters) and redraw one (detailers) - found from what the nodes take and give, so any
