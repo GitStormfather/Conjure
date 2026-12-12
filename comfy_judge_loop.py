@@ -1103,6 +1103,38 @@ def max_context(model):
     return None
 
 
+GPU_SPARE_MB = 700                   # kept free beyond LM Studio's estimate (its estimate is not exact)
+
+
+def estimate_gpu_mb(model, context):
+    """LM Studio's own estimate of the graphics memory a model takes, fully on the GPU, at this context (MB), or None."""
+    ok, out = run_lms(["load", model or CFG["judge_model"], "--estimate-only", "--gpu", "max", "--context-length",
+                       str(int(context))], timeout=60)
+    m = re.search(r"Estimated GPU Memory:\s*([\d.]+)\s*(GiB|MiB|GB|MB)", out or "")
+    if not (ok and m):
+        return None
+    return float(m.group(1)) * (1024 if m.group(2) in ("GiB", "GB") else 1)
+
+
+def fit_context(model, want, least, loaded_mb=None):
+    """The largest context from want down to least (in steps of 4096) that LM Studio estimates fits in the graphics
+    memory free once the loaded model is unloaded (loaded_mb: what that model takes now), keeping GPU_SPARE_MB spare.
+    least when even that does not fit; want when the memory cannot be read."""
+    free = free_vram_mb()
+    if free is None:
+        return want
+    room = free + (loaded_mb or 0) - GPU_SPARE_MB
+    ctx = want
+    while ctx >= least:
+        need = estimate_gpu_mb(model, ctx)
+        if need is None:
+            return want if ctx == want else ctx  # no estimate: nothing to check against
+        if need <= room:
+            return ctx
+        ctx -= 4096
+    return least
+
+
 def grow_context(err, data):
     """A request was longer than the context the model was loaded with: reload it with enough room (the prompt, room
     for the answer, and a quarter more for the run's history to grow) and remember that for this model. True when
@@ -1117,8 +1149,23 @@ def grow_context(err, data):
     top = max_context(model)
     if top:
         want = min(want, top)
-    if want <= int(LMS_LOADED.get("context") or 0) or want < prompt + 256:
-        return False                                  # already that big, or the model cannot take it at all
+    least = int(math.ceil((prompt + min(answer, 1024)) / 1024.0) * 1024)  # the request and a short answer
+    if want < least:
+        return False                                  # the model cannot take it at all
+    # never more than fits in graphics memory: a context that spills out of it makes every call far slower
+    loaded = LMS_LOADED.get("mb") or estimate_gpu_mb(model, LMS_LOADED.get("context") or 8192)
+    fits = fit_context(model, want, least, loaded)
+    if fits < want:
+        need = estimate_gpu_mb(model, fits)
+        free = free_vram_mb()
+        if need is not None and free is not None and need > free + (loaded or 0) - GPU_SPARE_MB:
+            print("  the request (%d tokens) is longer than the model's room for it, and a context long enough for it "
+                  "does not fit in the graphics memory (%.0f MB needed, about %.0f MB free, of which %d MB is kept "
+                  "spare) - not reloading" % (prompt, need, free + (loaded or 0), GPU_SPARE_MB))
+            return False
+        want = fits
+    if want <= int(LMS_LOADED.get("context") or 0):
+        return False                                  # already that big
     print("  the request (%d tokens) was longer than the model's room for it - loading it again with %d tokens "
           "(kept for this model from now on)" % (prompt, want))
     try:
@@ -2048,9 +2095,10 @@ def lms_vision_models():
     return res
 
 def start_lms(model=None, context=None):
-    learned = needed_context(model)                   # this model needed a longer context before: give it that
-    if learned and learned > int(context or 0):
-        context = learned
+    learned = needed_context(model)                   # this model needed a longer context before: give it that,
+    if learned and learned > int(context or 0):       # as far as the graphics memory free now allows
+        least = int(context or 8192)
+        context = fit_context(model, learned, least, LMS_LOADED.get("mb")) if learned > least else learned
     LMS_LOADED.clear()
     LMS_LOADED.update(model=model, context=context)
     run_lms(["unload", "--all"])
