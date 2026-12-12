@@ -153,6 +153,17 @@ def _plain(html, n):
     return s if len(s) <= n else s[:n - 3].rsplit(" ", 1)[0] + "..."
 
 
+def _text(html, n=20000):
+    """A Civitai description as plain text that keeps its paragraphs and list items (its pictures are left out)."""
+    import html as _html
+    s = re.sub(r"(?i)<br\s*/?>|</(p|div|h\d|li|ul|ol|blockquote|pre)>", "\n", str(html or ""))
+    s = re.sub(r"(?i)<li[^>]*>", "\u2022 ", s)
+    s = _html.unescape(re.sub(r"<[^>]+>", "", s))
+    lines = [" ".join(l.split()) for l in s.replace("\r", "").split("\n")]
+    s = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return s if len(s) <= n else s[:n].rsplit(" ", 1)[0] + "..."
+
+
 def lora_info(path, log=print, refresh=False):
     """What a LoRA file was made for, from its Civitai page: {"name", "base_model", "trigger_words", "tags", "about",
     "page"} or None when Civitai does not know the file. Only the file's fingerprint and its Civitai model number
@@ -242,7 +253,7 @@ def popular_families(log=print, max_age_h=24):
 def search(query, kind="LORA", base_model="", limit=8, log=print):
     """Models on Civitai matching a few words, for one base model ("Pony", "Qwen 2.1"...): [{"name", "kind",
     "base_model", "file", "size_mb", "url" (its page), "download" (direct file link), "downloads", "tags", "about",
-    "trigger_words"}], most downloaded first. Sends only the search words, the kind and the base model name."""
+    "description" (its full description as text), "trigger_words"}], most downloaded first. Sends only the search words, the kind and the base model name."""
     names = family(base_model)
     # Civitai's own flag for searching every content rating: without it, its higher ratings are left out
     params = [("query", query), ("types", kind), ("sort", "Most Downloaded"), ("limit", limit), ("nsfw", "true")] + \
@@ -269,6 +280,10 @@ def search(query, kind="LORA", base_model="", limit=8, log=print):
                     "downloads": (m.get("stats") or {}).get("downloadCount") or 0,
                     "tags": [t if isinstance(t, str) else t.get("name", "") for t in (m.get("tags") or [])][:8],
                     "about": _plain(m.get("description"), 300),
+                    "description": "\n\n".join(x for x in (
+                        _text(m.get("description")),
+                        ("About this version (%s):\n%s" % (v.get("name") or "", _text(v.get("description"))))
+                        if _text(v.get("description")) else "") if x),
                     "trigger_words": [w for w in (v.get("trainedWords") or []) if w][:6],
                     "sha256": ((f.get("hashes") or {}).get("SHA256") or "").lower() or None})
     return out

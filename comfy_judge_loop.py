@@ -3846,6 +3846,8 @@ def ask_user_model(run_dir, pick, folder, note=""):
     spec = {"suggestion": True, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
             "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"], "sha256": pick.get("sha256"),
             "about": suggestion_about(pick)[:300],
+            "title": pick.get("name") or "", "description": str(pick.get("description") or ""), "description_from": "Civitai" if "civitai.com" in
+            str(pick.get("url") or "") else "the model's page",
             "why": "%s%s - %s%s" % (note, pick["name"], pick.get("why") or "made for what keeps failing",
                                   (" (a different model family: the run builds a new workflow for it, and asks for its own "
                                    "text encoder and VAE if they are not installed, each checked to fit this computer)")

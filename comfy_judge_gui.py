@@ -353,6 +353,51 @@ class NodePackCard(tk.Frame):
         self.destroy()
 
 
+class DescriptionWindow(tk.Toplevel):
+    """A model's full description (from its Civitai page) in a window of its own: scroll, select and copy it."""
+
+    def __init__(self, root, title, text, page=""):
+        super().__init__(root, bg=BG)
+        self.title("About " + title)
+        self.transient(root)
+        w, h = min(760, int(root.winfo_screenwidth() * 0.6)), min(640, int(root.winfo_screenheight() * 0.7))
+        self.geometry("%dx%d+%d+%d" % (w, h, root.winfo_rootx() + max(0, (root.winfo_width() - w) // 2),
+                                       root.winfo_rooty() + max(0, (root.winfo_height() - h) // 3)))
+        tk.Label(self, text=title, bg=BG, fg=TEXT, font=(FONT, 11, "bold"), anchor="w", wraplength=w - 40,
+                 justify="left").pack(fill="x", padx=16, pady=(14, 2))
+        tk.Label(self, text="The model page's own description (its pictures are on the page).", bg=BG, fg=FAINT,
+                 font=(FONT, 9), anchor="w").pack(fill="x", padx=16)
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
+        Pill(btns, "Close", command=self.destroy, selected=True, bg=BG).pack(side="right", padx=4)
+        url = (re.search(r"https?://\S+", page or "") or [None])[0]
+        if url:
+            Pill(btns, "Open the page", command=lambda: webbrowser.open(url.rstrip(").,;")), bg=BG).pack(side="right", padx=4)
+        box = tk.Frame(self, bg=CARD)
+        box.pack(fill="both", expand=True, padx=16, pady=(8, 0))
+        sb = ttk.Scrollbar(box, orient="vertical")
+        t = tk.Text(box, bg=CARD, fg=TEXT, font=(FONT, 10), relief="flat", highlightthickness=0, wrap="word", padx=12,
+                    pady=10, selectbackground="#3a3a44", inactiveselectbackground="#3a3a44", yscrollcommand=sb.set)
+        sb.configure(command=t.yview)
+        sb.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True)
+        t.insert("1.0", text)
+        t.configure(state="disabled")             # read-only, but it can still be selected and copied
+        t.bind("<Control-c>", lambda e: (t.event_generate("<<Copy>>"), "break")[1])
+        menu = tk.Menu(t, tearoff=0)
+        menu.add_command(label="Copy", command=lambda: t.event_generate("<<Copy>>"))
+        menu.add_command(label="Select all", command=lambda: (t.tag_add("sel", "1.0", "end-1c"), t.focus_set()))
+        t.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+        t.bind("<Button-1>", lambda e: t.focus_set(), add="+")
+        self.bind("<Escape>", lambda e: self.destroy())
+        try:
+            self.wait_visibility()
+            self.grab_set()                       # a modal: the main window waits until it is closed
+        except tk.TclError:
+            pass
+        self.focus_set()
+
+
 class DownloadCard(tk.Frame):
     """Shown in the window when the builder needs a model that is not installed."""
 
@@ -374,7 +419,15 @@ class DownloadCard(tk.Frame):
             fill="x", padx=14)
         info = []
         mb = req.get("size_mb") or 0
-        info.append("What it is: " + (req.get("about") or "not known"))
+        what = tk.Frame(self, bg=CARD)
+        what.pack(fill="x", padx=14, pady=(2, 0))
+        copyable_text(what, "What it is: " + (req.get("about") or "not known"), MUTED, (FONT, 9), CARD).pack(fill="x")
+        if len(str(req.get("description") or "").strip()) >= 150:     # a line or two says no more than the summary
+            more = tk.Label(what, text="Read the full description from %s" % (req.get("description_from") or "its page"),
+                            bg=CARD, fg=TEXT, font=(FONT, 9, "underline"), cursor="hand2")
+            more.pack(anchor="w", pady=(1, 0))
+            more.bind("<Button-1>", lambda e: DescriptionWindow(self.app.root, req.get("title") or name or "the model", req["description"],
+                                                                req.get("page") or req.get("url") or ""))
         info.append("Size: " + (("about %.1f GB" % (mb / 1024.0)) if mb >= 1024 else ("about %d MB" % mb) if mb else "not known"))
         if req.get("why"): info.append("Why: " + req["why"])
         if folder: info.append("Goes in: " + folder)
