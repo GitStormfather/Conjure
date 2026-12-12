@@ -738,8 +738,10 @@ class Wizard:
         frow = tk.Frame(bottom, bg=BG)
         frow.pack(fill="x", pady=(0, 8))
         self.shortcut_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(frow, text="Put a 'Conjure' shortcut on the desktop", variable=self.shortcut_var, bg=BG, fg=TEXT,
-                       selectcolor=CARD_HI, activebackground=BG, activeforeground=TEXT, font=(FONT, 9)).pack(side="left")
+        self.startmenu_var = tk.BooleanVar(value=True)
+        for text, var in (("Create a desktop shortcut", self.shortcut_var), ("Add Conjure to the Start menu", self.startmenu_var)):
+            tk.Checkbutton(frow, text=text, variable=var, bg=BG, fg=TEXT, selectcolor=CARD_HI, activebackground=BG,
+                           activeforeground=TEXT, font=(FONT, 9)).pack(side="left", padx=(0, 10))
         self.f_st = tk.Label(frow, text="", bg=BG, fg=MUTED, font=(FONT, 9, "bold"))
         self.f_st.pack(side="left", padx=12)
         self.finish_btn = Pill(frow, "Save settings and open Conjure", self.finish, primary=True)
@@ -1441,7 +1443,9 @@ class Wizard:
         self.say("Settings saved to %s" % SETTINGS)
         exe = self.make_launcher()
         if self.shortcut_var.get():
-            self.make_shortcut(exe)
+            self.make_shortcut(exe, "Desktop")
+        if self.startmenu_var.get():
+            self.make_shortcut(exe, "Programs")
         self.status(self.f_st, True, "saved")
         gui = os.path.join(HERE, "comfy_judge_gui.py")
         pyw = os.path.join(HERE, "venv", "Scripts", "pythonw.exe")
@@ -1486,23 +1490,65 @@ class Wizard:
         self.say("Made Conjure.exe - double-click it to open Conjure.")
         return exe
 
-    def make_shortcut(self, exe=None):
-        desk = os.path.join(os.path.expanduser("~"), "Desktop", "Conjure.lnk")
+    def make_shortcut(self, exe=None, where="Desktop", folder=None):
+        """A Conjure shortcut on the desktop (where="Desktop") or in the Start menu ("Programs": the user's own Start
+        menu, so no administrator rights are needed). Windows says where those folders are (a desktop moved to
+        OneDrive included); folder overrides that."""
+        name = "desktop shortcut" if where == "Desktop" else "Start menu entry"
         if exe:
             target, args = exe, ""
         else:                                 # no Conjure.exe: open the window with the program's own Python
             target = os.path.join(HERE, "venv", "Scripts", "pythonw.exe")
             args = '"%s"' % os.path.join(HERE, "comfy_judge_gui.py")
         q = lambda x: x.replace("'", "''")
-        ps = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut('%s'); $s.TargetPath = '%s'; $s.Arguments = '%s'; "
-              "$s.WorkingDirectory = '%s'; $s.IconLocation = '%s'; $s.Save()"
-              % (q(desk), q(target), q(args), q(HERE), q(os.path.join(HERE, "conjure.ico"))))
+        place = ("'%s'" % q(folder)) if folder else "$sh.SpecialFolders('%s')" % where
+        ps = ("$sh = New-Object -ComObject WScript.Shell; $d = %s; $s = $sh.CreateShortcut((Join-Path $d 'Conjure.lnk')); "
+              "$s.TargetPath = '%s'; $s.Arguments = '%s'; $s.WorkingDirectory = '%s'; $s.IconLocation = '%s'; "
+              "$s.Description = 'Conjure'; $s.Save(); Join-Path $d 'Conjure.lnk'"
+              % (place, q(target), q(args), q(HERE), q(os.path.join(HERE, "conjure.ico"))))
         code, out = run(["powershell", "-NoProfile", "-Command", ps], 60)
-        self.say("Desktop shortcut made." if code == 0 else "Could not make the desktop shortcut: %s" % out[:200])
+        self.say(("%s made: %s" % (name[0].upper() + name[1:], out.strip().splitlines()[-1])) if code == 0 and out.strip()
+                 else "Could not make the %s: %s" % (name, out[:200]))
+
+
+def set_icon(root):
+    """Conjure's icon in the setup's title bar and taskbar (not Python's), drawn at exactly the sizes Windows shows."""
+    ico = os.path.join(HERE, "conjure.ico")
+    if not os.path.isfile(ico):
+        return
+    try:
+        root.iconbitmap(default=ico)
+    except Exception:
+        pass
+    def exact():
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            u.LoadImageW.restype = ctypes.c_void_p
+            u.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+            u.GetParent.restype = ctypes.c_void_p
+            hwnd = u.GetParent(root.winfo_id()) or root.winfo_id()
+            small = u.GetSystemMetrics(49)
+            for which, n in ((0, small), (1, int(round(small * 1.5)))):
+                h = u.LoadImageW(None, ico, 1, n, n, 0x10)
+                if h:
+                    u.SendMessageW(hwnd, 0x80, which, h)
+                    setattr(root, "_icon_%d" % which, h)
+        except Exception:
+            pass
+    root.after(50, exact)
 
 
 def main():
+    try:
+        # its own taskbar identity: without it Windows groups the window under Python and shows Python's icon
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Conjure.Setup")
+    except Exception:
+        pass
     root = tk.Tk()
+    set_icon(root)
     try:
         import tk_editing                      # Ctrl+Backspace, Ctrl+Z and the other usual text shortcuts
         tk_editing.install(root)
