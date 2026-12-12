@@ -276,6 +276,43 @@ def lmstudio_models_dir():
     return os.path.join(home, "models")
 
 
+def lmstudio_settings_file():
+    return os.path.join(os.path.expanduser("~"), ".lmstudio", "settings.json")
+
+
+def lmstudio_running():
+    """True while the LM Studio app (or its background service) is running: it keeps its settings in memory and
+    writes them back, so its models folder can only be changed while it is closed."""
+    if os.name != "nt":
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="replace",
+                             creationflags=NO_WINDOW, timeout=30).stdout.lower()
+    except Exception:
+        return False
+    return '"lm studio.exe"' in out or '"llmster.exe"' in out
+
+
+def set_lmstudio_models_dir(folder):
+    """Set the folder LM Studio downloads its models into (and lists them from) - the same setting as its My Models
+    page. Every other setting is kept as it is; the old file is kept as settings.json.bak."""
+    path = lmstudio_settings_file()
+    d = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        if not isinstance(d, dict):
+            raise ValueError("LM Studio's settings file is not in the expected form")
+        shutil.copy2(path, path + ".bak")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(folder, exist_ok=True)
+    d["downloadsFolder"] = os.path.normpath(folder)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, indent=2)
+    os.replace(tmp, path)
+
+
 def free_gb(path):
     while path and not os.path.exists(path):
         path = os.path.dirname(path)
@@ -643,6 +680,14 @@ class Wizard:
         self.l_browse.pack(side="left", padx=6)
         self.l_no = Pill(row, "No - install LM Studio for me", self.lms_install)
         self.l_no.pack(side="left", padx=6)
+        frow_ = tk.Frame(c, bg=CARD)
+        frow_.pack(fill="x", pady=(10, 0))
+        tk.Label(frow_, text="LM Studio's models folder:", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        self.lm_dir_lbl = tk.Label(frow_, text=lmstudio_models_dir(), bg=CARD, fg=TEXT, font=(FONT, 9))
+        self.lm_dir_lbl.pack(side="left", padx=6)
+        Pill(frow_, "Change...", self.lms_pick_models_dir).pack(side="left", padx=6)
+        tk.Label(frow_, text="the judge and builder models are downloaded here (it needs room for them)", bg=CARD,
+                 fg=FAINT, font=(FONT, 8)).pack(side="left")
         mrow = tk.Frame(c, bg=CARD)
         mrow.pack(fill="x", pady=(10, 0))
         tk.Label(mrow, text="Judge model (must see images):", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=0, column=0, sticky="w")
@@ -1022,6 +1067,32 @@ class Wizard:
             self.ui(self._lms_models, models)
         self.task("Downloading a model for the judge", work)
 
+    def lms_pick_models_dir(self):
+        old = lmstudio_models_dir()
+        folder = filedialog.askdirectory(title="Folder for LM Studio's models", initialdir=old if os.path.isdir(old) else None,
+                                         mustexist=False)
+        folder = os.path.normpath(folder) if folder else folder
+        if not folder or os.path.normcase(os.path.normpath(folder)) == os.path.normcase(os.path.normpath(old)):
+            return
+        while lmstudio_running():
+            if not messagebox.askretrycancel("LM Studio", "LM Studio is open. It keeps its settings while it runs, so the "
+                                             "models folder can only be changed while it is closed.\n\nQuit LM Studio "
+                                             "(also from its icon by the clock, if it has one there), then press Retry."):
+                return
+        try:
+            set_lmstudio_models_dir(folder)
+        except Exception as e:
+            messagebox.showerror("LM Studio", "Could not change LM Studio's models folder: %s" % e)
+            return
+        self.say("LM Studio's models folder is now %s (it was %s)." % (folder, old))
+        if os.path.isdir(old) and any(os.scandir(old)):
+            self.say("Models already in %s stay there, and LM Studio no longer lists them. To keep using them, move "
+                     "their folders into %s." % (old, folder))
+        self.lm_dir_lbl.configure(text=lmstudio_models_dir())
+        self.update_disk()
+        if self.lms:
+            self.lms_refresh_models()
+
     def _lms_get(self, lms, term):
         """Download one model with LM Studio's command line. True when it worked."""
         self.say("lms get %s ..." % term)
@@ -1167,7 +1238,7 @@ class Wizard:
         short = home is not None and lm_need and lm_need + 2 > home
         if short:
             text += ("\nLM Studio keeps its models in %s, whose drive has only %.0f GB free for about %.0f GB of models: free "
-                     "up space there, or pick another models folder in LM Studio (My Models) before downloading them."
+                     "up space there, or press Change... next to LM Studio's models folder before downloading them."
                      % (lm_dir, home, lm_need))
         self.disk_lbl.configure(text=text, fg=WARN if short or (need > (free_gb(HERE) or 1e9)) else TEXT)
 

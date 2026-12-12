@@ -669,7 +669,11 @@ BOORU_SHARE = 0.4
 
 def booru_share(prompts):
     """The share of the terms of these prompts that are real Danbooru tags (0..1): models whose own prompts are
-    written in Danbooru tags get their prompts tidied with the tag dictionary."""
+    written in Danbooru tags get their prompts tidied with the tag dictionary. The dictionary is only downloaded for
+    a model whose prompts are mostly lists of short terms: prompts written in sentences are never Danbooru tags."""
+    prompts = [p for p in prompts if str(p or "").strip()]
+    if not os.path.isfile(comfy_tags.FILE) and sum(1 for p in prompts if is_tag_list(p)) * 2 < len(prompts or [0]):
+        return 0.0
     b = comfy_tags.book(print, allow_download=CFG["research_syntax"] != "never")
     if not b:
         return 0.0

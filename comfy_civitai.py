@@ -8,7 +8,7 @@ written by people who use exactly this model, show its prompt format far more re
 tags or sentences, the quality tags nearly every prompt starts with, the usual negative prompt, and typical settings.
 
 Only the file's fingerprint and its Civitai version number are sent; nothing about your prompts. Results are kept in
-civitai_cache.json (fingerprints are only recomputed when a file changes). Safe-for-work images only.
+civitai_cache.json (fingerprints are only recomputed when a file changes). Images of every content rating.
 Standard library only.
 """
 import hashlib, json, os, re, time, urllib.error, urllib.parse, urllib.request

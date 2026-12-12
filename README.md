@@ -5,7 +5,9 @@ improving it until the result is good - no work on your part.**
 
 Conjure is a simple, local alternative to online image and video makers such as Grok Imagine. You type an ordinary
 request ("a lighthouse at dusk, waves crashing", "make the fox yawn"), choose Image or Video, and press Make. Then
-you can walk away: you never touch a node, a model setting or a prompt format. Conjure does the expert part for you:
+you can walk away: you never touch a node, a model setting or a prompt format. You don't need anything installed
+beforehand either: if you don't already have the tools it uses (ComfyUI, LM Studio, Python, the AI models), the setup
+downloads and installs them for you, asking before each download. Conjure does the expert part for you:
 
 - it picks a suitable model from the ones you have in ComfyUI and **makes the workflow itself** - there are no
   built-in workflows; it learns what works on your computer and reuses it;
@@ -36,7 +38,7 @@ The setup finds them (or you point at them) and only installs what is missing.
 - **It can only be as good as your models.** It picks the best of what you have installed (and can suggest
   downloads), but a request your models cannot draw well stays hard: the AI judge then keeps it from calling a weak
   result good, and you get the best attempt.
-- **A strong graphics card is needed.** See *What you need* below.
+- **The quality produced is proportional to the strength of your graphics card.** See *What you need* below.
 
 ## What it does
 
@@ -139,7 +141,7 @@ are used: the setup finds what you already have (or asks you to point at it) and
 
 ## Install
 
-1. Download **`ConjureSetup.exe`** from this repository's **Releases** page and run it.
+1. Download **`ConjureSetup.exe`** from this repository's [Releases page](https://github.com/GitStormfather/Conjure/releases/latest) and run it.
    - Windows may say *"Windows protected your PC"*, because the installer is not signed. Press **More info**, then
      **Run anyway**.
 2. Pick the folder for Conjure (it shows how much space each part takes, and how much is free) and press
@@ -158,6 +160,10 @@ The setup:
   and asks you to point at it if it cannot find it. If you don't, it downloads ComfyUI Portable from ComfyUI's GitHub
   page (the right build for your graphics card) and unpacks it where you choose.
 - **LM Studio:** the same: finds your install, or installs LM Studio into the folder you choose.
+- **LM Studio's models folder:** shows where LM Studio keeps its models, and **Change...** picks another folder (on a
+  drive with more room, for example). The setup sets it in LM Studio for you - the same setting as LM Studio's own
+  *My Models* page - so there is nothing to change in LM Studio itself. LM Studio has to be closed while it is changed
+  (the setup asks you to quit it), and models already in the old folder stay there until you move them.
 - **The judge and builder models:** it reads your graphics card's memory and your RAM and suggests a judge (it must
   see images) and a builder that fit. **Download the suggested models** gets both with LM Studio. You can choose any
   other model instead. The suggestions come from [`setup/model_suggestions.json`](setup/model_suggestions.json),
@@ -171,7 +177,7 @@ The setup:
     more is downloaded.
 - **Python libraries:** anything your Python, or ComfyUI's own Python, already has is used as it is; only missing
   libraries are installed. Sound judging (PyTorch, speech and sound recognition) is optional.
-- **ffmpeg** (to look at videos): uses yours if you have one, or offers to download it.
+- **ffmpeg** (to look at videos): uses yours if you have it, or offers to download it.
 - At the end it makes **`Conjure.exe`** in the Conjure folder and, if you like, a desktop shortcut.
 
 Nothing is downloaded without asking first. You can run `Setup.bat` again at any time (or *Settings > Run setup again*
@@ -179,24 +185,24 @@ in the program) to change any of it.
 
 ### Disk space
 
-Only what your computer does not have yet is downloaded. Sizes are rough:
+Only what your computer does not have yet is downloaded. Sizes are rough estimates:
 
 | Part | When it is needed | About |
 |---|---|---|
-| Conjure itself | always | under 5 MB |
-| Python 3.12 | no Python 3.10-3.13 found | 0.1 GB |
-| Conjure's Python libraries | always (most are small) | 0.3 GB |
-| Sound judging for videos | optional | 4 GB |
-| ComfyUI Portable | you have no ComfyUI | 8 GB (a 2 GB download, unpacked) |
-| LM Studio | you have none | 1.5 GB |
-| Judge model | you have no model that can see images | 2-19 GB, by graphics card (8 GB on a 16 GB card) |
-| Builder model | optional; the judge builds if none is chosen | 7-22 GB, by graphics card |
-| ffmpeg | you have none | 0.2 GB |
+| Conjure itself | Always | Under 5 MB |
+| Python 3.12 | No Python 3.10-3.13 found | 0.1 GB |
+| Conjure's Python libraries | Always (most are small) | 0.3 GB |
+| Sound judging for videos | Optional | 4 GB |
+| ComfyUI Portable | You have no ComfyUI | 8 GB (a 2 GB download, unpacked) |
+| LM Studio | You have none | 1.5 GB |
+| Judge model | You have no model that can see images | 2-19 GB, by graphics card (approximately 8 GB on a 16 GB card) |
+| Builder model | Optional; the judge builds if none is chosen | 7-22 GB, by graphics card |
+| ffmpeg | You have none, and you want to create videos | 0.2 GB |
 | A first picture model | ComfyUI has none (asked for during your first run) | 5-25 GB |
-| A video model | your first video, if none is installed | 12 GB or more, plus helper files |
+| A video model | Your first video, if none is installed | 12 GB or more, plus helper files |
 
 Starting from nothing, plan for **25-60 GB** before the first picture. LM Studio keeps its models in your user folder
-unless you pick another folder in LM Studio (**My Models**), so that drive needs room for the judge and builder.
+unless you pick another one (**Change...** in the setup), so that drive needs room for the judge and builder.
 
 ### Getting more models yourself
 
@@ -216,11 +222,11 @@ from your next run.
   The judge needs one marked with the **Vision** (eye) icon. Then choose it in the setup (*Settings > Run setup again*)
   or in `comfy_judge_settings.py` (`judge_model`, `builder_model`). The models the setup suggests are listed at
   [lmstudio.ai/models](https://lmstudio.ai/models).
-
-### Building the installer (for whoever publishes Conjure)
-
-`venv\Scripts\python.exe setup\build_installer.py` makes `dist\ConjureSetup.exe` from the current commit (only committed
-files: never settings, runs or what Conjure learned on your computer). Attach it to a GitHub release.
+  - You don't have to go through LM Studio's app: model files (`.gguf`) from websites such as
+    [Hugging Face](https://huggingface.co/models?library=gguf) work too. Run `lms import path\to\model.gguf` (it moves
+    the file into LM Studio's models folder; add `--copy` to keep the original where it is), or put the file in LM
+    Studio's models folder yourself, inside a `publisher\model-name` folder. Either way it is listed like any other
+    model. A judge model also needs its vision file (`mmproj-...gguf`) from the same page, next to it.
 
 ## Use
 
@@ -262,16 +268,16 @@ every setting is explained at the top of `comfy_judge_loop.py`.
 
 Images, videos, prompts and the judge all stay on your computer. The program connects to the internet only to:
 
-- download things you agreed to (Python, ComfyUI, LM Studio, models, ffmpeg, libraries);
-- look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`);
-- look up how to wire a model that has no working workflow yet (a web search, once per model; kept in `recipes.json`);
-- find each model file you use on Civitai by its fingerprint (SHA-256) and read the prompts of its most-liked
-  safe-for-work images, so prompts follow the format people who use that exact model write. Only the fingerprint is
+- Download things you agreed to (Python, ComfyUI, LM Studio, models, ffmpeg, libraries);
+- Look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`);
+- Look up how to wire a model that has no working workflow yet (a web search, once per model; kept in `recipes.json`);
+- Find each model file you use on Civitai by its fingerprint (SHA-256) and read the prompts of its most-liked
+  images, so prompts follow the format people who use that exact model write. Only the fingerprint is
   sent; results are kept in `civitai_cache.json`;
-- download Danbooru's public tag list once (`tags_danbooru.json`, about 1.5 MB), so prompts for anime models trained
-  on Danbooru tags (Pony, Illustrious, NoobAI...) use tags that really exist. Only the list is fetched; your prompts
-  are not sent;
-- search Civitai and Hugging Face for a model when a run is stuck, and read Hugging Face's security scan of a file
+- Download Danbooru's public tag list (`tags_danbooru.json`, about 1.5 MB) once, and only when you use a model that is
+  prompted in Danbooru tags (anime models such as Pony, Illustrious or NoobAI, recognised by their users' prompts being
+  lists of tags), so its prompts use tags that really exist. Only the list is fetched; your prompts are not sent;
+- Search Civitai and Hugging Face for a model when a run is stuck, and read Hugging Face's security scan of a file
   before downloading it, and read the first few MB of a file it may offer (its header). Only a few search words and
   model family names are sent (`"search_hf": False` in the
   settings leaves Hugging Face out).
