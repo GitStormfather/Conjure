@@ -280,6 +280,11 @@ first time (and `Conjure.bat` still works too).
   judge did also takes back the win of the recipe that made it.
 - **Stop** ends a run cleanly: ComfyUI and the AI models are shut down, and everything made so far is kept.
 - **Activity** shows the full log. **Settings** has the number of rounds, results per round, pass score and more.
+- **Updates:** once a day, when it opens, Conjure asks GitHub whether a newer version is out, and if so shows what is
+  new. Nothing is downloaded unless you press **Download and install** and agree. Only Conjure's own program files
+  are replaced: your settings, runs, learned data and models stay as they are. The files it replaces are kept, so
+  **Settings > Go back to** (the version you had) undoes the update. **Settings > Check now** checks at any time;
+  the checkbox there turns the daily check off. A copy made with `git clone` is updated with `git pull` instead.
 
 Results are saved in the `runs` folder.
 
@@ -313,7 +318,10 @@ Images, videos, prompts and the judge all stay on your computer. The program con
   model family names are sent (`"search_hf": False` in the
   settings leaves Hugging Face out).
 
-Set `"research_syntax": "never"` in the settings to stay fully offline.
+- Check once a day whether a newer version of Conjure is out (one request to GitHub's list of releases; turn it off
+  in Settings), and download it only if you agree.
+
+Set `"research_syntax": "never"` in the settings, and turn the update check off in Settings, to stay fully offline.
 
 ## Files
 
@@ -331,6 +339,8 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 | `comfy_hf.py` | Hugging Face search, and the security-scan check every download goes through |
 | `comfy_fit.py` | whether a model runs well on this computer (graphics memory, format, disk space) |
 | `comfy_notify.py` | Windows notifications when a run needs you |
+| `comfy_update.py` | new versions of Conjure: checks GitHub's releases, installs one only when you agree, and can go back |
+| `VERSION` | the version of this copy (compared with the latest release) |
 | `comfy_tags.py` | turns plain words into real Danbooru tags, for models whose own prompts are mostly Danbooru tags |
 | `comfy_feedback.py` | your corrections of the judge's scores |
 | `comfy_recipes.py` | the workflows it learned to work (kept in `recipes.json`, which is yours and not shared) |

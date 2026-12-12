@@ -13,6 +13,7 @@ import comfy_notify                               # Windows notifications when t
 import comfy_fit                                  # will a model run on this computer (memory, format, disk)
 import comfy_hf                                   # the security-scan check every download goes through
 import comfy_feedback                             # your corrections of the judge's scores (standard library only)
+import comfy_update                               # new versions of Conjure: checked for, installed only when you agree
 import video_player                               # plays videos in the window (PyAV; without it Open is used)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -654,6 +655,98 @@ class PlanCard(tk.Frame):
 
 
 # ---------------------------------------------------------------------------------------------- main window
+class UpdateCard(tk.Frame):
+    """A new version of Conjure is out: what is new, and buttons. Nothing is downloaded unless Download is pressed."""
+
+    def __init__(self, app, info):
+        super().__init__(app.body, bg=CARD, highlightthickness=1, highlightbackground=GOOD)
+        self.app, self.info = app, info
+        self.title = tk.Label(self, text="Conjure %s is available (you have %s)" % (info["version"], comfy_update.current_version()),
+                              bg=CARD, fg=TEXT, font=(FONT, 11, "bold"), anchor="w")
+        self.title.pack(fill="x", padx=14, pady=(10, 2))
+        notes = "\n".join(l for l in (info.get("notes") or "").splitlines() if l.strip())
+        self.text = tk.Label(self, text=(notes[:700] + (" ..." if len(notes) > 700 else "")) or "(no release notes)",
+                             bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w", wraplength=900)
+        self.text.pack(fill="x", padx=14, pady=(2, 6))
+        self.btns = tk.Frame(self, bg=CARD)
+        self.btns.pack(fill="x", padx=12, pady=(0, 10))
+        self.show_buttons()
+
+    def _clear(self):
+        for w in self.btns.winfo_children():
+            w.destroy()
+
+    def show_buttons(self):
+        self._clear()
+        if comfy_update.is_git_copy():
+            self.text.configure(text=self.text.cget("text") + "\n\nThis copy was made with git: update it with git pull.")
+        else:
+            Pill(self.btns, "Download and install", command=self.install, selected=True, bg=CARD).pack(side="left", padx=2)
+        Pill(self.btns, "What's new", command=lambda: webbrowser.open(self.info["page"]), bg=CARD).pack(side="left", padx=2)
+        Pill(self.btns, "Skip this version", command=self.skip, bg=CARD).pack(side="left", padx=2)
+        Pill(self.btns, "Not now", command=self.dismiss, bg=CARD).pack(side="left", padx=2)
+
+    def skip(self):
+        self.app.state["skip_version"] = self.info["version"]
+        self.app._save_state()
+        self.dismiss()
+
+    def dismiss(self):
+        self.app.update_card = None
+        self.destroy()
+
+    def install(self):
+        app = self.app
+        if app.proc and app.proc.poll() is None:
+            messagebox.showinfo("Conjure", "A run is going. Install the update once it has ended.")
+            return
+        edited = comfy_update.edited_files()
+        msg = ("Download Conjure %s from GitHub and install it?\n\nOnly Conjure's own program files are replaced: your "
+               "settings, runs, learned data and models are kept. The files it replaces are kept too, so Settings > "
+               "Go back to %s undoes it." % (self.info["version"], comfy_update.current_version()))
+        if edited:
+            msg += ("\n\nYou changed these of Conjure's files since the last update; they are replaced (your version "
+                    "is kept in the backup):\n" + "\n".join("  " + f for f in edited[:12]))
+        if not messagebox.askyesno("Update Conjure", msg):
+            return
+        self._clear()
+        self.text.configure(text="Downloading...")
+
+        def report(got, total):
+            app.ui.put(lambda: self.winfo_exists() and self.text.configure(
+                text="Downloading... %s%s" % (human(got), (" of " + human(total)) if total else "")))
+
+        def work():
+            try:
+                root = comfy_update.download(self.info, report)
+                app.ui.put(lambda: self.text.configure(text="Installing..."))
+                rec = comfy_update.install(root, python=python_exe(), log=lambda t: app.ui.put(lambda: app.log_line("[update] %s\n" % t)))
+                shutil.rmtree(os.path.dirname(os.path.dirname(root)) if os.path.basename(os.path.dirname(root)) == "new" else root,
+                              ignore_errors=True)
+                app.ui.put(lambda: self.done(rec))
+            except Exception as e:
+                err = str(e)
+                app.ui.put(lambda: self.failed(err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def done(self, rec):
+        if not self.winfo_exists():
+            return
+        self.title.configure(text="Conjure is updated to %s" % rec["to"])
+        self.text.configure(text="%d file(s) changed, %d added. Restart Conjure to use the new version. If something does "
+                                 "not work, Settings > Go back to %s puts the old version back." % (
+                                     len(rec["changed"]), len(rec["added"]), rec["from"]))
+        self._clear()
+        Pill(self.btns, "Restart now", command=self.app.restart, selected=True, bg=CARD).pack(side="left", padx=2)
+        Pill(self.btns, "Later", command=self.dismiss, bg=CARD).pack(side="left", padx=2)
+
+    def failed(self, err):
+        if not self.winfo_exists():
+            return
+        self.text.configure(text="The update failed: %s\nNothing was changed unless it says so in Activity." % err)
+        self.show_buttons()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -680,6 +773,7 @@ class App:
         self.view = "create"
         self.download_card = None
         self.plan_card = None            # the next plan a run below the pass score proposed
+        self.update_card = None          # a new version of Conjure is out
         self.plan_file = None            # the plan the next run follows (--plan)
         self.resume_dir = None           # the run the next start carries on (--resume)
         self.pending_resume = None       # a run to carry on once the one going now ends
@@ -706,6 +800,7 @@ class App:
         self.build_only = tk.BooleanVar(value=False)
         self.allow_dl = tk.BooleanVar(value=True)
         self.details = tk.BooleanVar(value=False)
+        self.check_updates = tk.BooleanVar(value=self.state.get("check_updates", True))   # look for new versions
         self._apply_settings_defaults()
 
         self._build_top()
@@ -720,6 +815,7 @@ class App:
         self.root.after(100, self._pump)
         self.root.after(1000, self._tick)
         self.refresh_history()
+        self.root.after(5000, self.auto_update_check)
         self.show_view("create")
 
     # ---------------------------------------------------------------- layout
@@ -1541,12 +1637,93 @@ class App:
         ttk.Checkbutton(f, text="May ask me to download missing models", variable=self.allow_dl).pack(anchor="w")
         ttk.Checkbutton(f, text="Only build the workflow (do not generate)", variable=self.build_only).pack(anchor="w")
         f = tk.Frame(w, bg=PANEL)
+        f.pack(fill="x", padx=16, pady=(8, 0))
+        tk.Label(f, text="Updates (you have Conjure %s)" % comfy_update.current_version(), bg=PANEL, fg=TEXT,
+                 font=(FONT, 10, "bold")).pack(anchor="w")
+        ttk.Checkbutton(f, text="Check for a new version when Conjure opens (once a day; nothing is downloaded unless "
+                        "you agree)", variable=self.check_updates, command=self._save_state).pack(anchor="w")
+        u = tk.Frame(f, bg=PANEL)
+        u.pack(fill="x", pady=(4, 0))
+        Pill(u, "Check now", command=lambda: self.update_check(manual=True)).pack(side="left")
+        back = comfy_update.backup_info()
+        if back and back.get("done"):
+            Pill(u, "Go back to %s" % back.get("from"), command=self.revert_update).pack(side="left", padx=6)
+            tk.Label(u, text="  undoes the update to %s" % back.get("to"), bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left")
+        f = tk.Frame(w, bg=PANEL)
         f.pack(fill="x", padx=16, pady=(8, 16))
         Pill(f, "Check setup", command=self.check_setup).pack(side="left")
         tk.Label(f, text="  tests that ComfyUI and the LM Studio models can be found (makes nothing)", bg=PANEL, fg=FAINT,
                  font=(FONT, 9)).pack(side="left")
         Pill(f, "Done", command=w.destroy, selected=True).pack(side="right")
         Pill(f, "Run setup again", command=self.run_setup).pack(side="right", padx=8)
+
+    # ---------------------------------------------------------------- updates of Conjure itself
+    def auto_update_check(self):
+        if self.check_updates.get() and time.time() - float(self.state.get("update_checked", 0)) > 20 * 3600:
+            self.update_check(manual=False)
+
+    def update_check(self, manual=False):
+        """Ask GitHub which release is the latest (only reads). A newer one is shown as a card; nothing is downloaded."""
+        def work():
+            try:
+                info = comfy_update.check()
+            except Exception as e:
+                err = str(e)
+                if manual:
+                    self.ui.put(lambda: messagebox.showerror("Conjure", "Could not check for updates: %s" % err))
+                return
+            self.ui.put(lambda: self._update_known(info, manual))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_known(self, info, manual):
+        self.state["update_checked"] = time.time()
+        self._save_state()
+        if not info["newer"] or (not manual and self.state.get("skip_version") == info["version"]):
+            if manual:
+                messagebox.showinfo("Conjure", "You have the latest version (%s)." % comfy_update.current_version())
+            return
+        if self.update_card:
+            self.update_card.destroy()
+        self.update_card = UpdateCard(self, info)
+        self.update_card.pack(side="bottom", fill="x", padx=18, pady=(0, 10), before=self.status)
+        if self.settings_win and self.settings_win.winfo_exists() and manual:
+            self.settings_win.destroy()
+
+    def revert_update(self):
+        back = comfy_update.backup_info()
+        if not back:
+            return
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("Conjure", "A run is going. Go back once it has ended.")
+            return
+        if not messagebox.askyesno("Conjure", "Go back from Conjure %s to %s? The files the update changed are put back "
+                                   "as they were, and the ones it added are removed. Your settings, runs and learned "
+                                   "data are not touched." % (back.get("to"), back.get("from"))):
+            return
+        try:
+            comfy_update.revert(log=lambda t: self.log_line("[update] %s\n" % t))
+        except Exception as e:
+            messagebox.showerror("Conjure", "Could not go back: %s" % e)
+            return
+        self.state["skip_version"] = back.get("to")        # not offered again until a newer one comes out
+        self._save_state()
+        if self.settings_win and self.settings_win.winfo_exists():
+            self.settings_win.destroy()
+        if messagebox.askyesno("Conjure", "Conjure %s is back. Restart Conjure now to use it?" % back.get("from")):
+            self.restart()
+
+    def restart(self):
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("Conjure", "A run is going. Restart once it has ended.")
+            return
+        self._save_state()
+        try:
+            subprocess.Popen([sys.executable, os.path.join(HERE, "comfy_judge_gui.py")], cwd=HERE,
+                             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) if os.name == "nt" else 0)
+        except OSError as e:
+            messagebox.showerror("Conjure", "Could not start Conjure again: %s - open it yourself." % e)
+            return
+        self.root.destroy()
 
     def run_setup(self):
         """Open the setup window (find or install ComfyUI and LM Studio, pick the models)."""
@@ -1641,6 +1818,7 @@ class App:
         self.state.update(prompt=self.prompt_text(), media=self.media_seg.value.lower(), length=self.len_seg.value,
                           shape=self.shape_seg.value, style=self.style_var.get(), settings=self.settings_path.get(),
                           workflow=self.workflow_path.get(), geometry=self.root.geometry(),
+                          check_updates=bool(self.check_updates.get()),
                           numbers={"rounds": self.rounds.get(), "per_image": self.per_image.get(),
                                    "per_video": self.per_video.get(), "threshold": self.threshold.get()})
         try:

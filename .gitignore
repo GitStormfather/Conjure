@@ -35,3 +35,5 @@ Conjure.exe
 Conjure.exe.new
 dist/
 PUBLISHING.md
+install_manifest.json
+updates/
