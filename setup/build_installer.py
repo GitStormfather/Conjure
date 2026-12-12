@@ -1,7 +1,9 @@
-"""Build dist/ConjureSetup.exe: the one file to hand a new user (for example as a GitHub release download).
+"""Build dist/ConjureSetup.exe (Windows) and dist/conjure-linux-install.sh (Linux, not tested yet): the one file to hand a
+new user (for example as a GitHub release download).
 
 It packs the program files of the current commit (git archive: only what is committed, never your settings, runs or
-what the program learned) into the installer, compiled with the C# compiler that comes with Windows.
+what the program learned) into the installer, compiled with the C# compiler that comes with Windows. The Linux one is a shell script with the program's files
+packed on after it (a .tar.gz), so it needs nothing but sh and tar to unpack.
 Run from the program folder:  venv\\Scripts\\python.exe setup\\build_installer.py"""
 import os, subprocess, sys, tempfile
 
@@ -40,6 +42,16 @@ def main():
         if r.returncode != 0:
             sys.exit("The installer did not compile:\n" + r.stdout + r.stderr)
     print("Built %s (%.1f MB) from commit %s" % (exe, os.path.getsize(exe) / 1e6, rev))
+    linux = os.path.join(out_dir, "conjure-linux-install.sh")
+    with open(os.path.join(HERE, "setup", "linux_installer_head.sh"), "rb") as fh:
+        head = fh.read().replace(b"\r\n", b"\n")
+    tar = subprocess.run(["git", "archive", "--format=tar.gz", "HEAD"], cwd=HERE, capture_output=True)
+    if tar.returncode != 0 or not tar.stdout:
+        sys.exit("git archive (tar.gz) failed")
+    with open(linux, "wb") as fh:
+        fh.write(head if head.endswith(b"\n") else head + b"\n")
+        fh.write(tar.stdout)
+    print("Built %s (%.1f MB) from commit %s" % (linux, os.path.getsize(linux) / 1e6, rev))
 
 
 if __name__ == "__main__":

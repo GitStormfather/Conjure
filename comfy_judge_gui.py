@@ -3,7 +3,7 @@
 Runs comfy_judge_loop.py as a separate process (a crash or a stop never takes the window down) and reads its
 output line by line. Start it with Conjure.bat, or: venv\\Scripts\\pythonw.exe comfy_judge_gui.py
 """
-import hashlib, json, os, queue, re, runpy, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
+import hashlib, json, os, queue, re, runpy, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -52,8 +52,23 @@ def python_exe():
 
 
 def open_path(path):
+    """Open a file in its usual program, or a folder in the file manager (Windows; Linux: xdg-open)."""
     if path and os.path.exists(path):
-        os.startfile(path)
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            try:
+                subprocess.Popen(["xdg-open", path], start_new_session=True)
+            except OSError:
+                pass
+
+
+def edit_text_file(path):
+    """Open a text file (the settings) in a text editor: Notepad on Windows, the usual editor elsewhere."""
+    if os.name == "nt":
+        subprocess.Popen(["notepad.exe", path])
+    else:
+        open_path(path)
 
 
 def show_in_folder(path, folder=None):
@@ -63,6 +78,14 @@ def show_in_folder(path, folder=None):
         if os.name == "nt":
             subprocess.Popen('explorer /select,"%s"' % os.path.normpath(path))
             return
+        # Linux: file managers that can select a file (GNOME Files, KDE Dolphin, Nemo); else just the folder
+        for fm in (["nautilus", "--select"], ["dolphin", "--select"], ["nemo"]):
+            if shutil.which(fm[0]):
+                try:
+                    subprocess.Popen(fm + [path], start_new_session=True)
+                    return
+                except OSError:
+                    pass
         path = os.path.dirname(path)
     open_path(folder or (os.path.dirname(path) if path and not os.path.isdir(path) else path))
 
@@ -1500,7 +1523,7 @@ class App:
         f = row("Settings file")
         ttk.Entry(f, textvariable=self.settings_path, width=46).pack(side="left")
         Pill(f, "Browse", command=self.pick_settings).pack(side="left", padx=4)
-        Pill(f, "Edit", command=lambda: subprocess.Popen(["notepad.exe", self.settings_path.get()])).pack(side="left")
+        Pill(f, "Edit", command=lambda: edit_text_file(self.settings_path.get())).pack(side="left")
         f = row("Use my own workflow")
         ttk.Entry(f, textvariable=self.workflow_path, width=46).pack(side="left")
         Pill(f, "Browse", command=self.pick_workflow).pack(side="left", padx=4)
@@ -1895,7 +1918,7 @@ class App:
         m = re.match(r"Created (.+\.py)$", s)
         if m and os.path.isfile(m.group(1).strip()):     # a first run made the settings file: open it to be filled in
             self.set_stage("A settings file was created: fill in its first settings, save it, then press Make again")
-            subprocess.Popen(["notepad.exe", m.group(1).strip()])
+            edit_text_file(m.group(1).strip())
             return False
         if s.startswith("Run started"):
             self.set_stage("Starting")
@@ -2165,10 +2188,24 @@ def main():
     root = tk.Tk()
     here = os.path.dirname(os.path.abspath(__file__))
     try:
-        root.iconbitmap(default=os.path.join(here, "conjure.ico"))     # title bar and taskbar, every Conjure window
+        if os.name == "nt":
+            root.iconbitmap(default=os.path.join(here, "conjure.ico"))     # title bar and taskbar, every Conjure window
+        else:                                                              # Linux window managers want a PNG
+            root._conjure_icon = tk.PhotoImage(file=os.path.join(here, "conjure.png"))
+            root.iconphoto(True, root._conjure_icon)
     except Exception:
         pass
-    root.after(50, lambda: _exact_icons(root, os.path.join(here, "conjure.ico")))
+    if os.name == "nt":
+        # only once Windows has made the window's frame (when it is first shown): building the window takes a few
+        # seconds, so a timer set now would fire before the frame exists and the icons would go nowhere - Windows then
+        # shrinks the 32 px icon for the taskbar, which blurs it
+        ico = os.path.join(here, "conjure.ico")
+        def on_map(e):
+            if e.widget is root and not getattr(root, "_icons_done", False):
+                root._icons_done = True
+                root.after_idle(lambda: _exact_icons(root, ico))
+                root.after(1500, lambda: _exact_icons(root, ico))
+        root.bind("<Map>", on_map, add="+")
     tk_editing.install(root)
     App(root)
     root.mainloop()

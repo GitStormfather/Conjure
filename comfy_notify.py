@@ -2,7 +2,8 @@
 """
 comfy_notify.py - a Windows notification when Conjure needs you (a download question, a finished run, a plan to
 approve, a problem). Shown through Windows' own notification centre with PowerShell; nothing is installed and nothing
-leaves the computer. On other systems, or if notifications are off, it does nothing.
+leaves the computer. On Linux it uses notify-send (not tested yet), if the system has it. If notifications are off,
+it does nothing.
 
 When the engine runs inside the Conjure window, the window shows the notifications (the engine is told so by the
 CONJURE_WINDOW environment variable), so each one appears only once.
@@ -25,9 +26,23 @@ $toast.Tag = 'conjure'
 
 
 def notify(title, text, wait=False):
-    """Show a Windows notification. Never raises; returns the PowerShell process (or None)."""
-    if os.name != "nt" or os.environ.get("CONJURE_NO_NOTIFY"):
+    """Show a notification. Never raises; returns the process that shows it (or None)."""
+    if os.environ.get("CONJURE_NO_NOTIFY"):
         return None
+    if os.name != "nt":
+        import shutil
+        if not shutil.which("notify-send"):
+            return None
+        here = os.path.dirname(os.path.abspath(__file__))
+        try:
+            p = subprocess.Popen(["notify-send", "--app-name=Conjure", "--icon=" + os.path.join(here, "conjure.png"),
+                                  str(title)[:120], str(text)[:300]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE)
+            if wait:
+                p.wait(timeout=30)
+            return p
+        except Exception:
+            return None
     xml = ('<toast><visual><binding template="ToastGeneric"><text>%s</text><text>%s</text></binding></visual>'
            '<audio src="ms-winsoundevent:Notification.Default"/></toast>') % (escape(str(title)[:120]), escape(str(text)[:300]))
     env = dict(os.environ, CONJURE_TOAST=xml, CONJURE_APP=APP_ID)

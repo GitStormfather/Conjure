@@ -3,7 +3,8 @@
 Asks whether ComfyUI and LM Studio are already installed. If they are, it looks for them (and asks you to point at
 them if it cannot find them); if not, it downloads and installs them into folders you choose. Python libraries the
 computer already has are used as they are; only missing ones are installed. At the end it writes your settings file.
-Started by Setup.bat (which makes the program's Python environment first). Uses only Python's standard library."""
+Started by Setup.bat on Windows, or setup.sh on Linux (each makes the program's Python environment first). Uses only
+Python's standard library. The Linux parts are not tested yet."""
 import json, os, queue, re, runpy, shutil, subprocess, sys, tempfile, threading, time, urllib.request, webbrowser, zipfile
 import importlib.util
 import tkinter as tk
@@ -12,20 +13,34 @@ from tkinter import filedialog, messagebox, ttk
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 SETTINGS = os.path.join(HERE, "comfy_judge_settings.py")
-VENV_PY = os.path.join(HERE, "venv", "Scripts", "python.exe")
-NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+WIN = os.name == "nt"
+LINUX = sys.platform.startswith("linux")
+
+
+def venv_python(folder, windowless=False):
+    """The Python of a virtual environment folder (Windows: Scripts\\python.exe or pythonw.exe; Linux: bin/python)."""
+    if WIN:
+        return os.path.join(folder, "Scripts", "pythonw.exe" if windowless else "python.exe")
+    return os.path.join(folder, "bin", "python")
+
+
+VENV_PY = venv_python(os.path.join(HERE, "venv"))
+NO_WINDOW = 0x08000000 if WIN else 0
 UA = {"User-Agent": "AutomatedJudge-setup/1.0"}
 
 COMFY_RELEASES = "https://api.github.com/repos/comfyanonymous/ComfyUI/releases/latest"
 SEVEN_ZIP = "https://www.7-zip.org/a/7zr.exe"
 LMSTUDIO_INSTALLER = "https://lmstudio.ai/download/latest/win32/x64"
+LMSTUDIO_APPIMAGE = "https://lmstudio.ai/download/latest/linux/x64"
+COMFY_SOURCE = "https://github.com/comfyanonymous/ComfyUI/archive/refs/heads/master.zip"
+ROCM_INDEX = "rocm6.4"                                 # PyTorch's build for AMD cards on Linux
 LMSTUDIO_PAGE = "https://lmstudio.ai/download"
 FFMPEG_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 TORCH_INDEXES = ["cu130", "cu128", "cu126"]          # newest CUDA build first (RTX 50-series needs 12.8 or newer)
 
 BG, PANEL, CARD, CARD_HI, LINE = "#0b0b0c", "#141416", "#1c1c1f", "#26262a", "#2a2a2e"
 TEXT, MUTED, FAINT, WHITE, GOOD, BAD, WARN = "#ececec", "#a0a0a6", "#6c6c72", "#ffffff", "#3ecf6b", "#ef5350", "#f5b942"
-FONT = "Segoe UI"
+FONT = "Segoe UI" if WIN else "DejaVu Sans"
 SKIP_DIRS = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information",
              "appdata", "node_modules", ".git", "__pycache__", "venv", ".venv", "site-packages", "models", "output", "input",
              "temp", "tmp", "recovery", "msocache", "perflogs"}
@@ -74,9 +89,22 @@ def human(n):
 
 def gpu_vendor():
     """'nvidia', 'amd', 'intel' or ''."""
-    smi = shutil.which("nvidia-smi") or r"C:\Windows\System32\nvidia-smi.exe"
-    if os.path.isfile(smi) and run([smi, "-L"], 30)[0] == 0:
+    smi = shutil.which("nvidia-smi") or (r"C:\Windows\System32\nvidia-smi.exe" if WIN else "")
+    if smi and os.path.isfile(smi) and run([smi, "-L"], 30)[0] == 0:
         return "nvidia"
+    if not WIN:                              # Linux: the PCI vendor of each graphics device
+        ids = {"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}
+        found = []
+        for f in sorted(os.listdir("/sys/class/drm")) if os.path.isdir("/sys/class/drm") else []:
+            try:
+                with open(os.path.join("/sys/class/drm", f, "device", "vendor")) as fh:
+                    found.append(ids.get(fh.read().strip(), ""))
+            except OSError:
+                pass
+        for name in ("nvidia", "amd", "intel"):
+            if name in found:
+                return name
+        return ""
     code, out = run(["powershell", "-NoProfile", "-Command",
                      "(Get-CimInstance Win32_VideoController).Name -join ';'"], 60)
     low = out.lower()
@@ -88,8 +116,8 @@ def gpu_vendor():
 
 def graphics_memory():
     """(name, GB of graphics memory) of the computer's biggest graphics card, or ("", 0) when it cannot be told."""
-    smi = shutil.which("nvidia-smi") or r"C:\Windows\System32\nvidia-smi.exe"
-    if os.path.isfile(smi):
+    smi = shutil.which("nvidia-smi") or (r"C:\Windows\System32\nvidia-smi.exe" if WIN else "")
+    if smi and os.path.isfile(smi):
         code, out = run([smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], 30)
         cards = []
         for line in out.splitlines() if code == 0 else []:
@@ -99,6 +127,16 @@ def graphics_memory():
         if cards:
             return max(cards, key=lambda c: c[1])
     best = ("", 0.0)
+    if not WIN:                              # Linux, AMD (and some Intel) cards: the driver reports the card's memory
+        for f in sorted(os.listdir("/sys/class/drm")) if os.path.isdir("/sys/class/drm") else []:
+            try:
+                with open(os.path.join("/sys/class/drm", f, "device", "mem_info_vram_total")) as fh:
+                    gb = int(fh.read().strip()) / 1024.0 ** 3
+            except (OSError, ValueError):
+                continue
+            if gb > best[1]:
+                best = ({"amd": "AMD graphics card", "intel": "Intel graphics card"}.get(gpu_vendor(), "Graphics card"), gb)
+        return best
     try:                                     # other cards: Windows keeps the 64-bit memory size in the driver's key
         import winreg
         base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
@@ -121,6 +159,11 @@ def graphics_memory():
 
 
 def system_ram_gb():
+    if not WIN:
+        try:
+            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024.0 ** 3
+        except (ValueError, OSError, AttributeError):
+            return 0.0
     try:
         import ctypes
         class MS(ctypes.Structure):
@@ -217,7 +260,8 @@ def extra_model_dirs(c):
     """Model folders ComfyUI is told about in an extra_model_paths.yaml (its own, or the Desktop app's)."""
     files = [os.path.join(c.get("root") or "", n, "extra_model_paths.yaml") for n in ("", "ComfyUI")]
     if c.get("kind") == "desktop":
-        files.append(os.path.join(os.environ.get("APPDATA", ""), "ComfyUI", "extra_models_config.yaml"))
+        files.append(os.path.join(os.environ.get("APPDATA", "") if WIN else os.path.expanduser("~/.config"), "ComfyUI",
+                                  "extra_models_config.yaml"))
     out = []
     for f in files:
         try:
@@ -283,8 +327,9 @@ def lmstudio_settings_file():
 def lmstudio_running():
     """True while the LM Studio app (or its background service) is running: it keeps its settings in memory and
     writes them back, so its models folder can only be changed while it is closed."""
-    if os.name != "nt":
-        return False
+    if not WIN:
+        code, out = run(["ps", "-eo", "args"], 30)
+        return code == 0 and bool(re.search(r"(?im)lm[ -_]?studio|llmster", out))
     try:
         out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="replace",
                              creationflags=NO_WINDOW, timeout=30).stdout.lower()
@@ -356,7 +401,22 @@ def uninstall_entries(pattern):
 
 
 def start_menu_targets(pattern):
-    """Targets of Start-menu and desktop shortcuts whose name matches pattern."""
+    """Targets of Start-menu and desktop shortcuts whose name matches pattern (Windows; Linux: the programs its
+    application menu entries start)."""
+    if not WIN:
+        out = []
+        for d in (os.path.expanduser("~/.local/share/applications"), "/usr/share/applications", os.path.expanduser("~/Desktop")):
+            for n in os.listdir(d) if os.path.isdir(d) else []:
+                if n.endswith(".desktop") and re.search(pattern, n, re.I):
+                    try:
+                        with open(os.path.join(d, n), encoding="utf-8", errors="replace") as fh:
+                            m = re.search(r"(?m)^Exec=\"?([^\"\n]+?)\"?(?:\s+%\w)*\s*$", fh.read())
+                    except OSError:
+                        continue
+                    exe = m.group(1).split(" --")[0] if m else ""
+                    if exe and os.path.isfile(exe):
+                        out.append(exe)
+        return out
     folders = [os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
                os.path.join(os.environ.get("PROGRAMDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
                os.path.join(os.path.expanduser("~"), "Desktop")]
@@ -377,6 +437,12 @@ def scan_roots():
     home = os.path.expanduser("~")
     for d in ("Desktop", "Downloads", "Documents", ""):
         roots.append((os.path.join(home, d) if d else home, 3))
+    if not WIN:                              # Linux: the usual places for programs, and other mounted drives
+        for d in ["/opt"] + [os.path.join(m, x) for m in ("/mnt", "/media/" + os.path.basename(home), "/run/media/" +
+                                                            os.path.basename(home)) if os.path.isdir(m) for x in os.listdir(m)]:
+            if os.path.isdir(d):
+                roots.append((d, 3))
+        return roots
     for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
         r = letter + ":\\"
         if os.path.isdir(r):
@@ -405,7 +471,7 @@ def walk_limited(root, depth, stop_at=None):
 def comfy_from_path(path):
     """A ComfyUI install from something the user picked (the app's .exe, a portable folder or its .bat, main.py, a folder)."""
     path = os.path.abspath(path.strip().strip('"'))
-    if os.path.isfile(path) and path.lower().endswith(".exe"):
+    if WIN and os.path.isfile(path) and path.lower().endswith(".exe"):
         return {"kind": "desktop", "label": "ComfyUI Desktop app: " + path, "launch": path, "url": "http://127.0.0.1:8000",
                 "root": os.path.dirname(path)}
     folder = os.path.dirname(path) if os.path.isfile(path) else path
@@ -417,7 +483,7 @@ def comfy_from_path(path):
                     "launch": [emb, "-s", main, "--windows-standalone-build", "--disable-auto-launch", "--port", "8188"]}
         main = os.path.join(root, "main.py")
         if os.path.isfile(main) and os.path.isdir(os.path.join(root, "comfy")):
-            py = next((p for p in (os.path.join(root, v, "Scripts", "python.exe") for v in ("venv", ".venv", "env"))
+            py = next((p for p in (venv_python(os.path.join(root, v)) for v in ("venv", ".venv", "env"))
                        if os.path.isfile(p)), None)
             if py:
                 return {"kind": "manual", "label": "ComfyUI (own install): " + root, "root": root, "python": py,
@@ -443,7 +509,7 @@ def find_comfy(log=print):
     log("Looking at Start-menu and desktop shortcuts...")
     for exe in start_menu_targets(r"comfy"):
         add(comfy_from_path(exe))
-    for pat in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),):
+    for pat in ((os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),) if WIN else ()):
         if os.path.isdir(pat):
             for d in os.listdir(pat):
                 if "comfy" in d.lower():
@@ -483,8 +549,17 @@ def lms_ok(path):
     return bool(path) and os.path.isfile(path) and run([path, "version"], 60)[0] == 0
 
 
+LMS_NAME = "lms.exe" if WIN else "lms"
+LMS_HOME = os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", LMS_NAME)
+
+
 def lms_near(app_path):
-    """The lms.exe that comes with an LM Studio install (folder or LM Studio.exe)."""
+    """The lms command line that comes with an LM Studio install (folder or its program). On Linux LM Studio (an
+    AppImage) puts it in ~/.lmstudio/bin the first time it is opened."""
+    if not app_path:
+        return None
+    if not WIN:
+        return LMS_HOME if os.path.isfile(LMS_HOME) else None
     folder = os.path.dirname(app_path) if os.path.isfile(app_path) else app_path
     for rel in (r"resources\app\.webpack\lms.exe", r"resources\app\.webpack\bin\lms.exe", "lms.exe", r"bin\lms.exe"):
         p = os.path.join(folder, rel)
@@ -500,13 +575,13 @@ def find_lmstudio(log=print):
         if p and p.lower() not in seen and lms_ok(p):
             seen.add(p.lower())
             out.append((label, p))
-    add("LM Studio command line in your user folder", os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe"))
+    add("LM Studio command line in your user folder", LMS_HOME)
     for name, loc, icon in uninstall_entries(r"lm studio"):
         add("LM Studio (installed program): " + (loc or os.path.dirname(icon)), lms_near(loc or icon))
     for exe in start_menu_targets(r"lm studio"):
         add("LM Studio: " + os.path.dirname(exe), lms_near(exe))
-    for d in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LM Studio"),
-              os.path.join(os.environ.get("ProgramFiles", ""), "LM Studio")):
+    for d in ((os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LM Studio"),
+               os.path.join(os.environ.get("ProgramFiles", ""), "LM Studio")) if WIN else ()):
         add("LM Studio: " + d, lms_near(d))
     w = shutil.which("lms")
     if w:
@@ -567,7 +642,7 @@ def ffmpeg_candidates(extra_pythons=()):
     w = shutil.which("ffmpeg")
     if w:
         out.append(w)
-    local = os.path.join(HERE, "tools", "ffmpeg", "ffmpeg.exe")
+    local = os.path.join(HERE, "tools", "ffmpeg", "ffmpeg.exe" if WIN else "ffmpeg")
     if os.path.isfile(local):
         out.append(local)
     # imageio-ffmpeg (often installed with ComfyUI) carries its own ffmpeg.exe
@@ -576,7 +651,8 @@ def ffmpeg_candidates(extra_pythons=()):
         for sp in paths:
             d = os.path.join(sp, "imageio_ffmpeg", "binaries")
             if os.path.isdir(d):
-                out += [os.path.join(d, f) for f in os.listdir(d) if f.lower().startswith("ffmpeg") and f.lower().endswith(".exe")]
+                out += [os.path.join(d, f) for f in os.listdir(d) if f.lower().startswith("ffmpeg") and
+                        (f.lower().endswith(".exe") if WIN else not f.endswith((".txt", ".md")))]
     return [p for i, p in enumerate(out) if p not in out[:i]]
 
 
@@ -668,12 +744,13 @@ class Wizard:
                            if str(e.widget).startswith(str(canvas)) else None)
 
         c, row, self.c_st, self.c_detail = self.card(body, "1. ComfyUI (makes the images and videos)",
-                                                     "Do you already have ComfyUI installed (the Desktop app, the Portable version, or your own install)?")
+                                                     "Do you already have ComfyUI installed (the Desktop app, the Portable version, or your own install)?" if WIN else
+                                                     "Do you already have ComfyUI installed (a folder with its main.py and its own Python environment)?")
         self.c_yes = Pill(row, "Yes - find it", self.comfy_find)
         self.c_yes.pack(side="left", padx=(0, 6))
         self.c_browse = Pill(row, "Yes - I'll show you where", self.comfy_browse)
         self.c_browse.pack(side="left", padx=6)
-        self.c_no = Pill(row, "No - install ComfyUI Portable for me", self.comfy_install)
+        self.c_no = Pill(row, "No - install ComfyUI Portable for me" if WIN else "No - install ComfyUI for me", self.comfy_install)
         self.c_no.pack(side="left", padx=6)
         self.c_pick = ttk.Combobox(c, state="readonly", width=110)
         self.c_pick.bind("<<ComboboxSelected>>", lambda e: self.comfy_choose(self.c_pick.current()))
@@ -739,7 +816,8 @@ class Wizard:
         frow.pack(fill="x", pady=(0, 8))
         self.shortcut_var = tk.BooleanVar(value=True)
         self.startmenu_var = tk.BooleanVar(value=True)
-        for text, var in (("Create a desktop shortcut", self.shortcut_var), ("Add Conjure to the Start menu", self.startmenu_var)):
+        for text, var in (("Create a desktop shortcut", self.shortcut_var),
+                          ("Add Conjure to the Start menu" if WIN else "Add Conjure to the application menu", self.startmenu_var)):
             tk.Checkbutton(frow, text=text, variable=var, bg=BG, fg=TEXT, selectcolor=CARD_HI, activebackground=BG,
                            activeforeground=TEXT, font=(FONT, 9)).pack(side="left", padx=(0, 10))
         self.f_st = tk.Label(frow, text="", bg=BG, fg=MUTED, font=(FONT, 9, "bold"))
@@ -890,8 +968,11 @@ class Wizard:
             self.update_disk()
 
     def comfy_browse(self):
-        path = filedialog.askopenfilename(title="Pick ComfyUI: the Desktop app's .exe, the Portable's run_nvidia_gpu.bat, or main.py",
-                                          filetypes=[("ComfyUI", "*.exe *.bat *.py"), ("All files", "*.*")])
+        if WIN:
+            path = filedialog.askopenfilename(title="Pick ComfyUI: the Desktop app's .exe, the Portable's run_nvidia_gpu.bat, or main.py",
+                                              filetypes=[("ComfyUI", "*.exe *.bat *.py"), ("All files", "*.*")])
+        else:
+            path = filedialog.askopenfilename(title="Pick ComfyUI's main.py", filetypes=[("ComfyUI", "main.py"), ("All files", "*")])
         if not path:
             path = filedialog.askdirectory(title="...or pick the ComfyUI folder")
         if not path:
@@ -904,6 +985,8 @@ class Wizard:
         self.comfy_choose_item(c)
 
     def comfy_install(self):
+        if not WIN:
+            return self.comfy_install_linux()
         if self.comfy and not messagebox.askyesno("ComfyUI", "ComfyUI is already set:\n%s\n\nInstall a new ComfyUI Portable anyway?" % self.comfy["label"]):
             return
         def work():
@@ -953,6 +1036,88 @@ class Wizard:
             self.ui(self.comfy_choose_item, c, "(just installed)")
         self.task("Installing ComfyUI Portable", work)
 
+    def comfy_install_linux(self):
+        """Linux has no ComfyUI Portable: ComfyUI's own way is its source, a Python environment of its own, PyTorch for
+        the graphics card (CUDA for NVIDIA, ROCm for AMD, else the CPU build) and its requirements."""
+        if self.comfy and not messagebox.askyesno("ComfyUI", "ComfyUI is already set:\n%s\n\nInstall a new ComfyUI anyway?" % self.comfy["label"]):
+            return
+        folder = self.ask_folder("Folder to install ComfyUI into (a 'ComfyUI' folder is made inside)", os.path.expanduser("~"))
+        if not folder:
+            return
+        root = os.path.join(folder, "ComfyUI")
+        if os.path.exists(root):
+            messagebox.showwarning("ComfyUI", "%s already exists. Pick another folder, or choose it with 'Yes - I'll show you "
+                                   "where'." % root)
+            return
+        need = SIZE_COMFY_PORTABLE * 1024 ** 3
+        free = shutil.disk_usage(folder if os.path.isdir(folder) else os.path.expanduser("~")).free
+        if free < need and not messagebox.askyesno("ComfyUI", "That drive has %s free; ComfyUI needs about %s (plus room for "
+                                                   "models). Continue?" % (human(free), human(need))):
+            return
+        if not messagebox.askyesno("ComfyUI", "Download ComfyUI from github.com/comfyanonymous/ComfyUI into\n%s\n\nand install "
+                                   "PyTorch and ComfyUI's other libraries for it (about %s in all)?" % (root, human(need))):
+            return
+        base = getattr(sys, "_base_executable", None) or sys.executable
+
+        def work():
+            vendor = self.vendor or gpu_vendor()
+            self.vendor = vendor
+            self.say("Graphics card: %s" % (vendor or "unknown"))
+            tmp = tempfile.mkdtemp(prefix="judge_setup_")
+            try:
+                z = os.path.join(tmp, "comfyui.zip")
+                self.say("Downloading ComfyUI...")
+                download(COMFY_SOURCE, z, lambda g, t: self.progress(g, t, "Downloading ComfyUI"), self.cancel)
+                with zipfile.ZipFile(z) as zf:
+                    top = zf.namelist()[0].split("/")[0]
+                    zf.extractall(tmp)
+                shutil.move(os.path.join(tmp, top), root)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            self.say("Making ComfyUI's Python environment in %s ..." % os.path.join(root, "venv"))
+            code, out = run([base, "-m", "venv", os.path.join(root, "venv")], 600)
+            py = venv_python(os.path.join(root, "venv"))
+            if code != 0 or not os.path.isfile(py):
+                raise RuntimeError("could not make ComfyUI's Python environment: %s" % out[-300:])
+            def pip(args, what):
+                self.say("pip install %s" % " ".join(args))
+                p = subprocess.Popen([py, "-m", "pip", "install", "--disable-pip-version-check"] + args,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                     errors="replace")
+                for line in p.stdout:
+                    if self.cancel.is_set():
+                        p.kill()
+                        raise RuntimeError("cancelled")
+                    line = line.rstrip()
+                    if line and not line.startswith("  ") and "Requirement already satisfied" not in line:
+                        self.ui(lambda l=line: self.stage.configure(text=what + ": " + l[:90]))
+                if p.wait() != 0:
+                    raise RuntimeError("pip could not install %s" % what)
+            torch = ["torch", "torchvision", "torchaudio"]
+            if vendor == "nvidia":
+                for tag in TORCH_INDEXES:
+                    try:
+                        pip(torch + ["--index-url", "https://download.pytorch.org/whl/" + tag], "PyTorch (%s)" % tag)
+                        break
+                    except RuntimeError as e:
+                        if "cancelled" in str(e):
+                            raise
+                        self.say("PyTorch %s did not install, trying the next one..." % tag)
+                else:
+                    raise RuntimeError("PyTorch could not be installed")
+            elif vendor == "amd":
+                pip(torch + ["--index-url", "https://download.pytorch.org/whl/" + ROCM_INDEX], "PyTorch (ROCm)")
+            else:
+                self.say("No NVIDIA or AMD card was found: installing PyTorch for the CPU (pictures will be slow).")
+                pip(torch + ["--index-url", "https://download.pytorch.org/whl/cpu"], "PyTorch (CPU)")
+            pip(["-r", os.path.join(root, "requirements.txt")], "ComfyUI's libraries")
+            c = comfy_from_path(root)
+            if not c:
+                raise RuntimeError("ComfyUI was installed, but its main.py was not found in %s" % root)
+            self.say("ComfyUI is installed in %s" % root)
+            self.ui(self.comfy_choose_item, c, "(just installed)")
+        self.task("Installing ComfyUI", work)
+
     # ---------------------------------------------------------------- LM Studio
     def lms_find(self):
         def work():
@@ -977,24 +1142,28 @@ class Wizard:
         self.lms_refresh_models()
 
     def lms_browse(self):
-        path = filedialog.askopenfilename(title="Pick 'LM Studio.exe' (or lms.exe)", filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
-        if not path:
+        if WIN:
+            path = filedialog.askopenfilename(title="Pick 'LM Studio.exe' (or lms.exe)", filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
+        else:
+            path = filedialog.askopenfilename(title="Pick LM Studio (its .AppImage) or its 'lms' command line")
+        if not path and WIN:
             path = filedialog.askdirectory(title="...or pick the LM Studio folder")
         if not path:
             return
-        cand = path if path.lower().endswith("lms.exe") else lms_near(path)
+        cand = path if os.path.basename(path).lower() == LMS_NAME else lms_near(path)
         if not cand:
-            home = os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe")
-            cand = home if os.path.isfile(home) else None
+            cand = LMS_HOME if os.path.isfile(LMS_HOME) else None
         if not lms_ok(cand):
-            messagebox.showwarning("LM Studio", "LM Studio's command line (lms.exe) was not found there or does not answer.\n"
-                                   "Open LM Studio once, then try again.")
+            messagebox.showwarning("LM Studio", "LM Studio's command line (%s) was not found there or does not answer.\n"
+                                   "Open LM Studio once, then try again." % LMS_NAME)
             return
         self.lms_choose(cand)
 
     def lms_install(self):
         if self.lms and not messagebox.askyesno("LM Studio", "LM Studio is already set:\n%s\n\nInstall it again anyway?" % self.lms):
             return
+        if not WIN:
+            return self.lms_install_linux()
         folder = self.ask_folder("Folder to install LM Studio into", os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"))
         if not folder:
             return
@@ -1018,8 +1187,7 @@ class Wizard:
                 self.say("Setting up LM Studio's command line (lms bootstrap)...")
                 code, out = run([lms, "bootstrap"], 300)
                 self.say(out.strip()[-400:])
-            home = os.path.join(os.path.expanduser("~"), ".lmstudio", "bin", "lms.exe")
-            for cand in (home, lms):
+            for cand in (LMS_HOME, lms):
                 if lms_ok(cand):
                     self.ui(self.lms_choose, cand, "(just installed)")
                     return
@@ -1028,6 +1196,36 @@ class Wizard:
             app = os.path.join(folder, "LM Studio.exe")
             if os.path.isfile(app):
                 subprocess.Popen([app])
+        self.task("Installing LM Studio", work)
+
+    def lms_install_linux(self):
+        """LM Studio for Linux is one AppImage file: downloaded into a folder you pick and made runnable. Opened once,
+        it puts its command line (lms) in ~/.lmstudio/bin."""
+        folder = self.ask_folder("Folder to put LM Studio in", os.path.expanduser("~/Applications"))
+        if not folder:
+            return
+        app = os.path.join(folder, "LM-Studio.AppImage")
+        if not messagebox.askyesno("LM Studio", "Download LM Studio for Linux from lmstudio.ai (about 1 GB) into\n%s ?\n\n"
+                                   "By installing it you accept LM Studio's terms of use (lmstudio.ai)." % app):
+            return
+        def work():
+            os.makedirs(folder, exist_ok=True)
+            self.say("Downloading LM Studio...")
+            download(LMSTUDIO_APPIMAGE, app, lambda g, t: self.progress(g, t, "Downloading LM Studio"), self.cancel)
+            os.chmod(app, 0o755)
+            self.say("Opening LM Studio once, so it sets up its command line...")
+            try:
+                subprocess.Popen([app], start_new_session=True)
+            except OSError as e:
+                self.say("LM Studio could not be opened (%s). AppImages need FUSE: on Ubuntu, 'sudo apt install libfuse2'." % e)
+            for _ in range(60):
+                if lms_ok(LMS_HOME):
+                    self.say("LM Studio's command line is ready.")
+                    self.ui(self.lms_choose, LMS_HOME, "(just installed)")
+                    return
+                time.sleep(5)
+            self.say("LM Studio is downloaded to %s, but its command line is not there yet. Open LM Studio, wait until its "
+                     "window is up, then press 'Yes - find it'." % app)
         self.task("Installing LM Studio", work)
 
     def lms_refresh_models(self):
@@ -1263,7 +1461,7 @@ class Wizard:
         if c.get("python") and os.path.isfile(c["python"]):
             return c["python"]
         if c.get("kind") == "desktop":
-            p = os.path.join(os.path.expanduser("~"), "Documents", "ComfyUI", ".venv", "Scripts", "python.exe")
+            p = venv_python(os.path.join(os.path.expanduser("~"), "Documents", "ComfyUI", ".venv"))
             if os.path.isfile(p):
                 return p
         return None
@@ -1385,6 +1583,14 @@ class Wizard:
         self.ui(self._ffmpeg_ask)
 
     def _ffmpeg_ask(self):
+        if not WIN:                      # Linux: ffmpeg comes from the system's own packages
+            pm = next(((m, c) for m, c in (("apt-get", "sudo apt install ffmpeg"), ("dnf", "sudo dnf install ffmpeg"),
+                                           ("pacman", "sudo pacman -S ffmpeg"), ("zypper", "sudo zypper install ffmpeg"))
+                       if shutil.which(m)), (None, "your system's package manager"))
+            messagebox.showinfo("ffmpeg", "ffmpeg (used to look at videos) is not on this computer.\n\nInstall it with:\n\n"
+                                "%s\n\nthen press 'Check what is missing' again." % pm[1])
+            self.p_detail.configure(text="ffmpeg: not installed - install it with: %s" % pm[1])
+            return
         if not messagebox.askyesno("ffmpeg", "ffmpeg (used to look at videos) is not on this computer.\n\n"
                                    "Download it from gyan.dev (about 100 MB) into this program's 'tools' folder?"):
             self.p_detail.configure(text="ffmpeg: not installed - videos cannot be judged until it is")
@@ -1448,12 +1654,18 @@ class Wizard:
             self.make_shortcut(exe, "Programs")
         self.status(self.f_st, True, "saved")
         gui = os.path.join(HERE, "comfy_judge_gui.py")
-        pyw = os.path.join(HERE, "venv", "Scripts", "pythonw.exe")
+        pyw = venv_python(os.path.join(HERE, "venv"), windowless=True)
         if os.path.isfile(gui) and messagebox.askyesno("Setup", "Setup is finished. Open Conjure now?"):
             subprocess.Popen([pyw if os.path.isfile(pyw) else VENV_PY, gui], cwd=HERE)
             self.root.destroy()
 
     def make_launcher(self):
+        if not WIN:                           # Linux: conjure.sh comes with the program; it only needs to be runnable
+            sh = os.path.join(HERE, "conjure.sh")
+            if os.path.isfile(sh):
+                os.chmod(sh, 0o755)
+                return sh
+            return None
         """Build Conjure.exe next to the program with the C# compiler that comes with Windows (.NET Framework 4), so
         Conjure opens with a double-click and no console window. Returns its path, or None if it could not be built."""
         exe = os.path.join(HERE, "Conjure.exe")
@@ -1490,7 +1702,34 @@ class Wizard:
         self.say("Made Conjure.exe - double-click it to open Conjure.")
         return exe
 
+    def make_shortcut_linux(self, exe, where, folder=None):
+        """A .desktop file: on the desktop, or in the application menu (~/.local/share/applications)."""
+        name = "desktop shortcut" if where == "Desktop" else "application menu entry"
+        if not folder:
+            if where == "Desktop":
+                code, out = run(["xdg-user-dir", "DESKTOP"], 30)
+                folder = out.strip() if code == 0 and out.strip() else os.path.expanduser("~/Desktop")
+            else:
+                folder = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "applications")
+        target = exe or os.path.join(HERE, "conjure.sh")
+        icon = os.path.join(HERE, "conjure.png")
+        text = ("[Desktop Entry]\nType=Application\nName=Conjure\nComment=Make pictures and videos with ComfyUI\n"
+                "Exec=\"%s\"\nPath=%s\nIcon=%s\nTerminal=false\nCategories=Graphics;\n" % (target, HERE, icon))
+        try:
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, "conjure.desktop")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.chmod(path, 0o755)
+            if where == "Desktop" and shutil.which("gio"):       # GNOME only starts desktop files marked trusted
+                run(["gio", "set", path, "metadata::trusted", "true"], 30)
+            self.say("%s made: %s" % (name[0].upper() + name[1:], path))
+        except OSError as e:
+            self.say("Could not make the %s: %s" % (name, e))
+
     def make_shortcut(self, exe=None, where="Desktop", folder=None):
+        if not WIN:
+            return self.make_shortcut_linux(exe, where, folder)
         """A Conjure shortcut on the desktop (where="Desktop") or in the Start menu ("Programs": the user's own Start
         menu, so no administrator rights are needed). Windows says where those folders are (a desktop moved to
         OneDrive included); folder overrides that."""
@@ -1513,6 +1752,14 @@ class Wizard:
 
 def set_icon(root):
     """Conjure's icon in the setup's title bar and taskbar (not Python's), drawn at exactly the sizes Windows shows."""
+    if not WIN:                               # Linux: a PNG (window managers do not read .ico files)
+        try:
+            img = tk.PhotoImage(file=os.path.join(HERE, "conjure.png"))
+            root.iconphoto(True, img)
+            root._conjure_icon = img
+        except Exception:
+            pass
+        return
     ico = os.path.join(HERE, "conjure.ico")
     if not os.path.isfile(ico):
         return
@@ -1537,7 +1784,12 @@ def set_icon(root):
                     setattr(root, "_icon_%d" % which, h)
         except Exception:
             pass
-    root.after(50, exact)
+    def on_map(e):                            # once the window's frame exists (see the program's main window)
+        if e.widget is root and not getattr(root, "_icons_done", False):
+            root._icons_done = True
+            root.after_idle(exact)
+            root.after(1500, exact)
+    root.bind("<Map>", on_map, add="+")
 
 
 def main():

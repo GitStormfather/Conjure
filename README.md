@@ -84,6 +84,29 @@ The setup:
 Nothing is downloaded without asking first. You can run `Setup.bat` again at any time (or *Settings > Run setup again*
 in the program) to change any of it.
 
+### Linux (not tested yet)
+
+Conjure has a Linux version of the installer and setup, but **it has not been tested on Linux yet**: expect rough edges,
+and please report what goes wrong. It needs a Python 3.10-3.13 with tkinter and venv (on Ubuntu:
+`sudo apt install python3 python3-tk python3-venv`).
+
+1. Download **`conjure-linux-install.sh`** from the [Releases page](https://github.com/GitStormfather/Conjure/releases/latest)
+   and run it in a terminal: `sh conjure-linux-install.sh`. It asks for a folder (`~/Conjure` if you just press
+   Enter), unpacks Conjure there and opens the setup. *Without the installer:* download the ZIP, unzip it and run
+   `./setup.sh`.
+2. The setup window is the same as on Windows, with these differences:
+   - **ComfyUI:** if you have none, it downloads ComfyUI's source from GitHub, makes its own Python environment and
+     installs PyTorch for your card (CUDA for NVIDIA, ROCm for AMD, otherwise the slow CPU build) and ComfyUI's
+     libraries. There is no ComfyUI Portable on Linux.
+   - **LM Studio:** downloads LM Studio's AppImage into a folder you pick and opens it once, which sets up its `lms`
+     command line. AppImages need FUSE (on Ubuntu: `sudo apt install libfuse2`).
+   - **ffmpeg:** comes from your system's packages; the setup shows the command (for example `sudo apt install ffmpeg`).
+   - **Shortcuts:** a desktop shortcut and an application menu entry (`.desktop` files).
+3. Start Conjure from the menu, or with `./conjure.sh` (`./conjure-cli.sh` for the command line).
+
+Other Linux differences: notifications use `notify-send`, video sound plays through `paplay`, `pw-play` or `aplay`,
+and **Folder** selects the file only in file managers that can (GNOME Files, Dolphin, Nemo); others just open the folder.
+
 ### Disk space
 
 Only what your computer does not have yet is downloaded. Sizes are rough estimates:
@@ -218,7 +241,7 @@ from your next run.
 
 ## What you need
 
-- Windows 10 or 11 (64-bit)
+- Windows 10 or 11 (64-bit), or Linux (64-bit; not tested yet - see [Linux](#linux-not-tested-yet))
 - A graphics card with enough memory for the models you use. NVIDIA works best; 12-16 GB is comfortable for video.
   It has so far been tested only on an NVIDIA card. With other cards (AMD, Intel, Apple) the card's memory is read from
   ComfyUI itself; the NVFP4 check (RTX 50-series only) needs an NVIDIA card to know the card's generation.
@@ -288,9 +311,9 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 
 | File | What it is |
 |---|---|
-| `Setup.bat`, `setup/`, `setup_wizard.py` | the setup (`setup/installer.cs` and `setup/build_installer.py` make `ConjureSetup.exe`; `setup/model_suggestions.json` lists the suggested models) |
-| `Conjure.exe` (made by the setup from `setup/launcher.cs`), `Conjure.bat`, `comfy_judge_gui.py` | the program's window |
-| `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
+| `Setup.bat`, `setup.sh`, `setup/`, `setup_wizard.py` | the setup (`setup/installer.cs`, `setup/linux_installer_head.sh` and `setup/build_installer.py` make `ConjureSetup.exe` and `conjure-linux-install.sh`; `setup/model_suggestions.json` lists the suggested models) |
+| `Conjure.exe` (made by the setup from `setup/launcher.cs`), `Conjure.bat`, `conjure.sh`, `comfy_judge_gui.py` | the program's window |
+| `Conjure_CLI.bat`, `conjure-cli.sh`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
 | `comfy_civitai.py` | learns each model's prompt format from real prompts made with it |
 | `video_player.py` | plays videos inside the window (picture with PyAV, sound with Windows' own player) |

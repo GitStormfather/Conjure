@@ -4,10 +4,11 @@ video_player.py - plays a video inside a Tk window: picture and sound, pause, ju
 slower or faster (the sound then plays slower or faster too, so its pitch goes down or up).
 
 Frames are decoded with PyAV on a background thread and shown on a Tk Label; the sound is decoded once into a WAV file
-and played with Windows' own winsound, restarted from the right point after a pause or a jump. Without PyAV (or on a
-system without winsound) available() is False and the caller opens the video in the system's player instead.
+and played with Windows' own winsound (on Linux, with the system's paplay, pw-play or aplay: not tested yet),
+restarted from the right point after a pause or a jump. Without PyAV available() is False and the caller opens the
+video in the system's player instead; without a way to play sound the picture plays silently.
 """
-import os, queue, tempfile, threading, time, wave
+import os, queue, shutil, subprocess, tempfile, threading, time, wave
 import tkinter as tk
 
 try:
@@ -19,6 +20,8 @@ try:
     import winsound
 except Exception:
     winsound = None
+# Linux: the first of these sound players the system has (PulseAudio, PipeWire, ALSA)
+LINUX_PLAYER = None if winsound is not None else next(([p] for p in ("paplay", "pw-play", "aplay") if shutil.which(p)), None)
 
 
 def available():
@@ -31,7 +34,8 @@ class Player:
     def __init__(self, label, path, width, height, on_progress=None, sound=True):
         self.label, self.path, self.w, self.h = label, path, width, height
         self.on_progress = on_progress or (lambda *a: None)
-        self.sound = sound and winsound is not None
+        self.sound = sound and (winsound is not None or LINUX_PLAYER is not None)
+        self.proc = None                    # Linux: the process playing the sound
         self.duration, self.pos, self.playing = 0.0, 0.0, False
         self.frames, self.gen, self.photo, self.after_id = queue.Queue(maxsize=24), 0, None, None
         self.wav, self.pcm, self.rate, self.channels = None, b"", 0, 2
@@ -82,11 +86,24 @@ class Player:
             w.writeframes(self.pcm[start:])
         self._stop_sound()
         self.wav = path
-        winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        if winsound is not None:
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        else:
+            try:
+                self.proc = subprocess.Popen(LINUX_PLAYER + [path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.sound = False
 
     def _stop_sound(self):
         if winsound is not None:
             winsound.PlaySound(None, winsound.SND_PURGE)
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+            self.proc = None
         if self.wav:
             try: os.remove(self.wav)
             except OSError: pass        # still open for a moment: removed at the next start, or left in temp
