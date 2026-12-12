@@ -1,10 +1,12 @@
-# Checks Conjure's Linux installer and setup on a fresh Ubuntu machine, on every push. There is no graphics card,
+# Checks Conjure's Linux installer and setup on a fresh Ubuntu machine, on every push that changes more than the docs. There is no graphics card,
 # ComfyUI or LM Studio here: it checks that the Linux parts install, open and give sensible answers.
 name: Linux installer and setup
 
 on:
   push:
+    paths-ignore: ['**.md', 'LICENSE']   # docs only: nothing that can break on Linux
   pull_request:
+    paths-ignore: ['**.md', 'LICENSE']
   workflow_dispatch:
 
 jobs:
