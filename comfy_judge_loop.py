@@ -3816,6 +3816,27 @@ def find_download(pick, folder):
     return ""
 
 
+def suggestion_about(pick):
+    """What a suggested model is, for the download question. A Civitai description often opens with something that
+    is not about the model (where it was trained, a site to run it on, a thank-you), so it is evidence for a written
+    description, not the description itself; without the LM Studio model, the plain facts of its Civitai entry."""
+    kind = str(pick.get("kind") or "model").replace("LORA", "LoRA").replace("Checkpoint", "checkpoint model")
+    base = pick.get("base_model") or ""
+    plain = "A %s%s, called \"%s\" on Civitai%s." % (
+        kind, (" for " + base) if base else "", pick.get("name") or pick.get("file"),
+        ("; tagged " + ", ".join(t for t in pick.get("tags") or [] if t)[:120]) if pick.get("tags") else "")
+    evidence = ("ITS CIVITAI ENTRY: name %r; type %s; made for the base model %s; tags %s; trigger words %s; the start of "
+                "its description (it may be about the website, the training service or thanks rather than the model - "
+                "use only what it says about the model): %r" % (
+                    pick.get("name"), pick.get("kind"), base or "not given", ", ".join(pick.get("tags") or []) or "none",
+                    ", ".join(pick.get("trigger_words") or []) or "none", str(pick.get("about") or "")[:600]))
+    try:
+        about = comfy_facts.describe(pick.get("file") or pick.get("name") or "", evidence, ask=bool(LMS_LOADED))
+    except Exception:
+        about = ""
+    return about or plain
+
+
 def ask_user_model(run_dir, pick, folder, note=""):
     """Offer one suggested model in the window (or console) and wait up to suggest_wait_s for an answer.
     Returns "continue" (it is downloaded), "deny", or "timeout"."""
@@ -3824,7 +3845,7 @@ def ask_user_model(run_dir, pick, folder, note=""):
         if os.path.isfile(f): os.remove(f)
     spec = {"suggestion": True, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
             "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"], "sha256": pick.get("sha256"),
-            "about": str(pick.get("about") or "")[:300],
+            "about": suggestion_about(pick)[:300],
             "why": "%s%s - %s%s" % (note, pick["name"], pick.get("why") or "made for what keeps failing",
                                   (" (a different model family: the run builds a new workflow for it, and asks for its own "
                                    "text encoder and VAE if they are not installed, each checked to fit this computer)")

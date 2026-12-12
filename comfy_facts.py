@@ -292,7 +292,9 @@ def describe(name, evidence="", ask=True):
         return have or ""
     r = ASK("A model file for ComfyUI: %s\n%s\n\nIn one or two plain sentences for someone deciding whether to "
             "download it: what is it and what does it do (what it makes, from what input, which model it belongs to)? "
-            "Say only what the evidence or your knowledge supports. JSON {\"about\": ...}" % (_key(name), _evidence(name, evidence)),
+            "Say only what the evidence or your knowledge supports, in your own words; leave out anything that is not "
+            "about the model itself (where or how it was trained, websites or services to run it on, thanks, "
+            "promotions). JSON {\"about\": ...}" % (_key(name), _evidence(name, evidence)),
             ABOUT_SCHEMA)
     about = str((r or {}).get("about") or "").strip()
     if about:
