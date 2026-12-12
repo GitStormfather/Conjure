@@ -33,7 +33,7 @@ The setup finds them (or you point at them) and only installs what is missing.
 - **Much slower than doing it yourself, if you already know ComfyUI.** Conjure works things out by trying: building a
   workflow usually takes a few minutes, and each round then makes several results, judges them and changes
   something. A picture an experienced ComfyUI user would make in a minute or two often takes Conjure 5 or more
-  minutes, and a video 10 or more. It gets faster as it learns (a workflow that worked is reused next time), but it
+  minutes, and a video longer still. It gets faster as it learns (a workflow that worked is reused next time), but it
   trades speed for not needing any knowledge or work from you.
 - **It can only be as good as your models.** It picks the best of what you have installed (and can suggest
   downloads), but a request your models cannot draw well stays hard: the AI judge then keeps it from calling a weak
