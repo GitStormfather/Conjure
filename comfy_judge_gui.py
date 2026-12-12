@@ -1882,11 +1882,35 @@ class App:
             self._progress(0.5 + 0.45 * (it["cand"] + 1) / max(1, self._per_round()))
             self._mark_best()
             return True
-        m = re.match(r"\s*(visual=[\d.]+ audio=[\d.]+)", s)
+        m = re.match(r"\s*match=([\d.]+) quality=([\d.]+)(?: \((\d+) defect\(s\): ([^)]*)\))?", s)
+        if m and self.items:
+            # the score is the lower of how well it matches the request and how free of flaws it is: say which
+            last = [i for i in self.items if i["round"] == self.round and isinstance(i.get("score"), float)]
+            if last:
+                it = last[-1]
+                match, quality = float(m.group(1)), float(m.group(2))
+                if m.group(3):
+                    flaws = "%s flaw(s) found (%s): picture quality %.1f" % (m.group(3), m.group(4), quality)
+                    it["notes"] = flaws if it.get("notes") == "No problems found." else "%s; %s" % (it.get("notes"), flaws)
+                    if match > quality:
+                        it["notes"] += " - it matches the request (%.1f), so the flaws set the score" % match
+            return True
+        m = re.match(r"\s*visual=([\d.]+) audio=([\d.]+)", s)
         if m and self.items:
             last = [i for i in self.items if i["round"] == self.round and isinstance(i.get("score"), float)]
             if last:
-                last[-1]["notes"] = (last[-1].get("notes") or "") + "  (" + m.group(1).replace("=", " ") + ")"
+                last[-1]["notes"] = (last[-1].get("notes") or "") + "  (matches the request: picture %s, sound %s)" % (
+                    m.group(1), m.group(2))
+        m = re.match(r"\s*looked again at cand (\d+): (.+?) -> ([\d.]+)", s)
+        if m:
+            it = self._item(self.round, int(m.group(1)))
+            if isinstance(it.get("score"), float) and float(m.group(3)) != it["score"]:
+                # the first look's flaws no longer hold: the final verdict is in results.json (Why this score)
+                it["notes"] = "Looked at again (%s): score now %s - see Why this score for the final verdict" % (
+                    m.group(2), m.group(3))
+            it["score"] = float(m.group(3))
+            self._mark_best()
+            return True
         m = re.match(r"\s*why: (.+)", s)
         if m and self.items:
             last = [i for i in self.items if i["round"] == self.round and isinstance(i.get("score"), float)]
