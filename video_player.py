@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-video_player.py - plays a video inside a Tk window: picture and sound, pause, and jumping to any point.
+video_player.py - plays a video inside a Tk window: picture and sound, pause, jumping to any point, and playing
+slower or faster (the sound then plays slower or faster too, so its pitch goes down or up).
 
 Frames are decoded with PyAV on a background thread and shown on a Tk Label; the sound is decoded once into a WAV file
 and played with Windows' own winsound, restarted from the right point after a pause or a jump. Without PyAV (or on a
@@ -34,7 +35,8 @@ class Player:
         self.duration, self.pos, self.playing = 0.0, 0.0, False
         self.frames, self.gen, self.photo, self.after_id = queue.Queue(maxsize=24), 0, None, None
         self.wav, self.pcm, self.rate, self.channels = None, b"", 0, 2
-        self.t0 = 0.0                       # wall-clock time that position 0 would have had
+        self.t0 = 0.0                       # wall-clock time that position 0 would have had (at this speed)
+        self.speed = 1.0
         self.closed = False
         with av.open(path) as c:
             vs = c.streams.video[0]
@@ -75,8 +77,8 @@ class Player:
             return
         fd, path = tempfile.mkstemp(suffix=".wav", prefix="conjure_play_")
         os.close(fd)
-        with wave.open(path, "wb") as w:
-            w.setnchannels(2); w.setsampwidth(2); w.setframerate(self.rate)
+        with wave.open(path, "wb") as w:              # played at another rate, the sound keeps up with the speed
+            w.setnchannels(2); w.setsampwidth(2); w.setframerate(max(1000, int(round(self.rate * self.speed))))
             w.writeframes(self.pcm[start:])
         self._stop_sound()
         self.wav = path
@@ -117,7 +119,7 @@ class Player:
             self.frames.put((gen, None, None))
 
     def position(self):
-        return max(0.0, time.time() - self.t0) if self.playing else self.pos
+        return max(0.0, (time.time() - self.t0) * self.speed) if self.playing else self.pos
 
     def play(self, start=None):
         if self.closed:
@@ -127,7 +129,7 @@ class Player:
             start = 0.0                                   # at the end: play again from the start
         self.gen += 1
         self.frames = queue.Queue(maxsize=24)
-        self.pos, self.playing, self.t0 = start, True, time.time() - start
+        self.pos, self.playing, self.t0 = start, True, time.time() - start / self.speed
         threading.Thread(target=self._decode, args=(self.gen, start), daemon=True).start()
         if not getattr(self, "pause_after_first", False):
             self._sound_from(start)
@@ -139,6 +141,18 @@ class Player:
             self.gen += 1
             self._stop_sound()
             self.on_progress(self.pos, self.duration, False)
+
+    def set_speed(self, speed):
+        """Play at this many times normal speed (0.25 to 2): carries on from where it is."""
+        speed = max(0.1, min(4.0, float(speed)))
+        if speed == self.speed:
+            return
+        if self.playing:
+            now = self.position()
+            self.speed, self.t0 = speed, time.time() - now / speed
+            self._sound_from(now)
+        else:
+            self.speed = speed
 
     def toggle(self):
         self.pause() if self.playing else self.play()
@@ -227,8 +241,39 @@ class SeekBar(tk.Canvas):
         self.on_seek(max(0.0, min(1.0, e.x / float(w))))
 
 
+class IconButton(tk.Canvas):
+    """A round-cornered button showing a play or pause symbol."""
+
+    def __init__(self, master, command, bg="#111", fg="#ddd", size=30):
+        super().__init__(master, width=size, height=size, bg=bg, highlightthickness=0, cursor="hand2")
+        self.fg, self.size, self.state = fg, size, None
+        self.bind("<Button-1>", lambda e: command())
+        self.show("pause")
+
+    def show(self, state):
+        if state == self.state:
+            return
+        self.state = state
+        self.delete("all")
+        s = self.size
+        if state == "play":                    # a triangle pointing right
+            self.create_polygon(s * 0.32, s * 0.22, s * 0.32, s * 0.78, s * 0.80, s * 0.50, fill=self.fg, outline="")
+        else:                                  # two bars
+            w = s * 0.16
+            for x in (s * 0.28, s * 0.56):
+                self.create_rectangle(x, s * 0.24, x + w, s * 0.76, fill=self.fg, outline="")
+
+
+SPEEDS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+
+
+def speed_text(v):
+    return ("%g" % v) + "\u00d7"                 # 0.5x, 1x, 2x
+
+
 class PlayerWindow(tk.Toplevel):
-    """A larger player in its own window: click the picture or press Space to play / pause, click the bar to jump."""
+    """A larger player in its own window: click the picture or press Space to play / pause, click the bar to jump,
+    the speed button (or the - and + keys) to play slower or faster."""
 
     def __init__(self, root, path, title="", bg="#111", fg="#ddd", accent="#7c5cff", font=("Segoe UI", 9)):
         super().__init__(root)
@@ -236,26 +281,53 @@ class PlayerWindow(tk.Toplevel):
         self.configure(bg=bg)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = min(1280, int(sw * 0.8)), min(800, int(sh * 0.75))
-        self.geometry("%dx%d" % (w, h + 44))
+        self.geometry("%dx%d" % (w, h + 46))
         self.pic = tk.Label(self, bg="#000", fg=fg, text="loading...", cursor="hand2")
         self.pic.pack(fill="both", expand=True)
         bar = tk.Frame(self, bg=bg)
         bar.pack(fill="x")
-        self.btn = tk.Label(bar, text="Pause", bg=bg, fg=fg, font=font, cursor="hand2", width=6)
+        self.btn = IconButton(bar, lambda: self.player.toggle(), bg=bg, fg=fg)
         self.btn.pack(side="left", padx=8, pady=8)
+        self.speed_btn = tk.Label(bar, text=speed_text(1.0), bg=bg, fg=fg, font=(font[0], font[1], "bold"),
+                                  cursor="hand2", width=5)
+        self.speed_btn.pack(side="right", padx=(0, 8))
+        self.speed_btn.bind("<Button-1>", self._speed_menu)
         self.time = tk.Label(bar, text="", bg=bg, fg=fg, font=font)
         self.time.pack(side="right", padx=8)
         self.seek = SeekBar(bar, lambda f: self.player.seek(f * self.player.duration), fg=accent)
         self.seek.pack(side="left", fill="x", expand=True, padx=4)
+        self.menu = tk.Menu(self, tearoff=0, bg="#1c1c1f", fg=fg, activebackground=accent, activeforeground="#fff")
+        self.speed_var = tk.DoubleVar(value=1.0)
+        for v in SPEEDS:
+            self.menu.add_radiobutton(label=speed_text(v) + ("  (normal)" if v == 1.0 else ""), value=v,
+                                      variable=self.speed_var, command=lambda v=v: self.set_speed(v))
         self.player = Player(self.pic, path, w, h, self._progress)
-        for wdg in (self.pic, self.btn):
-            wdg.bind("<Button-1>", lambda e: self.player.toggle())
+        self.pic.bind("<Button-1>", lambda e: self.player.toggle())
         self.bind("<space>", lambda e: self.player.toggle())
+        for keys, step in ((("<minus>", "<KP_Subtract>", "<less>", "<comma>"), -1),
+                           (("<plus>", "<equal>", "<KP_Add>", "<greater>", "<period>"), 1)):
+            for k in keys:
+                self.bind(k, lambda e, step=step: self.step_speed(step))
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(50, self.player.play)
 
+    def _speed_menu(self, e):
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
+
+    def set_speed(self, v):
+        self.player.set_speed(v)
+        self.speed_var.set(v)
+        self.speed_btn.configure(text=speed_text(v))
+
+    def step_speed(self, step):
+        cur = min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - self.player.speed))
+        self.set_speed(SPEEDS[max(0, min(len(SPEEDS) - 1, cur + step))])
+
     def _progress(self, pos, dur, playing):
-        self.btn.configure(text="Pause" if playing else "Play")
+        self.btn.show("pause" if playing else "play")
         self.time.configure(text="%s / %s" % (clock(pos), clock(dur)))
         self.seek.set(pos / dur if dur else 0)
 
