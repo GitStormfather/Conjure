@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: What a Linux user installs first (Python with tkinter and venv), and a virtual screen
         run: sudo apt-get update && sudo apt-get install -y python3 python3-tk python3-venv xvfb

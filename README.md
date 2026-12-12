@@ -86,8 +86,10 @@ in the program) to change any of it.
 
 ### Linux (not tested yet)
 
-Conjure has a Linux version of the installer and setup, but **it has not been tested on Linux yet**: expect rough edges,
-and please report what goes wrong. It needs a Python 3.10 or newer with tkinter and venv (on Ubuntu:
+Conjure has a Linux version of the installer and setup, but **it has not been tested on a real Linux computer yet**:
+expect rough edges, and please report what goes wrong. An [automatic test](https://github.com/GitStormfather/Conjure/actions/workflows/linux.yml)
+on a fresh Ubuntu machine with no graphics card installs Conjure with the installer, checks the Linux parts and opens the
+setup and Conjure's window each time the code changes; making pictures and videos on Linux has not been tried. It needs a Python 3.10 or newer with tkinter and venv (on Ubuntu:
 `sudo apt install python3 python3-tk python3-venv`).
 
 1. Download **`conjure-linux-install.sh`** from the [Releases page](https://github.com/GitStormfather/Conjure/releases/latest)
