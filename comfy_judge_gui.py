@@ -56,6 +56,17 @@ def open_path(path):
         os.startfile(path)
 
 
+def show_in_folder(path, folder=None):
+    """Open the folder a file is in with that file selected (Windows Explorer); just the folder when the file is not
+    there (yet)."""
+    if path and os.path.isfile(path):
+        if os.name == "nt":
+            subprocess.Popen('explorer /select,"%s"' % os.path.normpath(path))
+            return
+        path = os.path.dirname(path)
+    open_path(folder or (os.path.dirname(path) if path and not os.path.isdir(path) else path))
+
+
 def read_settings(path):
     """The settings the run will use: the script's defaults with the settings file on top."""
     cfg = dict(judge.CFG) if judge else {}
@@ -470,7 +481,7 @@ class DownloadCard(tk.Frame):
 
     def open_folder(self):
         os.makedirs(self.req["folder"], exist_ok=True)
-        open_path(self.req["folder"])
+        show_in_folder(self.dest, self.req["folder"])         # the file selected once it is there
 
     def start_download(self):
         if self.dl or not self.link:
@@ -1377,7 +1388,7 @@ class App:
     def open_selected_folder(self):
         if self.selected:
             f = self.selected.get("file") or ""
-            open_path(self.selected.get("dir") or (os.path.dirname(f) if f else self.run_dir))
+            show_in_folder(f, self.selected.get("dir") or (os.path.dirname(f) if f else self.run_dir))
 
     def reuse_selected(self):
         if self.selected and self.view == "library":
