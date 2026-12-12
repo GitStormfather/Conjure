@@ -1,8 +1,11 @@
 #!/bin/sh
 # Conjure setup for Linux (not tested yet): finds a Python 3.10-3.13 with tkinter and venv, makes the program's own
 # environment (venv) on top of it, then opens the setup window - the same window as on Windows.
+# --no-window: only make the environment, do not open the setup window (used by the automatic Linux test)
 cd "$(dirname "$0")" || exit 1
 APP="$(pwd)"
+NO_WINDOW=0
+[ "$1" = "--no-window" ] && NO_WINDOW=1
 VENV_PY="$APP/venv/bin/python"
 
 probe='import sys, importlib.util as u
@@ -40,5 +43,6 @@ else
     echo "Making the program's environment in $APP/venv ..."
     "$best" -m venv --system-site-packages "$APP/venv" || { echo "Could not make the venv folder with $best."; exit 1; }
 fi
+[ "$NO_WINDOW" = 1 ] && { echo "The environment is ready: $APP/venv"; exit 0; }
 echo "Opening the setup window..."
 exec "$VENV_PY" "$APP/setup_wizard.py"

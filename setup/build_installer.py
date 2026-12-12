@@ -4,7 +4,8 @@ new user (for example as a GitHub release download).
 It packs the program files of the current commit (git archive: only what is committed, never your settings, runs or
 what the program learned) into the installer, compiled with the C# compiler that comes with Windows. The Linux one is a shell script with the program's files
 packed on after it (a .tar.gz), so it needs nothing but sh and tar to unpack.
-Run from the program folder:  venv\\Scripts\\python.exe setup\\build_installer.py"""
+Run from the program folder:  venv\\Scripts\\python.exe setup\\build_installer.py
+--linux-only builds only the Linux one (it needs no C# compiler, so it also works on Linux)."""
 import os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,20 +29,22 @@ def main():
     out_dir = os.path.join(HERE, "dist")
     os.makedirs(out_dir, exist_ok=True)
     exe = os.path.join(out_dir, "ConjureSetup.exe")
-    with tempfile.TemporaryDirectory() as tmp:
-        z = os.path.join(tmp, "conjure.zip")
-        r = subprocess.run(["git", "archive", "--format=zip", "-o", z, "HEAD"], cwd=HERE)
-        if r.returncode != 0 or not os.path.isfile(z):
-            sys.exit("git archive failed")
-        cmd = [csc(), "/nologo", "/target:winexe", "/optimize+", "/out:" + exe,
-               "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
-               "/reference:System.IO.Compression.dll", "/reference:System.IO.Compression.FileSystem.dll",
-               "/resource:%s,conjure.zip" % z,
-               "/win32icon:" + os.path.join(HERE, "conjure.ico"), os.path.join(HERE, "setup", "installer.cs")]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit("The installer did not compile:\n" + r.stdout + r.stderr)
-    print("Built %s (%.1f MB) from commit %s" % (exe, os.path.getsize(exe) / 1e6, rev))
+    linux_only = "--linux-only" in sys.argv[1:]
+    if not linux_only:
+        with tempfile.TemporaryDirectory() as tmp:
+            z = os.path.join(tmp, "conjure.zip")
+            r = subprocess.run(["git", "archive", "--format=zip", "-o", z, "HEAD"], cwd=HERE)
+            if r.returncode != 0 or not os.path.isfile(z):
+                sys.exit("git archive failed")
+            cmd = [csc(), "/nologo", "/target:winexe", "/optimize+", "/out:" + exe,
+                   "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
+                   "/reference:System.IO.Compression.dll", "/reference:System.IO.Compression.FileSystem.dll",
+                   "/resource:%s,conjure.zip" % z,
+                   "/win32icon:" + os.path.join(HERE, "conjure.ico"), os.path.join(HERE, "setup", "installer.cs")]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                sys.exit("The installer did not compile:\n" + r.stdout + r.stderr)
+        print("Built %s (%.1f MB) from commit %s" % (exe, os.path.getsize(exe) / 1e6, rev))
     linux = os.path.join(out_dir, "conjure-linux-install.sh")
     with open(os.path.join(HERE, "setup", "linux_installer_head.sh"), "rb") as fh:
         head = fh.read().replace(b"\r\n", b"\n")
