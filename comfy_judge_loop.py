@@ -2663,6 +2663,14 @@ def drop_camera_complaints(v, goal, motion):
     return out
 
 
+def user_said(c):
+    """The key a correction's comment is passed on under: the Disagree box asks what was wrong with a result scored
+    lower than the judge did, and what was right with one scored higher."""
+    j = c.get("judge_score")
+    return ("what_the_user_says_was_RIGHT_with_it" if isinstance(j, (int, float)) and c["user_score"] > j
+            else "what_the_user_says_was_WRONG_with_it")
+
+
 def user_corrections(results):
     """Apply the scores you gave with the window's Disagree button to this run's results (they replace the judge's).
     Returns the results changed since the last call."""
@@ -2684,7 +2692,9 @@ def user_corrections(results):
         if c["user_score"] >= CFG["pass_threshold"]:      # you say it is good: the judge's complaints do not count
             c["missing"], c["wrong"] = [], []
         else:
-            c["missing"] = ["the user says: " + c["user_why"]] + list(c.get("judge_missing") or [])
+            lower = not isinstance(c["judge_score"], (int, float)) or c["user_score"] < c["judge_score"]
+            c["missing"] = ((["the user says this was WRONG with this result (do not aim for it): " + c["user_why"]] if lower else [])
+                            + list(c.get("judge_missing") or []))
             c["wrong"] = list(c.get("judge_wrong") or [])
         c["reason"] = "your score (the judge gave %s): %s" % (
             "%.1f" % c["judge_score"] if isinstance(c["judge_score"], (int, float)) else "none", c["user_why"])
@@ -4151,7 +4161,12 @@ def propose_next(goal, history, best, wf, info, picks, task):
                 ", ".join(str(x) for x in h.get("loras") or []) or "none",
                 h.get("note") or "; ".join(str(x) for x in h.get("changes_made") or [])[:200]))
         elif h.get("user_corrections"):
-            rounds.append("the user corrected scores: %s" % json.dumps(h["user_corrections"], ensure_ascii=False)[:400])
+            for c in h["user_corrections"]:         # each in full (to 400 characters): cutting the list short loses whole comments
+                js = c.get("judge_score")
+                say = next((k for k in c if k.startswith("what_the_user_says")), "")
+                rounds.append("the user scored %s %s (the judge gave %s). What was %s with it, in the user's words: %s" % (
+                    c.get("result", "a result"), c.get("user_score"), js if js is not None else "none",
+                    "RIGHT" if "RIGHT" in say else "WRONG", str(c.get(say) or "")[:400]))
         elif h.get("note"):
             rounds.append(str(h["note"])[:200])
     try:
@@ -4209,7 +4224,9 @@ def propose_next(goal, history, best, wf, info, picks, task):
             "what fails), exactly as listed; download = the number of the listed model to download first, or -1; "
             "prompt_idea = how to word the prompt differently, or an empty string." % (
                 goal, used, tried_text, best["score"], "; ".join(str(x) for x in list(best.get("missing") or []) + list(best.get("wrong") or []))[:500],
-                "\n".join(rounds)[:3000] or "(none)", "\n".join(models) or "(unknown)", used, "\n".join(loras) or "(none)", offers))
+                ("\n".join(rounds) if len("\n".join(rounds)) <= 8000 else "(earlier rounds left out)\n" + "\n".join(rounds)[-8000:]) or "(none)", "\n".join(models) or "(unknown)", used, "\n".join(loras) or "(none)", offers))
+    if any(h.get("user_corrections") for h in history):
+        text += "\n" + USER_NOTE
     listed = {m.split(" (")[0] for m in models} | {used}
     all_loras = installed_loras(info)
 
@@ -4922,6 +4939,12 @@ def apply_changes(wf, changes, info):
             print("  rejected change %s: %s" % (c, e))
     return applied
 
+USER_NOTE = ("The user's comments on results (a corrected score with a reason) say what was WRONG with that result "
+             "(when they scored it lower than the judge) or what was RIGHT with it (when they scored it higher). They "
+             "describe that result; they never change what the request asks for. Never aim for what the user says was "
+             "wrong. If a comment seems to ask for something the request does not, follow the request.")
+
+
 PLAN_INSTRUCTIONS = """You are tuning a ComfyUI generation so its output matches the request.
 USER REQUEST: {goal}
 MODEL FILES: {models}
@@ -4930,6 +4953,7 @@ VERDICTS FOR THAT ROUND: {verdicts}
 HISTORY, oldest first. Each round shows what was changed and why, then the score and problems that resulted.
 Compare rounds to learn what helped or hurt (different seeds also cause differences); do not repeat what failed:
 {history}
+{user_note}
 BEST SO FAR (your changes are applied on top of this): {best}
 SETTINGS YOU MAY CHANGE (current value, and valid options or range): {settings}
 A sampler setting marked works_with_this_model lists the values known to work with this model: other values are refused
@@ -5103,7 +5127,7 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
         goal=goal, seed=best.get("seed"), in_use=json.dumps(used_loras(wf)),
         loras=json.dumps({k: v for k, v in fitting_loras(wf, catalog).items() if not lora_relevant(k, v, goal)}, ensure_ascii=False), targets=json.dumps(model_targets(wf)), models=", ".join(model_names(wf, False) + model_names(wf, True)) or "unknown",
         verdicts=json.dumps(verdicts, ensure_ascii=False), history=json.dumps(history, ensure_ascii=False),
-        best=json.dumps(best, ensure_ascii=False), settings=json.dumps(describe_settings(wf, info)))
+        best=json.dumps(best, ensure_ascii=False), settings=json.dumps(describe_settings(wf, info)), user_note=USER_NOTE)
     text += SYNTAX_NOTE.format(**SYNTAX).replace("suggested_prompt", "prompt")
     if similar:
         text += SIMILAR_NOTE % "\n".join("- (%s) %s" % (x["from"], x["prompt"]) for x in similar)
@@ -5867,7 +5891,7 @@ def main():
         if fixed:
             history.append({"round": resumed["last_round"], "user_corrections": [
                 {"result": "round %d output %d" % (c["round"], c["cand"]), "judge_score": c.get("judge_score"),
-                 "user_score": c["user_score"], "user_says": c["user_why"]} for c in fixed]})
+                 "user_score": c["user_score"], user_said(c): c["user_why"]} for c in fixed]})
         first_round = resumed["last_round"] + 1
         if first_round > CFG["max_rounds"]:               # it had used all its rounds: give it as many again
             CFG["max_rounds"] = resumed["last_round"] + CFG["max_rounds"]
@@ -6166,7 +6190,7 @@ def main():
                     stage_best = max(pool, key=lambda c: c["score"])
                 history.append({"round": rnd, "user_corrections": [
                     {"result": "round %d output %d" % (c["round"], c["cand"]), "judge_score": c.get("judge_score"),
-                     "user_score": c["user_score"], "user_says": c["user_why"]} for c in fixed]})
+                     "user_score": c["user_score"], user_said(c): c["user_why"]} for c in fixed]})
             if best is None or rnd_best["score"] > best["score"]:
                 best, best_wf = rnd_best, graphs[rnd_best["file"]]
             if stage_best is None or cleared_stall(stage_best, rnd_best, CFG["pass_threshold"]):

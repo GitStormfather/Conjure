@@ -34,7 +34,8 @@ The setup finds them (or you point at them) and only installs what is missing.
   workflow usually takes a few minutes, and each round then makes several results, judges them and changes
   something. A picture an experienced ComfyUI user would make in a minute or two often takes Conjure 5 or more
   minutes, and a video longer still. It gets faster as it learns (a workflow that worked is reused next time), but it
-  trades speed for not needing any knowledge or work from you.
+  trades speed for not needing any knowledge or work from you. (Even experienced ComfyUI users may find it worth
+  it: it does the work on its own, so you can leave it running and come back to the results.)
 - **It can only be as good as your models.** It picks the best of what you have installed (and can suggest
   downloads), but a request your models cannot draw well stays hard: the AI judge then keeps it from calling a weak
   result good, and you get the best attempt.
@@ -269,7 +270,8 @@ first time (and `Conjure.bat` still works too).
 - **+ Picture** adds a picture of your own. With **Image** chosen it is edited as you describe; with **Video** the
   video starts from it.
 - **Edit this picture** / **Make a video from this picture** do the same with the selected result.
-- **Disagree** (next to *Why this score*): give the score you would have given and say why. The judge reads your
+- **Disagree** (next to *Why this score*): give the score you would have given, then say what was **wrong** with the
+  result (if you scored it lower) or what was **right** with it (if you scored it higher). The judge reads your
   corrections before scoring later results, so it learns what you count as a problem. They are kept on your computer
   in `judge_feedback.json`; open the dialog again to change or remove one. While the run is still going, your score
   replaces the judge's once it finishes the round it is on: it decides the best result and whether the run passes, and

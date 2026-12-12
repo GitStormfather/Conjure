@@ -1358,8 +1358,44 @@ class App:
         mine = tk.StringVar(value=str((old or {}).get("your_score", judge_score if isinstance(judge_score, (int, float)) else 5)))
         ttk.Spinbox(row, textvariable=mine, from_=0, to=10, increment=0.5, width=6).pack(side="left", padx=8)
         tk.Label(row, text="/ 10", bg=PANEL, fg=MUTED, font=(FONT, 10)).pack(side="left")
-        tk.Label(w, text="What did the judge get wrong? (what it missed, or what it complained about that is fine)",
-                 bg=PANEL, fg=MUTED, font=(FONT, 9), wraplength=460, justify="left").pack(anchor="w", padx=16, pady=(8, 2))
+        ask = tk.Frame(w, bg=PANEL)          # "What was WRONG with it?" in red, "What was RIGHT with it?" in green
+        ask.pack(anchor="w", padx=16, pady=(8, 2))
+        ask_parts = [tk.Label(ask, bg=PANEL, fg=MUTED, font=(FONT, 10)),
+                     tk.Label(ask, bg=PANEL, font=(FONT, 10, "bold")),
+                     tk.Label(ask, bg=PANEL, fg=MUTED, font=(FONT, 10))]
+        for x in ask_parts:
+            x.pack(side="left")
+        ask_hint = tk.Label(w, bg=PANEL, fg=MUTED, font=(FONT, 9), wraplength=460, justify="left")
+        ask_hint.pack(anchor="w", padx=16, pady=(0, 2))
+
+        def way():
+            """"lower" or "higher" than the judge's score (None while the two are the same or the box is not a number)."""
+            try:
+                ys = float(mine.get())
+            except ValueError:
+                return None
+            if not isinstance(judge_score, (int, float)) or ys == judge_score:
+                return None
+            return "lower" if ys < judge_score else "higher"
+
+        def asked(*_):
+            k = way()
+            word, colour, hint = {
+                "lower": ("WRONG", BAD, "You scored it lower than the judge: say what it missed or got wrong."),
+                "higher": ("RIGHT", GOOD, "You scored it higher than the judge: say what it complained about that is "
+                                          "fine, or did not give it credit for."),
+            }.get(k, ("", MUTED, ""))
+            if k:
+                ask_parts[0].config(text="What was ")
+                ask_parts[1].config(text=word, fg=colour)
+                ask_parts[2].config(text=" with it?")
+            else:
+                ask_parts[0].config(text="Change the score: lower to say what was ")
+                ask_parts[1].config(text="", fg=MUTED)
+                ask_parts[2].config(text="wrong, higher to say what was right.")
+            ask_hint.config(text=hint)
+        mine.trace_add("write", asked)
+        asked()
         why = dark_text(w, height=5, width=60)
         why.pack(fill="x", padx=16)
         if old:
@@ -1387,7 +1423,8 @@ class App:
                 messagebox.showerror("Disagree", "Your score must be a number from 0 to 10.", parent=w)
                 return
             if not text:
-                messagebox.showerror("Disagree", "Say what the judge got wrong - that is what it learns from.", parent=w)
+                messagebox.showerror("Disagree", "Say what was %s with it - that is what the judge learns from." % (
+                    "right" if way() == "higher" else "wrong"), parent=w)
                 return
             f = it["file"]
             comfy_feedback.save_one({

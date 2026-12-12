@@ -76,9 +76,11 @@ def prompt_block(media, edit, limit=6, path=None, before=None):
         parts = [("%s for matching the request" % num(e["judge_match"])) if num(e.get("judge_match")) else "",
                  ("%s for picture quality" % num(e["judge_quality"])) if num(e.get("judge_quality")) else ""]
         judge = ", ".join(p for p in parts if p) or (num(e.get("judge_score")) or "?")
-        lines.append('- request "%s"%s: the judge gave %s; the user says %s, because: "%s"' % (
+        js = e.get("judge_score")
+        way = ("right" if isinstance(ys, (int, float)) and isinstance(js, (int, float)) and ys > js else "wrong")
+        lines.append('- request "%s"%s: the judge gave %s; the user says %s. What was %s with it, in the user\'s words: "%s"' % (
             _short(e.get("request"), 120), " (an edit of the user's picture)" if e.get("edit") else "", judge,
-            num(ys) or "a different score", _short(e.get("why"), 300)))
+            num(ys) or "a different score", way.upper(), _short(e.get("why"), 300)))
     return ("\nTHE USER'S CORRECTIONS OF EARLIER SCORES. They are about OTHER results, not the ones in front of you; they "
             "show what this user counts as a real problem and what they think is fine. Hold these results to the same "
             "standard (look for the same kinds of problems), but judge only what you can see here, and describe it in "
