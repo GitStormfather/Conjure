@@ -514,15 +514,22 @@ def find_lmstudio(log=print):
     return out
 
 
-def lms_models(lms):
-    """[(key, vision)] of the models LM Studio has downloaded (language models only)."""
-    code, out = run([lms, "ls", "--json"], 120)
-    if code != 0 or "[" not in out:
-        return []
-    try:
-        items = json.loads(out[out.index("["):])
-    except ValueError:
-        return []
+def lms_models(lms, tries=3):
+    """[(key, vision)] of the models LM Studio has downloaded (language models only), or None when LM Studio did not
+    answer (its service can take a while to start, so it is asked again a few times first)."""
+    items = None
+    for i in range(tries):
+        code, out = run([lms, "ls", "--json"], 180)
+        if code == 0 and "[" in out:
+            try:
+                items = json.loads(out[out.index("["):])
+                break
+            except ValueError:
+                pass
+        if i + 1 < tries:
+            time.sleep(5)
+    if not isinstance(items, list):
+        return None
     res = []
     for m in items:
         if isinstance(m, dict) and m.get("type") != "embedding" and m.get("modelKey"):
@@ -1031,6 +1038,11 @@ class Wizard:
         self.task("Reading LM Studio's models", work)
 
     def _lms_models(self, models):
+        if models is None:
+            self.say("LM Studio did not answer when asked for its models. Press 'Refresh the model list' to ask again "
+                     "(if LM Studio is starting or updating, wait for it first).")
+            self.status(self.l_st, False, "could not read the models")
+            return
         self.models = models
         self.show_suggestions()
         self.update_disk()
@@ -1044,6 +1056,7 @@ class Wizard:
             self.builder_box.set("(same as the judge)")
         if vision:
             self.say("LM Studio has %d model(s), %d can see images: %s" % (len(allm), len(vision), ", ".join(vision)))
+            self.status(self.l_st, True, "LM Studio")
         else:
             self.say("LM Studio has no model that can see images. The judge needs one: press 'Download a vision model'.")
             self.status(self.l_st, False, "needs a vision model")
