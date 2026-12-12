@@ -184,7 +184,9 @@ from your next run.
   quantization or a fine-tune on Hugging Face, a checkpoint on Civitai) - and offers it - a download button, never automatic; the run
   carries on without it if you skip it (only a few search words and the base model's name are sent). A run that ends
   below the pass score proposes a plan for the next run (another installed model, LoRAs, a download, other wording),
-  which **Run this plan** starts.
+  which **Run this plan** starts. Civitai only lets Conjure download with your (free) Civitai API key: add it in
+  **Settings > Downloads**. Without one, download the file yourself with **Open download page** and press **I
+  downloaded it** - Conjure finds it in the model folder or your Downloads folder (or you pick it) and moves it into place.
 - **Edit pictures, or bring them to life.** Any picture (one it made, or one of yours) can be edited, or be the first
   frame of a new video. Editing uses an installed model that edits (Qwen Image 2.1, Qwen-Image-Edit, Flux Kontext...),
   found from how its workflow feeds your picture to the model, if there is one, and
@@ -318,7 +320,8 @@ Images, videos, prompts and the judge all stay on your computer. The program con
 - Search Civitai and Hugging Face for a model when a run is stuck, and read Hugging Face's security scan of a file
   before downloading it, and read the first few MB of a file it may offer (its header). Only a few search words and
   model family names are sent (`"search_hf": False` in the
-  settings leaves Hugging Face out).
+  settings leaves Hugging Face out). A Civitai API key or Hugging Face token you add in Settings is kept on this
+  computer (`gui_state.json`) and only sent to its own site, with downloads and file checks.
 
 - Check once a day whether a newer version of Conjure is out (one request to GitHub's list of releases; turn it off
   in Settings), and download it only if you agree.

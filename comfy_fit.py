@@ -181,8 +181,9 @@ def header_problem(url, name, want_arch=""):
         return "%s is a ControlNet / IP-Adapter, not a model that makes pictures" % name
     head = remote_header(url, name)
     if not head and LAST_ERROR.get("code") in (401, 403):
-        return ("the site only lets signed-in accounts download %s (set a CIVITAI_TOKEN or HF_TOKEN environment "
-                "variable to include such files)" % name)
+        return ("the site only lets signed-in accounts download %s (add a Civitai API key or Hugging Face token in "
+                "the window's Settings > Downloads, or set a CIVITAI_TOKEN or HF_TOKEN environment variable, to include "
+                "such files)" % name)
     if not head:
         return "could not read %s's header to confirm what it is" % name
     if head.get("svdq"):

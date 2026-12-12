@@ -308,8 +308,8 @@ class Download(threading.Thread):
                     # the site sent its sign-in page instead of the file
                     raise PermissionError(
                         "the site only lets signed-in accounts download this file. Sign in on the download page, save "
-                        "the file in %s and press I downloaded it - or set a CIVITAI_TOKEN (or HF_TOKEN) environment "
-                        "variable so Download and use it works" % os.path.dirname(self.dest))
+                        "the file in %s and press I downloaded it - or add your key in Settings > Downloads (or a CIVITAI_TOKEN / "
+                        "HF_TOKEN environment variable) so Download and use it works" % os.path.dirname(self.dest))
                 total = int(resp.headers.get("Content-Length") or 0)
                 why = comfy_fit.problem(os.path.basename(self.dest), total / 1048576.0,
                                         comfy_fit.kind_of_folder(os.path.dirname(self.dest)), os.path.dirname(self.dest))
@@ -342,9 +342,13 @@ class Download(threading.Thread):
             msg = str(e)
             if isinstance(e, PermissionError) and "signed-in" not in msg:
                 msg += " - you can still look at it with Open download page and decide for yourself"
+            elif ("401" in msg or "403" in msg) and urllib.parse.urlparse(self.url).netloc.endswith("civitai.com"):
+                msg = ("Civitai only lets downloads through with your Civitai API key%s. Add one in Settings > "
+                       "Downloads, or download the file yourself with Open download page." % (
+                           " (the one in Settings was refused - check it)" if os.environ.get("CIVITAI_TOKEN") else ""))
             elif "401" in msg or "403" in msg:
                 msg += " - this model may need you to sign in and accept its licence on the website first " \
-                       "(or set an HF_TOKEN or CIVITAI_TOKEN environment variable)"
+                       "(or add a Hugging Face token in Settings > Downloads)"
             self.report("cancelled" if self.cancelled else "error", 0, 0, msg)
 
 
@@ -569,6 +573,31 @@ class DownloadCard(tk.Frame):
         self._answer({"decision": "deny", "instructions": text})
 
 
+MODEL_EXT = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".sft")
+
+
+def find_user_download(name, size_mb, folder):
+    """A model file the user downloaded themselves: the same name in the model folder or Downloads, else the one
+    file of about the right size (within 2%) saved there in the last day. Returns its path, or ""."""
+    places = [p for p in (folder, os.path.join(os.path.expanduser("~"), "Downloads")) if p and os.path.isdir(p)]
+    for p in places:
+        if name and os.path.isfile(os.path.join(p, name)):
+            return os.path.join(p, name)
+    if not size_mb:
+        return ""
+    want, recent, hits = size_mb * 1048576.0, time.time() - 24 * 3600, []
+    for p in places:
+        try:
+            for f in os.listdir(p):
+                fp = os.path.join(p, f)
+                if f.lower().endswith(MODEL_EXT) and os.path.isfile(fp) and os.path.getmtime(fp) > recent \
+                        and abs(os.path.getsize(fp) - want) <= want * 0.02:
+                    hits.append(fp)
+        except OSError:
+            pass
+    return hits[0] if len(hits) == 1 else ""
+
+
 class PlanCard(tk.Frame):
     """Shown when a run ends below the pass score: the plan it proposes for the next run, to start with one click."""
 
@@ -587,8 +616,8 @@ class PlanCard(tk.Frame):
         if d.get("file"):
             folder = d.get("folder") or ""
             lines.append("Download first: %s (%s, about %d MB) - %s" % (d.get("name"), d.get("kind"), d.get("size_mb", 0), d.get("url")))
-        tk.Label(self, text="\n".join(l for l in lines if l), bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
-                 wraplength=900).pack(fill="x", padx=14, pady=(2, 6))
+        copyable_text(self, "\n".join(l for l in lines if l), MUTED, (FONT, 9), CARD).pack(fill="x", padx=14, pady=(2, 6))
+        self.folder = folder
         self.dest = os.path.join(folder, d["file"]) if folder and d.get("file") else ""
         self.link = direct_link(d.get("download") or "", d.get("file", "")) if self.dest else None
         self.bar_row = tk.Frame(self, bg=CARD)
@@ -603,8 +632,11 @@ class PlanCard(tk.Frame):
                             command=self.run, selected=True, bg=CARD)
         self.run_btn.pack(side="left", padx=2)
         if need_dl:
-            Pill(btns, "Run it without the download", command=lambda: self._start(skip_download=True), bg=CARD).pack(side="left", padx=2)
             Pill(btns, "Open download page", command=lambda: webbrowser.open(d.get("url")), bg=CARD).pack(side="left", padx=2)
+            if folder:
+                Pill(btns, "Open folder", command=self.open_folder, bg=CARD).pack(side="left", padx=2)
+            Pill(btns, "I downloaded it - run this plan", command=self.downloaded, bg=CARD).pack(side="left", padx=2)
+            Pill(btns, "Run it without the download", command=lambda: self._start(skip_download=True), bg=CARD).pack(side="left", padx=2)
         Pill(btns, "Dismiss", command=self.dismiss, bg=CARD).pack(side="left", padx=2)
 
     def run(self):
@@ -633,19 +665,69 @@ class PlanCard(tk.Frame):
         else:
             self.dl = None
             self.bar_lbl.configure(text="failed")
-            messagebox.showerror("Download failed", "%s\n\nUse Open download page, save the file in %s, then press "
-                                 "Run this plan." % (extra, os.path.dirname(self.dest)))
+            messagebox.showerror("Download failed", "%s\n\nYou can download it yourself: use Open download page, save "
+                                 "the file in %s (Open folder), then press I downloaded it - run this plan." % (
+                                     extra, os.path.dirname(self.dest)), parent=self.app.root)
 
-    def _start(self, skip_download=False):
+    def open_folder(self):
+        os.makedirs(self.folder, exist_ok=True)
+        show_in_folder(self.dest, self.folder)
+
+    def downloaded(self):
+        """The user downloaded the plan's file themselves: find it (the expected place, a file of the same name or
+        size in the model folder or Downloads, or one they pick), move it into the model folder if it is elsewhere,
+        and run the plan with the file's real name."""
+        d = self.plan.get("download") or {}
+        if self.dl:
+            self.dl.cancelled = True
+            self.dl = None
+        if os.path.isfile(self.dest):
+            return self._start()
+        got = find_user_download(d.get("file") or "", d.get("size_mb") or 0, self.folder)
+        if not got:
+            messagebox.showinfo("I downloaded it", "Could not find %s in %s or your Downloads folder. Pick the file you "
+                                "downloaded." % (d.get("file") or "the file", self.folder), parent=self.app.root)
+            got = filedialog.askopenfilename(
+                parent=self.app.root, title="The file you downloaded",
+                initialdir=os.path.join(os.path.expanduser("~"), "Downloads"),
+                filetypes=[("Model files", "*.safetensors *.ckpt *.pt *.pth *.bin *.gguf *.sft"), ("All files", "*.*")])
+            if not got:
+                return
+        if os.path.normcase(os.path.dirname(os.path.abspath(got))) != os.path.normcase(os.path.abspath(self.folder)):
+            if not messagebox.askyesno("I downloaded it", "Move %s into %s, where ComfyUI looks for it?" % (
+                    os.path.basename(got), self.folder), parent=self.app.root):
+                return
+            target = os.path.join(self.folder, os.path.basename(got))
+            if os.path.exists(target):
+                messagebox.showerror("I downloaded it", "%s is already there with another file of that name." % target,
+                                     parent=self.app.root)
+                return
+            try:
+                os.makedirs(self.folder, exist_ok=True)
+                shutil.move(got, target)
+            except OSError as e:
+                messagebox.showerror("I downloaded it", "Could not move it: %s" % e, parent=self.app.root)
+                return
+            got = target
+        self.app.log_line("[window] using the file you downloaded: %s\n" % got)
+        name = os.path.basename(got)
+        if name != d.get("file"):                    # saved under another name: the plan uses the real one
+            return self._start(plan=dict(self.plan, download=dict(d, file=name)))
+        self._start()
+
+    def _start(self, skip_download=False, plan=None):
         path = self.path
         if skip_download and self.plan.get("download"):
             plan = dict(self.plan, download=None)
             path = self.path.replace(".json", "_no_download.json")
+        elif plan is not None:
+            path = self.path.replace(".json", "_downloaded.json")
+        if plan is not None:
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump(plan, fh, indent=2, ensure_ascii=False)
         self.app.plan_card = None
         self.destroy()
-        self.app.run_plan(path, self.plan)
+        self.app.run_plan(path, plan or self.plan)
 
     def dismiss(self):
         if self.dl:
@@ -801,6 +883,11 @@ class App:
         self.allow_dl = tk.BooleanVar(value=True)
         self.details = tk.BooleanVar(value=False)
         self.check_updates = tk.BooleanVar(value=self.state.get("check_updates", True))   # look for new versions
+        # sign-in keys for model downloads, kept in gui_state.json on this computer; each is only sent to its own site
+        self._keys_set = set()
+        self.civitai_key = tk.StringVar(value=self.state.get("civitai_key", ""))
+        self.hf_token = tk.StringVar(value=self.state.get("hf_token", ""))
+        self._apply_keys()
         self._apply_settings_defaults()
 
         self._build_top()
@@ -1706,6 +1793,26 @@ class App:
         ttk.Checkbutton(f, text="Only build the workflow (do not generate)", variable=self.build_only).pack(anchor="w")
         f = tk.Frame(w, bg=PANEL)
         f.pack(fill="x", padx=16, pady=(8, 0))
+        tk.Label(f, text="Downloads", bg=PANEL, fg=TEXT, font=(FONT, 10, "bold")).pack(anchor="w")
+        tk.Label(f, text="Civitai lets Conjure download models only with your Civitai API key (free: Civitai > Account "
+                 "settings > API Keys). A Hugging Face token is only needed for models you must accept a licence for. "
+                 "Kept on this computer (gui_state.json); each is only sent to its own site.", bg=PANEL, fg=FAINT,
+                 font=(FONT, 9), wraplength=560, justify="left").pack(anchor="w")
+        for label, var, page in (("Civitai API key", self.civitai_key, "https://civitai.com/user/account"),
+                                 ("Hugging Face token", self.hf_token, "https://huggingface.co/settings/tokens")):
+            k = tk.Frame(f, bg=PANEL)
+            k.pack(fill="x", pady=(4, 0))
+            tk.Label(k, text=label, bg=PANEL, fg=MUTED, font=(FONT, 10), width=22, anchor="w").pack(side="left")
+            ttk.Entry(k, textvariable=var, width=40, show="\u2022").pack(side="left")
+            Pill(k, "Get one", command=lambda u=page: webbrowser.open(u)).pack(side="left", padx=4)
+
+        def keys_changed(*_):
+            self._apply_keys()
+            self._save_state()
+        for var in (self.civitai_key, self.hf_token):
+            var.trace_add("write", keys_changed)
+        f = tk.Frame(w, bg=PANEL)
+        f.pack(fill="x", padx=16, pady=(8, 0))
         tk.Label(f, text="Updates (you have Conjure %s)" % comfy_update.current_version(), bg=PANEL, fg=TEXT,
                  font=(FONT, 10, "bold")).pack(anchor="w")
         ttk.Checkbutton(f, text="Check for a new version when Conjure opens (once a day; nothing is downloaded unless "
@@ -1882,11 +1989,25 @@ class App:
         except Exception:
             return {}
 
+    def _apply_keys(self):
+        """The download keys from Settings, for the downloads in this window and the runs it starts (a key set
+        outside Conjure, as an environment variable, is used when the box is empty)."""
+        for var, names in ((self.civitai_key, ("CIVITAI_TOKEN",)), (self.hf_token, ("HF_TOKEN",))):
+            v = var.get().strip()
+            if v:
+                for n in names:
+                    os.environ[n] = v
+            elif names[0] in self._keys_set:
+                for n in names:
+                    os.environ.pop(n, None)            # emptied in Settings: take back the one Conjure set
+            (self._keys_set.add if v else self._keys_set.discard)(names[0])
+
     def _save_state(self):
         self.state.update(prompt=self.prompt_text(), media=self.media_seg.value.lower(), length=self.len_seg.value,
                           shape=self.shape_seg.value, style=self.style_var.get(), settings=self.settings_path.get(),
                           workflow=self.workflow_path.get(), geometry=self.root.geometry(),
                           check_updates=bool(self.check_updates.get()),
+                          civitai_key=self.civitai_key.get().strip(), hf_token=self.hf_token.get().strip(),
                           numbers={"rounds": self.rounds.get(), "per_image": self.per_image.get(),
                                    "per_video": self.per_video.get(), "threshold": self.threshold.get()})
         try:
