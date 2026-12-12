@@ -1077,10 +1077,64 @@ def http(url, data=None, timeout=60):
 LMS_LOADED = {}                    # the model start_lms loaded last: {"model", "context"} - reloaded if something unloads it
 
 
+def _ctx_key(model):
+    return "LM Studio model " + str(model or CFG["judge_model"]).replace("/", " ").replace("\\", " ")
+
+
+def needed_context(model):
+    """The context length (tokens) this LM Studio model was found to need here (it is kept, so later loads - in this
+    run and the next ones - give it that much room from the start), or None."""
+    try:
+        n = comfy_facts.get(_ctx_key(model)).get("context_needed")
+        return int(n) if n else None
+    except Exception:
+        return None
+
+
+def max_context(model):
+    """The longest context the model can take (from lms ls), or None."""
+    ok, out = run_lms(["ls", "--json"], timeout=60)
+    try:
+        for m in json.loads(out[out.index("["):]):
+            if m.get("modelKey") == (model or CFG["judge_model"]) or str(m.get("modelKey", "")).split("@")[0] == model:
+                return int(m.get("maxContextLength") or 0) or None
+    except Exception:
+        pass
+    return None
+
+
+def grow_context(err, data):
+    """A request was longer than the context the model was loaded with: reload it with enough room (the prompt, room
+    for the answer, and a quarter more for the run's history to grow) and remember that for this model. True when
+    it was reloaded, so the request can be sent again."""
+    m = re.search(r"request \((\d+) tokens\)|n_prompt_tokens\W+(\d+)", str(err))
+    if not (m and LMS_LOADED):
+        return False
+    prompt = int(m.group(1) or m.group(2))
+    answer = min(int((data or {}).get("max_tokens") or 2048), 4096)
+    want = int(math.ceil((prompt + answer) * 1.25 / 4096.0) * 4096)
+    model = LMS_LOADED.get("model")
+    top = max_context(model)
+    if top:
+        want = min(want, top)
+    if want <= int(LMS_LOADED.get("context") or 0) or want < prompt + 256:
+        return False                                  # already that big, or the model cannot take it at all
+    print("  the request (%d tokens) was longer than the model's room for it - loading it again with %d tokens "
+          "(kept for this model from now on)" % (prompt, want))
+    try:
+        comfy_facts.put(_ctx_key(model), context_needed=want)
+    except Exception:
+        pass
+    start_lms(model, want)
+    return True
+
+
 def http_json(url, data=None, timeout=60):
     try:
         return json.loads(http(url, data, timeout).decode())
     except Exception as e:
+        if "/v1/" in url and re.search(r"exceed\w*_context|exceeds the available context", str(e)) and grow_context(e, data):
+            return json.loads(http(url, data, timeout).decode())
         # another program (or LM Studio itself) unloaded the model in the middle of the run: load it again, once
         if not (LMS_LOADED and "/v1/" in url and ":%d/" % CFG["lms_port"] in url
                 and re.search(r"unloaded|not loaded|no models? (is |are )?loaded", str(e), re.I)):
@@ -1994,6 +2048,9 @@ def lms_vision_models():
     return res
 
 def start_lms(model=None, context=None):
+    learned = needed_context(model)                   # this model needed a longer context before: give it that
+    if learned and learned > int(context or 0):
+        context = learned
     LMS_LOADED.clear()
     LMS_LOADED.update(model=model, context=context)
     run_lms(["unload", "--all"])
