@@ -182,9 +182,9 @@ class Segmented(tk.Frame):
 class ThinBar(tk.Canvas):
     """A thin progress line (0-1000), like the rest of the dark look."""
 
-    def __init__(self, master, bg=BG, height=4, width=None):
+    def __init__(self, master, bg=BG, height=4, width=None, fill=None):
         super().__init__(master, height=height, bg=CARD, highlightthickness=0, **({"width": width} if width else {}))
-        self.value, self.h = 0, height
+        self.value, self.h, self.fill = 0, height, fill or WHITE
         self.bind("<Configure>", lambda e: self.draw())
 
     def __setitem__(self, key, value):
@@ -199,7 +199,7 @@ class ThinBar(tk.Canvas):
         self.delete("all")
         w = self.winfo_width() * self.value / 1000.0
         if w > 0:
-            self.create_rectangle(0, 0, w, self.h, fill=WHITE, outline=WHITE)
+            self.create_rectangle(0, 0, w, self.h, fill=self.fill, outline=self.fill)
 
 
 def dark_text(master, **kw):
@@ -751,8 +751,16 @@ class App:
         self.time_lbl.pack(side="right")
         self.best_lbl = tk.Label(row, text="", bg=BG, fg=GOOD, font=(FONT, 10, "bold"))
         self.best_lbl.pack(side="right", padx=16)
-        self.progress = ThinBar(self.status, height=8)
-        self.progress.pack(fill="x", pady=(5, 8))
+        bars = tk.Frame(self.status, bg=BG)
+        bars.pack(fill="x", pady=(5, 8))
+        bars.columnconfigure(1, weight=1)
+        tk.Label(bars, text="Run", bg=BG, fg=FAINT, font=(FONT, 8)).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.progress = ThinBar(bars, height=8)                    # the whole run
+        self.progress.grid(row=0, column=1, sticky="ew")
+        self.round_lbl = tk.Label(bars, text="Round", bg=BG, fg=FAINT, font=(FONT, 8))
+        self.round_lbl.grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(4, 0))
+        self.round_bar = ThinBar(bars, height=4, fill=MUTED)       # the round being made and judged
+        self.round_bar.grid(row=1, column=1, sticky="ew", pady=(4, 0))
 
     def _build_composer(self):
         outer = tk.Frame(self.body, bg=BG)
@@ -1682,7 +1690,8 @@ class App:
         self.best_file = None
         self.selected = None
         self.best_lbl.configure(text="")
-        self.progress["value"] = self.empty_bar["value"] = 0
+        self.progress["value"] = self.empty_bar["value"] = self.round_bar["value"] = 0
+        self.round_lbl.configure(text="Round")
         self.making, self.step_text = None, ""
         self.all_lines = []
         if self.download_card:
@@ -1950,8 +1959,12 @@ class App:
             return 2
 
     def _progress(self, frac):
+        """frac: how much of the current round is done (making its results, then judging them)."""
         done = (max(self.round, 1) - 1 + min(frac, 1.0)) / max(1, self.max_rounds)
         self.progress["value"] = self.empty_bar["value"] = 1000 * min(done, 1.0)
+        self.round_bar["value"] = 1000 * min(max(frac, 0.0), 1.0)
+        if self.round:
+            self.round_lbl.configure(text="Round %d" % self.round)
 
     def _mark_best(self):
         scored = [i for i in self.items if isinstance(i.get("score"), float)]
@@ -1980,7 +1993,7 @@ class App:
         self.make_btn.set(text="Make", selected=True, enabled=True)
         self.stopping_since = None
         if code == 0:
-            self.progress["value"] = self.empty_bar["value"] = 1000
+            self.progress["value"] = self.empty_bar["value"] = self.round_bar["value"] = 1000
         if self.stage.startswith("Stopping") or code == 130:
             self.set_stage("Stopped. What was made so far is kept.")
         elif code == 0:
