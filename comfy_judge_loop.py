@@ -3749,8 +3749,7 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
         kind = "video" if is_video_workflow(wf) else ("edit" if CFG.get("start_image") else "image")
         # a family built on the same architecture as the model in use (same text encoder, same limits) is not
         # different: the model choosing below is told so
-        options = {f: about for f, about in comfy_hf.families(CFG.get("hf_bases")).items()
-                   if f not in comfy_civitai.family(bm)}
+        options = {f: about for f, about in comfy_hf.families(CFG.get("hf_bases")).items() if f != bm}
         listing = "\n".join("- %s%s" % (f, (" (e.g. " + about[:260] + ")") if about else "") for f, about in options.items())
         need = {"video": "make videos", "edit": "EDIT a given picture"}.get(kind, "make still pictures")
         fam = ask_schema("A %s generator using the %s model family keeps failing this request: %s\nWhat the judge says is "
@@ -3769,7 +3768,30 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
                   if f.get("name") in options][:2]
         if chosen:
             print("  other model families that may do better: %s" % "; ".join("%s (%s)" % c for c in chosen))
+        current = set(comfy_agent.main_models(wf))
+        book, task = comfy_recipes.load(), comfy_recipes.task_of(wf)
+        secs = comfy_recipes.timings(task, book)
+
+        def record_here(f):
+            """How an installed model has done this kind of job on this computer: its learned recipes and speed."""
+            recs = [comfy_recipes.describe(r) for r in book.get("recipes", {}).values()
+                    if r.get("model") == f and r.get("task") == task]
+            return (" Here before: " + "; ".join(recs)[:220] + "." if recs else " Not used for this kind of job here yet.") + \
+                (" It takes about %d s per output here." % secs[f] if secs.get(f) else "")
         for name, why_fam in chosen:
+            # one you already have comes first: nothing to download
+            for f in base_files(info):
+                path = comfy_profile.find_file(f, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
+                if f in current or f in skip or not path or comfy_civitai.known_base_model(path) != name:
+                    continue
+                seen.add("installed:" + f)
+                cands.append({"name": os.path.basename(f), "kind": "Checkpoint" if "checkpoints" in path.replace("\\", "/").lower().split("/") else "DiffusionModel",
+                              "file": f, "size_mb": round(os.path.getsize(path) / 1048576), "url": "installed:" + f,
+                              "downloads": 0, "tags": [], "trigger_words": [], "installed": True, "source": "your computer",
+                              "other_family": name, "family_why": why_fam,
+                              "about": "ALREADY INSTALLED (no download). " + "; ".join(
+                                  "%s: %s" % (k, v) for k, v in (_styles().get(os.path.basename(f)) or {}).items()
+                                  if k in ("style", "makes", "about") and v)[:200] + record_here(f)})
             found = []
             if CFG["search_hf"]:
                 found += comfy_hf.search_models(name, "", list(info or {}), CFG.get("hf_bases"), 6,
@@ -3778,9 +3800,10 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
             for r in found:
                 if r["file"].lower() in have or r["url"] in seen or (r.get("sha256") and r["sha256"] in seen):
                     continue
+                if r.get("source") == "Civitai" and r.get("base_model") and r["base_model"] != name:
+                    continue                  # filed under another family on Civitai: not what was asked for
                 seen.update([r["url"], r.get("sha256") or r["url"]])
-                cands.append(dict(r, other_family=name, about="A model of the %s family (%s). %s" % (
-                    name, why_fam, r.get("about") or "")))
+                cands.append(dict(r, other_family=r.get("base_model") or name, family_why=why_fam))
     fits = []
     for c in cands:
         why = comfy_fit.problem(c["file"], c["size_mb"], c["kind"], suggest_folder(c["kind"]), list(info or {}),
@@ -3792,20 +3815,28 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
         else:
             fits.append(c)
     cands = fits
-    print("  searched %s (%s, for %s): %d model(s) not installed yet" % (
-        "Civitai and Hugging Face" if CFG["search_hf"] else "Civitai", "; ".join(queries), bm, len(cands)))
+    mine = sum(1 for c in cands if c.get("installed"))
+    print("  searched %s (%s, for %s): %d model(s) not installed yet%s" % (
+        "Civitai and Hugging Face" if CFG["search_hf"] else "Civitai", "; ".join(queries), bm, len(cands) - mine,
+        ", and %d installed one(s) of the suggested family" % mine if mine else ""))
     if not cands:
         return []
-    listing = "\n".join("%d. %s [%s on %s%s, %d MB, %d downloads] tags: %s. %s%s" % (
+    listing = "\n".join("%d. %s [%s on %s%s, %d MB%s] tags: %s. What it is: %s%s%s" % (
         i, c["name"], c["kind"], c.get("source", "Civitai"),
-        (", ANOTHER MODEL FAMILY: " + c["other_family"]) if c.get("other_family") else ", for the model in use", c["size_mb"], c["downloads"], ", ".join(c["tags"]), c["about"][:220],
+        (", ANOTHER MODEL FAMILY: " + c["other_family"]) if c.get("other_family") else ", for the model in use", c["size_mb"],
+        "" if c.get("installed") else ", %d downloads" % c["downloads"], ", ".join(c["tags"]) or "-", (c.get("about") or "(no description)")[:460],
+        (" Why its family was suggested: " + c["family_why"][:160]) if c.get("family_why") else "",
         (" Trigger words: " + ", ".join(c["trigger_words"])) if c["trigger_words"] else "") for i, c in enumerate(cands[:20]))
     p = ask_schema("Request: %s\nWhat keeps failing: %s\nThese models were found. Those for the model in use (LoRAs, "
                    "better versions) help only if clearly MADE FOR what fails (judge by name, tags and description; a "
                    "character, a costume or an unrelated style does not help). Those of ANOTHER MODEL FAMILY replace the "
-                   "model in use: pick one only if that family is clearly better at what fails, preferring well-known, "
-                   "much-downloaded general models. Give up to %d numbers, best first, each with a short reason; an "
-                   "empty list when none fits.\n%s\nJSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
+                   "model in use: pick one only if that family is clearly better at what fails, preferring one marked "
+                   "ALREADY INSTALLED (among those, the one whose results here were best), then well-known, "
+                   "much-downloaded general models. Every pick's own style (anime, "
+                   "cartoon, photo-realistic, painterly...) must suit the request: a model made for a style the request "
+                   "does not ask for is no help, and when the request names no style, a general model is better than "
+                   "one made for a single style. Judge each by its own description, not by its family. Give up to %d "
+                   "numbers, best first, each with a short reason; an empty list when none fits.\n%s\nJSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
                    % (goal, "; ".join(complaints)[:600], most, listing), PICK_SCHEMA)
     out = []
     for pick in (p or {}).get("picks", [])[:most]:
@@ -5914,7 +5945,7 @@ def main():
                 else:
                     made = dict(made, built_with=last_built["option"], build_reason=last_built["why"])
                     relation_stuck = 0
-                    stuck_relation = ""
+                    stuck_relation = new_model_note = ""
             if nn and active_negative:
                 active_negative, gone = comfy_tags.tidy_negative(active_negative, goal)
                 if gone:
@@ -6216,6 +6247,8 @@ def main():
                     print("  %s takes %d s per output here; %s did this job well in about %d s - switching to it"
                           % (comfy_models.base(cur_model), min(times), comfy_models.base(faster[0][1]), faster[0][0]))
                     tried.append(cur_model)
+                    new_model_note = ("Build the workflow around the installed base model %s: it has done this kind of "
+                                      "job well here before, much faster than %s." % (faster[0][1], cur_model))
                     fallback = (wf, stage_best, stage_wf, since_improve)
                     wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
                     history.append({"round": rnd, "note": "left %s for %s: %d s vs about %d s per output" % (
@@ -6296,6 +6329,23 @@ def main():
                 offered.extend(picks or [{"url": "-"}])
                 for pick in picks[:1]:
                     suggested.append(pick["url"])
+                    if pick.get("installed"):
+                        # a model of the suggested family is already here: build a workflow for it, nothing to download
+                        note = "switching to your installed %s (%s family) - building a new workflow for it" % (
+                            pick["file"], pick["other_family"])
+                        print("  " + note + ("\n    why: %s" % pick["why"] if pick.get("why") else ""))
+                        if comfy_recipes.main_model(wf) and comfy_recipes.main_model(wf) not in tried:
+                            tried.append(comfy_recipes.main_model(wf))
+                        new_model_note = ("Build the workflow around the installed base model %s (the %s family): it "
+                                          "should do better at what keeps failing. Use the loader, text encoder and VAE "
+                                          "that belong to it." % (pick["file"], pick["other_family"]))
+                        fallback = (wf, stage_best, stage_wf, since_improve)
+                        stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
+                        wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
+                        made = {"note": note}
+                        history.append({"round": rnd, "note": note})
+                        offered.append({"used": True})
+                        break
                     folders = [suggest_folder(pick["kind"])]
                     if not folders[0]:
                         print("  no %s folder known - cannot offer %s" % (pick["kind"], pick["name"])); break

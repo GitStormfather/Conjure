@@ -208,6 +208,17 @@ def lora_info(path, log=print, refresh=False):
         return None
 
 
+def known_base_model(path):
+    """The Civitai family of an installed model file, only if it was looked up before (no fingerprinting, no web)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    cache = _load()
+    h = (cache.get("hashes") or {}).get("%s|%d|%d" % (os.path.abspath(path).lower(), st.st_size, int(st.st_mtime)))
+    return ((cache.get("versions") or {}).get(h) or {}).get("base_model") if h else None
+
+
 def family(base_model):
     """A Civitai base-model name and the other names Civitai uses for the same family, learned from installed LoRAs
     that fit a model filed under another name (comfy_facts.learn_same)."""
@@ -253,8 +264,10 @@ def popular_families(log=print, max_age_h=24):
 def search(query, kind="LORA", base_model="", limit=8, log=print):
     """Models on Civitai matching a few words, for one base model ("Pony", "Qwen 2.1"...): [{"name", "kind",
     "base_model", "file", "size_mb", "url" (its page), "download" (direct file link), "downloads", "tags", "about",
-    "description" (its full description as text), "trigger_words"}], most downloaded first. Sends only the search words, the kind and the base model name."""
-    names = family(base_model)
+    "description" (its full description as text), "trigger_words"}], most downloaded first. Sends only the search words, the kind and the base model name.
+    LoRAs: also those Civitai files under another name whose layers fit the same models (family). Checkpoints: only
+    that family - models that merely share an architecture can still be made for quite different pictures."""
+    names = family(base_model) if kind == "LORA" else ([base_model] if base_model else [])
     # Civitai's own flag for searching every content rating: without it, its higher ratings are left out
     params = [("query", query), ("types", kind), ("sort", "Most Downloaded"), ("limit", limit), ("nsfw", "true")] + \
         [("baseModels", n) for n in names]

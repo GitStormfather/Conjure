@@ -193,7 +193,7 @@ def families(extra_bases=None, log=print):
     import comfy_facts
     out = comfy_civitai.popular_families(log=log)
     for name in comfy_facts.families() + list(extra_bases or {}):
-        if not any(name in comfy_civitai.family(o) for o in out):
+        if name not in out:
             out[name] = ""
     return out
 
