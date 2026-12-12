@@ -79,7 +79,7 @@ The setup:
 - **Python libraries:** anything your Python, or ComfyUI's own Python, already has is used as it is; only missing
   libraries are installed. Sound judging (PyTorch, speech and sound recognition) is optional.
 - **ffmpeg** (to look at videos): uses yours if you have it, or offers to download it.
-- At the end it makes **`Conjure.exe`** in the Conjure folder and, if you like, a desktop shortcut.
+- At the end it makes **`Conjure.exe`** in the Conjure folder and, if you like, a desktop shortcut and a Start menu entry.
 
 Nothing is downloaded without asking first. You can run `Setup.bat` again at any time (or *Settings > Run setup again*
 in the program) to change any of it.
@@ -230,7 +230,7 @@ are used: the setup finds what you already have (or asks you to point at it) and
 
 ## Use
 
-Double-click **`Conjure.exe`** (or the desktop shortcut the setup made). The setup builds `Conjure.exe` on your
+Double-click **`Conjure.exe`** (or the desktop shortcut or Start menu entry the setup made). The setup builds `Conjure.exe` on your
 computer, with the C# compiler that comes with Windows, at the end of its first run; `Setup.bat` is only needed that
 first time (and `Conjure.bat` still works too).
 
