@@ -811,6 +811,9 @@ class App:
         self._build_main()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind_all("<MouseWheel>", self._wheel)
+        if not sys.platform.startswith("win"):
+            self.root.bind_all("<Button-4>", self._wheel)
+            self.root.bind_all("<Button-5>", self._wheel)
         threading.Thread(target=self._thumb_worker, daemon=True).start()
         self.root.after(100, self._pump)
         self.root.after(1000, self._tick)
@@ -860,7 +863,7 @@ class App:
         self.canvas.pack(side="left", fill="both", expand=True)
         self.grid = tk.Frame(self.canvas, bg=BG)
         self.grid_win = self.canvas.create_window(0, 0, window=self.grid, anchor="nw")
-        self.grid.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.grid.bind("<Configure>", lambda e: self._fit_gallery())
         self.canvas.bind("<Configure>", self._relayout)
         self.empty = tk.Label(self.canvas, text="", bg=BG, fg=MUTED, font=(FONT, 13), justify="center")
         self.empty_bar = ThinBar(self.canvas, height=8, width=360)      # the same progress, big, while nothing is shown yet
@@ -1080,6 +1083,9 @@ class App:
             w.destroy()
         data = self.cards_data()
         if not data:
+            # a frame whose last card is gone keeps its old height in Tk: shrink it, so the view is not left far down
+            self.grid.configure(width=1, height=1)
+        if not data:
             msg = ("What do you want to see?\nDescribe it below, choose Image or Video, and press Make."
                    if self.view == "create" else "Nothing made yet.")
             busy = self.view == "create" and self.proc and self.proc.poll() is None
@@ -1097,6 +1103,10 @@ class App:
         self.cards = []
         for it in data:
             self.cards.append(self._card(it))
+        keys = {(it.get("file"), it.get("round"), it.get("cand"), it.get("title")) for it in data}
+        if keys and not keys & getattr(self, "_shown_keys", set()):
+            self.canvas.yview_moveto(0)       # other results than before (a new run, the other view): start at the top
+        self._shown_keys = keys
         self._relayout()
         if data and (self.selected not in data):
             best = max((d for d in data if isinstance(d.get("score"), float)), key=lambda d: d["score"], default=data[0])
@@ -1161,6 +1171,20 @@ class App:
         for i, c in enumerate(getattr(self, "cards", [])):
             c.grid(row=i // cols, column=i % cols, padx=6, pady=6, sticky="n")
         self.canvas.itemconfigure(self.grid_win, width=max(width, 1))
+        self._fit_gallery()
+
+    def _fit_gallery(self):
+        """The gallery scrolls only as far as its cards go: never past the last row, and not at all when they all
+        fit. When the cards change (a new run, the other view), a view that was further down moves up to them."""
+        c = self.canvas
+        self.grid.update_idletasks()          # the cards' new size (Tk does not always report a shrink by itself)
+        view = max(c.winfo_height(), 1)
+        need = self.grid.winfo_reqheight() if getattr(self, "cards", None) else 0
+        height = max(view, need)
+        c.configure(scrollregion=(0, 0, max(c.winfo_width(), 1), height))
+        top = c.canvasy(0)
+        if top > height - view or top < 0:
+            c.yview_moveto(max(0, height - view) / float(height))
 
     def _fit_detail(self):
         """The panel's content is as wide as the panel, and at least as tall as it (so the explanation text fills
@@ -1185,19 +1209,26 @@ class App:
 
     def _wheel(self, e):
         w = self.root.winfo_containing(e.x_root, e.y_root)
-        step = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
+        if getattr(e, "num", None) in (4, 5):        # Linux sends the wheel as buttons 4 (up) and 5 (down)
+            step = -1 if e.num == 4 else 1
+        else:
+            step = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
+        def scroll(canvas):
+            top, bottom = canvas.yview()
+            if (step < 0 and top > 0.0) or (step > 0 and bottom < 1.0):   # nothing to scroll to: stay put
+                canvas.yview_scroll(step, "units")
         while w is not None:
             if w is self.canvas:
-                self.canvas.yview_scroll(step, "units")
+                scroll(self.canvas)
                 return
             if w is self.d_prompt:
                 top, bottom = self.d_prompt.yview()
                 if (step < 0 and top > 0.0) or (step > 0 and bottom < 1.0):
                     return               # the text scrolls itself; at its end the whole panel scrolls on
-                self.dcanvas.yview_scroll(step, "units")
+                scroll(self.dcanvas)
                 return
             if w is self.dcanvas:
-                self.dcanvas.yview_scroll(step, "units")
+                scroll(self.dcanvas)
                 return
             w = w.master
 
