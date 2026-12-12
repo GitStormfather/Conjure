@@ -86,6 +86,205 @@ def gpu_vendor():
     return ""
 
 
+def graphics_memory():
+    """(name, GB of graphics memory) of the computer's biggest graphics card, or ("", 0) when it cannot be told."""
+    smi = shutil.which("nvidia-smi") or r"C:\Windows\System32\nvidia-smi.exe"
+    if os.path.isfile(smi):
+        code, out = run([smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], 30)
+        cards = []
+        for line in out.splitlines() if code == 0 else []:
+            m = re.match(r"\s*(.+?),\s*(\d+)", line)
+            if m:
+                cards.append((m.group(1).strip(), int(m.group(2)) / 1024.0))
+        if cards:
+            return max(cards, key=lambda c: c[1])
+    best = ("", 0.0)
+    try:                                     # other cards: Windows keeps the 64-bit memory size in the driver's key
+        import winreg
+        base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base)
+        for i in range(winreg.QueryInfoKey(key)[0]):
+            try:
+                sub = winreg.OpenKey(key, winreg.EnumKey(key, i))
+                size = winreg.QueryValueEx(sub, "HardwareInformation.qwMemorySize")[0]
+                name = str(winreg.QueryValueEx(sub, "DriverDesc")[0])
+            except OSError:
+                continue
+            if isinstance(size, bytes):
+                size = int.from_bytes(size, "little")
+            gb = int(size) / 1024.0 ** 3
+            if gb > best[1]:
+                best = (name, gb)
+    except Exception:
+        pass
+    return best
+
+
+def system_ram_gb():
+    try:
+        import ctypes
+        class MS(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                        ("avail", ctypes.c_ulonglong), ("pt", ctypes.c_ulonglong), ("pa", ctypes.c_ulonglong),
+                        ("vt", ctypes.c_ulonglong), ("va", ctypes.c_ulonglong), ("ve", ctypes.c_ulonglong)]
+        m = MS()
+        m.len = ctypes.sizeof(MS)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return m.total / 1024.0 ** 3
+    except Exception:
+        return 0.0
+
+
+WHY_TWO_MODELS = 'Why two models: the judge looks at every picture several times each round (the score, close-ups of possible flaws, a second look at the best), so it must see images and fit wholly in graphics memory to stay quick. The builder writes the ComfyUI workflow and plans each next round - fewer calls, but harder thinking - so a bigger model does it better, and it may run partly from RAM. Only one of them is loaded at a time, and when no bigger builder fits, the judge does both.'
+SUGGESTIONS = os.path.join(HERE, "setup", "model_suggestions.json")
+CATALOG_PAGE = "https://lmstudio.ai/models/%s"
+
+
+def load_suggestions():
+    try:
+        with open(SUGGESTIONS, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return {k: [dict(e) for e in d.get(k) or [] if e.get("name") and e.get("gb")] for k in ("judge", "builder")}
+    except (OSError, ValueError):
+        return {"judge": [], "builder": []}
+
+
+def check_catalog(sug, log=print):
+    """Read each suggested model's LM Studio catalog page again: a model no longer listed there is dropped and the size
+    shown there is used. Pages that cannot be read leave the list as it is."""
+    pages = {}
+    for e in sug["judge"] + sug["builder"]:
+        page = e.get("page")
+        if not page or page in pages:
+            continue
+        try:
+            with urllib.request.urlopen(urllib.request.Request(CATALOG_PAGE % page, headers=UA), timeout=15) as r:
+                t = r.read().decode("utf-8", "replace")
+            t = re.sub(r"<script.*?</script>|<style.*?</style>", "", t, flags=re.S)
+            t = re.sub(r"\s*\n\s*", "\n", re.sub(r"<[^>]+>", "\n", t))
+            pages[page] = {n: float(g) for n, g in re.findall(r"\n([a-z0-9_.-]+/[a-z0-9_.@-]+)\n([\d.]+) GB\n", t)}
+        except Exception:
+            pages[page] = None
+    for k in ("judge", "builder"):
+        keep = []
+        for e in sug[k]:
+            listed = pages.get(e.get("page"))
+            if listed is None or not listed:     # the page could not be read (or changed shape): keep what we have
+                keep.append(e)
+            elif e["name"] in listed:
+                e["gb"] = listed[e["name"]]
+                keep.append(e)
+            else:
+                log("Suggested model %s is no longer in LM Studio's catalog - skipped." % e["name"])
+        sug[k] = keep
+    return sug
+
+
+def fits(e, vram, ram, room, spill=False):
+    """Whether a model of this download size runs well here: in graphics memory with room to spare, or (spill) - for a
+    mixture-of-experts model, of which only a small part works at a time - partly in the computer's RAM."""
+    if e["gb"] + room <= vram:
+        return True
+    return spill and bool(e.get("moe")) and vram >= 4 and e["gb"] <= vram * 0.9 + max(0.0, ram - 16) * 0.5
+
+
+def pick_models(sug, vram, ram):
+    """(judge, builder) suggestions for this much graphics memory and RAM (GB). builder is None when the judge is as
+    good a builder as fits (it then builds too, and nothing more is downloaded)."""
+    if vram <= 0:                            # no graphics card could be read: size by the computer's RAM
+        vram = min(ram / 4.0, 4.0)
+    judge = next((e for e in sug["judge"] if fits(e, vram, ram, 1.5)), None) or \
+        (min(sug["judge"], key=lambda e: e["gb"]) if sug["judge"] else None)
+    # the judge looks at every picture several times, so it stays wholly in graphics memory; the builder is asked far
+    # less often, so a mixture-of-experts model may run partly from RAM
+    builder = next((e for e in sug["builder"] if fits(e, vram, ram, 1.0, spill=True)), None)
+    if builder and judge and (builder["name"] == judge["name"] or builder["gb"] <= judge["gb"]):
+        builder = None
+    return judge, builder
+
+
+def comfy_models_dir(c):
+    if not c:
+        return None
+    if c.get("kind") == "portable":
+        return os.path.join(c["root"], "ComfyUI", "models")
+    if c.get("kind") == "desktop":
+        return os.path.join(os.path.expanduser("~"), "Documents", "ComfyUI", "models")
+    return os.path.join(c.get("root") or "", "models")
+
+
+def extra_model_dirs(c):
+    """Model folders ComfyUI is told about in an extra_model_paths.yaml (its own, or the Desktop app's)."""
+    files = [os.path.join(c.get("root") or "", n, "extra_model_paths.yaml") for n in ("", "ComfyUI")]
+    if c.get("kind") == "desktop":
+        files.append(os.path.join(os.environ.get("APPDATA", ""), "ComfyUI", "extra_models_config.yaml"))
+    out = []
+    for f in files:
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    m = re.match(r"\s*base_path\s*:\s*['\"]?(.+?)['\"]?\s*$", line)
+                    if m and os.path.isdir(m.group(1)):
+                        out += [m.group(1), os.path.join(m.group(1), "models")]
+        except OSError:
+            pass
+    return out
+
+
+def has_picture_model(c):
+    """Whether this ComfyUI already has a main picture or video model (a file of 1.5 GB or more where those go)."""
+    if not c:
+        return False
+    for d in [comfy_models_dir(c)] + extra_model_dirs(c):
+        if d and _big_model_in(d):
+            return True
+    return False
+
+
+def _big_model_in(d):
+    for sub in ("checkpoints", "diffusion_models", "unet"):
+        for root, _, files in os.walk(os.path.join(d, sub)):
+            for n in files:
+                try:
+                    if n.lower().endswith((".safetensors", ".gguf", ".ckpt", ".pt")) and \
+                            os.path.getsize(os.path.join(root, n)) >= 1.5 * 1024 ** 3:
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+# rough sizes (GB) on disk once installed, for the space estimate; the README lists the same
+SIZE_COMFY_PORTABLE = 8.0        # the download is about 2 GB, unpacked with its own Python and PyTorch
+SIZE_LMSTUDIO = 1.5
+SIZE_LIBS = 0.3
+SIZE_AUDIO = 4.0                 # PyTorch, speech and sound recognition, and their models
+SIZE_FFMPEG = 0.2
+SIZE_PICTURE_MODEL = (5, 25)     # the first picture model, asked for in the first run when ComfyUI has none
+
+
+def lmstudio_models_dir():
+    """Where LM Studio keeps downloaded models: the folder picked in its My Models page, or its default."""
+    home = os.path.join(os.path.expanduser("~"), ".lmstudio")
+    try:
+        with open(os.path.join(home, "settings.json"), encoding="utf-8") as fh:
+            d = json.load(fh).get("downloadsFolder")
+        if d:
+            return d
+    except (OSError, ValueError, AttributeError):
+        pass
+    return os.path.join(home, "models")
+
+
+def free_gb(path):
+    while path and not os.path.exists(path):
+        path = os.path.dirname(path)
+    try:
+        return shutil.disk_usage(path or HERE).free / 1024.0 ** 3
+    except OSError:
+        return None
+
+
 def uninstall_entries(pattern):
     """(display name, install folder, icon/exe path) of installed programs whose name matches pattern."""
     out = []
@@ -361,6 +560,11 @@ class Wizard:
         self.comfy = None                  # chosen ComfyUI install (dict)
         self.lms = None                    # chosen lms.exe
         self.ffmpeg = None
+        self.models = None                 # [(key, vision)] LM Studio has, once read
+        self.libs_missing = None           # Python libraries still to install, once checked
+        self.hw = None                     # (graphics card, its memory GB, RAM GB)
+        self.suggested = (None, None)      # (judge, builder) suggestions for this computer
+        self.picture_model = None          # whether the chosen ComfyUI already has a picture model
         self.old = {}
         if os.path.isfile(SETTINGS):
             try:
@@ -374,6 +578,8 @@ class Wizard:
         self.build()
         self.root.after(100, self.pump)
         self.prefill()
+        threading.Thread(target=self.read_hardware, daemon=True).start()
+        self.update_disk()
 
     # ---------------------------------------------------------------- layout
     def card(self, parent, title, question):
@@ -397,6 +603,9 @@ class Wizard:
         tk.Label(head, text="Conjure setup", bg=BG, fg=TEXT, font=(FONT, 16, "bold")).pack(side="left")
         tk.Label(self.root, text="Anything already on this computer is used as it is. Only what is missing is downloaded, "
                  "and only after you say so.", bg=BG, fg=MUTED, font=(FONT, 10), anchor="w").pack(fill="x", padx=20)
+        self.disk_lbl = tk.Label(self.root, text="", bg=BG, fg=TEXT, font=(FONT, 10, "bold"), anchor="w", justify="left",
+                                 wraplength=920)
+        self.disk_lbl.pack(fill="x", padx=20, pady=(6, 0))
         # the bottom part (progress, log, save button) stays in view; the steps above it scroll
         bottom = tk.Frame(self.root, bg=BG)
         bottom.pack(side="bottom", fill="x", padx=20, pady=(0, 14))
@@ -451,12 +660,21 @@ class Wizard:
         tk.Label(brow, text="type the name of any model LM Studio marks as Vision (the eye icon) that fits your "
                  "graphics card", bg=CARD, fg=FAINT, font=(FONT, 8), wraplength=260, justify="left").pack(side="left")
         Pill(brow, "Refresh the model list", self.lms_refresh_models).pack(side="left", padx=6)
+        srow = tk.Frame(c, bg=CARD)
+        srow.pack(fill="x", pady=(10, 0))
+        self.get_suggested = Pill(srow, "Download the suggested models", self.lms_get_suggested, primary=True)
+        self.get_suggested.pack(side="left")
+        self.sug_lbl = tk.Label(srow, text="Reading your graphics card...", bg=CARD, fg=TEXT, font=(FONT, 9),
+                                justify="left", anchor="w", wraplength=640)
+        self.sug_lbl.pack(side="left", padx=10, fill="x")
+        tk.Label(c, text=WHY_TWO_MODELS, bg=CARD, fg=MUTED, font=(FONT, 9), justify="left", anchor="w",
+                 wraplength=880).pack(fill="x", pady=(8, 0))
 
         c, row, self.p_st, self.p_detail = self.card(body, "3. Python libraries and ffmpeg",
                                                      "Libraries your Python (or ComfyUI's Python) already has are used; only missing ones are installed.")
         self.audio_var = tk.BooleanVar(value=True)
         tk.Checkbutton(row, text="Let the judge hear the sound of videos (PyTorch and speech/sound recognition: about 3 GB, "
-                       "less if already installed)", variable=self.audio_var, bg=CARD, fg=TEXT, selectcolor=CARD_HI,
+                       "less if already installed)", variable=self.audio_var, command=self.update_disk, bg=CARD, fg=TEXT, selectcolor=CARD_HI,
                        activebackground=CARD, activeforeground=TEXT, font=(FONT, 9)).pack(side="left")
         row2 = tk.Frame(c, bg=CARD)
         row2.pack(fill="x", pady=(8, 0))
@@ -566,6 +784,8 @@ class Wizard:
                 self.comfy_choose_item(c, note="(from your current settings)")
         lms = self.old.get("lms_bin")
         p = lms[0] if isinstance(lms, list) and lms else lms
+        if p and not os.path.isfile(str(p)):
+            p = shutil.which(str(p)) or p        # a bare "lms" found on PATH
         if p and os.path.isfile(str(p)):
             self.lms_choose(str(p), note="(from your current settings)")
         for box, key in ((self.judge_box, "judge_model"), (self.builder_box, "builder_model")):
@@ -603,6 +823,17 @@ class Wizard:
         self.comfy = c
         self.status(self.c_st, True, {"desktop": "ComfyUI Desktop", "portable": "ComfyUI Portable", "manual": "ComfyUI"}.get(c["kind"], "ComfyUI"))
         self.c_detail.configure(text="Using: %s %s\nAddress: %s" % (c["label"], note, c.get("url")))
+        self.picture_model = None
+        def look(c=c):
+            found = has_picture_model(c)
+            self.ui(self._picture_known, c, found)
+        threading.Thread(target=look, daemon=True).start()
+        self.update_disk()
+
+    def _picture_known(self, c, found):
+        if c is self.comfy:
+            self.picture_model = found
+            self.update_disk()
 
     def comfy_browse(self):
         path = filedialog.askopenfilename(title="Pick ComfyUI: the Desktop app's .exe, the Portable's run_nvidia_gpu.bat, or main.py",
@@ -688,6 +919,7 @@ class Wizard:
         self.lms = path
         self.status(self.l_st, True, "LM Studio")
         self.l_detail.configure(text="Using: %s %s" % (path, note))
+        self.update_disk()
         self.lms_refresh_models()
 
     def lms_browse(self):
@@ -754,6 +986,9 @@ class Wizard:
         self.task("Reading LM Studio's models", work)
 
     def _lms_models(self, models):
+        self.models = models
+        self.show_suggestions()
+        self.update_disk()
         vision = [k for k, v in models if v]
         allm = [k for k, v in models]
         self.judge_box["values"] = vision
@@ -782,26 +1017,159 @@ class Wizard:
             return
         lms = self.lms
         def work():
-            self.say("lms get %s ..." % term)
-            p = subprocess.Popen([lms, "get", term, "--yes"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-            for line in p.stdout:
-                if self.cancel.is_set():
-                    p.kill()
-                    break
-                line = line.strip()
-                if line and not re.search(r"^\W*\d+(\.\d+)?%", line):
-                    self.say(line[:300])
-                m = re.search(r"(\d+(?:\.\d+)?)%", line)
-                if m:
-                    self.progress(float(m.group(1)) * 10, 1000, "Downloading %s" % term)
-            p.wait()
-            if p.returncode != 0:
-                self.say("That did not work. You can also download a model that can see images in LM Studio itself "
-                         "(Discover tab, search 'vision'), then press 'Refresh the model list'.")
+            self._lms_get(lms, term)
             models = lms_models(lms)
             self.ui(self._lms_models, models)
         self.task("Downloading a model for the judge", work)
+
+    def _lms_get(self, lms, term):
+        """Download one model with LM Studio's command line. True when it worked."""
+        self.say("lms get %s ..." % term)
+        p = subprocess.Popen([lms, "get", term, "--yes"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+        for line in p.stdout:
+            if self.cancel.is_set():
+                p.kill()
+                break
+            line = line.strip()
+            if line and not re.search(r"^\W*\d+(\.\d+)?%", line):
+                self.say(line[:300])
+            m = re.search(r"(\d+(?:\.\d+)?)%", line)
+            if m:
+                self.progress(float(m.group(1)) * 10, 1000, "Downloading %s" % term)
+        p.wait()
+        if p.returncode != 0:
+            self.say("That did not work. You can also download a model in LM Studio itself (Discover tab), then press "
+                     "'Refresh the model list'.")
+            return False
+        return True
+
+    # ---------------------------------------------------------------- suggested models
+    def read_hardware(self):
+        name, vram = graphics_memory()
+        ram = system_ram_gb()
+        sug = check_catalog(load_suggestions(), self.say)
+        self.ui(self._hardware_known, name, vram, ram, sug)
+
+    def _hardware_known(self, name, vram, ram, sug):
+        self.hw = (name, vram, ram)
+        self.suggested = pick_models(sug, vram, ram)
+        self.say("Graphics card: %s (%s graphics memory), %.0f GB RAM" % (
+            name or "not found", ("%.0f GB" % vram) if vram else "unknown", ram))
+        self.show_suggestions()
+        self.update_disk()
+
+    def _have(self, name):
+        return bool(self.models) and any(k == name or k.split("@")[0] == name for k, _ in self.models)
+
+    def show_suggestions(self):
+        if not self.hw:
+            return
+        name, vram, ram = self.hw
+        judge, builder = self.suggested
+        if not judge:
+            self.sug_lbl.configure(text="No suggestion (setup/model_suggestions.json is missing or empty).")
+            self.get_suggested.set_enabled(False)
+            return
+        card = "%s, %.0f GB graphics memory" % (name, vram) if vram else "graphics memory unknown, sized by your RAM"
+        mark = lambda e: " - already downloaded" if self._have(e["name"]) else ""
+        lines = ["Suggested for your computer (%s; %.0f GB RAM):" % (card, ram),
+                 "Judge: %s (about %.1f GB)%s" % (judge["name"], judge["gb"], mark(judge)),
+                 ("Builder: %s (about %.1f GB)%s" % (builder["name"], builder["gb"], mark(builder))) if builder else
+                 "Builder: the judge builds too (no bigger model fits well)"]
+        self.sug_lbl.configure(text="\n".join(lines))
+        self.model_term.delete(0, "end")
+        self.model_term.insert(0, judge["name"])
+        self.get_suggested.set_enabled(True)
+
+    def lms_get_suggested(self):
+        if not self.lms:
+            messagebox.showinfo("LM Studio", "Set up LM Studio first.")
+            return
+        judge, builder = self.suggested
+        if not judge:
+            return
+        want = [e for e in (judge, builder) if e and not self._have(e["name"])]
+        if not want:
+            self._use_suggested()
+            self.say("The suggested models are already downloaded - they are chosen.")
+            return
+        if not messagebox.askyesno("LM Studio", "Download with LM Studio:\n\n%s\n\nAbout %.1f GB in all, into LM Studio's models "
+                                   "folder." % ("\n".join("%s (about %.1f GB)" % (e["name"], e["gb"]) for e in want),
+                                                sum(e["gb"] for e in want))):
+            return
+        lms = self.lms
+        def work():
+            for e in want:
+                if self.cancel.is_set() or not self._lms_get(lms, e["name"]):
+                    break
+            models = lms_models(lms)
+            self.ui(self._lms_models, models)
+            self.ui(self._use_suggested)
+        self.task("Downloading the suggested models", work)
+
+    def _use_suggested(self):
+        judge, builder = self.suggested
+        keys = [k for k, _ in self.models or []]
+        def key(e):
+            return next((k for k in keys if k == e["name"] or k.split("@")[0] == e["name"]), None)
+        if judge and key(judge):
+            self.judge_box.set(key(judge))
+            self.status(self.l_st, True, "LM Studio")
+        if builder and key(builder):
+            self.builder_box.set(key(builder))
+        elif not builder:
+            self.builder_box.set("(same as the judge)")
+
+    # ---------------------------------------------------------------- disk space
+    def update_disk(self):
+        """The space still needed for what is missing (rough), against the free space where it goes."""
+        need, parts = 0.0, []
+        def add(gb, what):
+            nonlocal need
+            need += gb
+            parts.append("%s %s" % (what, ("%.1f GB" % gb) if gb < 10 else ("%.0f GB" % gb)))
+        if not self.comfy:
+            add(SIZE_COMFY_PORTABLE, "ComfyUI Portable")
+        if not self.lms:
+            add(SIZE_LMSTUDIO, "LM Studio")
+        judge, builder = self.suggested
+        vision = [k for k, v in self.models or [] if v]
+        if self.models is None or not vision:
+            add(judge["gb"] if judge else 7.0, "judge model")
+        if builder and not self._have(builder["name"]) and not (self.models and self.builder_box.get() in
+                                                                [k for k, _ in self.models]):
+            add(builder["gb"], "builder model")
+        miss = self.libs_missing
+        audio = bool(self.audio_var.get()) if hasattr(self, "audio_var") else False
+        if miss is None or any(m in CORE_MODULES for m in miss):
+            add(SIZE_LIBS, "Python libraries")
+        if audio and (miss is None or any(m in AUDIO_MODULES for m in miss)):
+            add(SIZE_AUDIO, "sound judging")
+        if not self.ffmpeg:
+            add(SIZE_FFMPEG, "ffmpeg")
+        later = "" if self.picture_model else (
+            " Your first run also asks to download a picture model if ComfyUI has none: about %d-%d GB more." % SIZE_PICTURE_MODEL)
+        frees = []
+        for label, path in (("this folder", HERE), ("LM Studio's models", lmstudio_models_dir()),
+                            ("ComfyUI", (self.comfy or {}).get("root"))):
+            gb = free_gb(path) if path else None
+            if gb is not None:
+                drive = os.path.splitdrive(os.path.abspath(path))[0] or path
+                if not any(f.startswith(drive) for f in frees):
+                    frees.append("%s %.0f GB free" % (drive, gb))
+        text = ("Disk space still needed: about %.0f GB (%s)." % (need, ", ".join(parts)) if parts else
+                "Nothing more to download for the setup.") + later + ("  Free: " + ", ".join(frees) if frees else "")
+        # LM Studio keeps its models in the user folder unless told otherwise: say so when they would not fit there
+        lm_need = sum(e["gb"] for e in (judge, builder) if e and not self._have(e["name"]))
+        lm_dir = lmstudio_models_dir()
+        home = free_gb(lm_dir)
+        short = home is not None and lm_need and lm_need + 2 > home
+        if short:
+            text += ("\nLM Studio keeps its models in %s, whose drive has only %.0f GB free for about %.0f GB of models: free "
+                     "up space there, or pick another models folder in LM Studio (My Models) before downloading them."
+                     % (lm_dir, home, lm_need))
+        self.disk_lbl.configure(text=text, fg=WARN if short or (need > (free_gb(HERE) or 1e9)) else TEXT)
 
     # ---------------------------------------------------------------- libraries
     def comfy_python(self):
@@ -822,7 +1190,12 @@ class Wizard:
             self.say("Already available: %s" % (", ".join(m for m in mods if m not in miss) or "none"))
             self.say("Missing: %s" % (", ".join(mods[m] for m in miss) or "nothing"))
             self.ui(lambda: self.status(self.p_st, not miss, "libraries ready" if not miss else "%d to install" % len(miss)))
+            self.ui(self._libs_known, miss)
         self.task("Checking Python libraries", work)
+
+    def _libs_known(self, miss):
+        self.libs_missing = miss
+        self.update_disk()
 
     def link_comfy_libs(self):
         """Let the program use libraries from ComfyUI's own Python (same Python version only); they come last, so the
@@ -921,6 +1294,7 @@ class Wizard:
             self.ffmpeg = c[0]
             self.say("ffmpeg (needed to look at videos): %s" % c[0])
             self.ui(lambda: self.p_detail.configure(text="ffmpeg: %s" % c[0]))
+            self.ui(self.update_disk)
             return
         self.ui(self._ffmpeg_ask)
 

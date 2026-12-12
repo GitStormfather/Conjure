@@ -33,3 +33,4 @@ request_facts.json
 model_facts.json
 Conjure.exe
 Conjure.exe.new
+dist/

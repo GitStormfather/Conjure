@@ -1,0 +1,23 @@
+{
+  "about": "Models the setup suggests for the judge and the builder, best first. Each is a name 'lms get' accepts (LM Studio's own catalog, lmstudio.ai/models), the download size shown on its catalog page, and that page, which the setup reads again when it can to check the model is still there and its size. moe = a mixture-of-experts model: only a small part of it works at a time, so it still runs well when part of it sits in the computer's RAM instead of graphics memory. The setup picks the first one that fits the graphics card; edit this list to suggest others.",
+  "checked": "2026-12-11",
+  "judge": [
+    {"name": "qwen/qwen3.8-27b", "gb": 16.1, "page": "qwen3.8"},
+    {"name": "google/gemma-4-31b-qat", "gb": 19.0, "page": "gemma-4"},
+    {"name": "google/gemma-4-26b-a4b-qat", "gb": 15.6, "page": "gemma-4", "moe": true},
+    {"name": "google/gemma-4-12b-qat", "gb": 7.4, "page": "gemma-4"},
+    {"name": "qwen/qwen3.5-9b", "gb": 7.0, "page": "qwen3.5"},
+    {"name": "google/gemma-4-e4b-qat", "gb": 5.9, "page": "gemma-4"},
+    {"name": "qwen/qwen3.5-4b", "gb": 3.75, "page": "qwen3.5"},
+    {"name": "qwen/qwen3.5-2b", "gb": 2.0, "page": "qwen3.5"}
+  ],
+  "builder": [
+    {"name": "qwen/qwen4-35b-a3b", "gb": 21.5, "page": "qwen4", "moe": true},
+    {"name": "qwen/qwen3.8-27b", "gb": 16.1, "page": "qwen3.8"},
+    {"name": "google/gemma-4-26b-a4b-qat", "gb": 15.6, "page": "gemma-4", "moe": true},
+    {"name": "openai/gpt-oss-20b", "gb": 12.0, "page": "gpt-oss", "moe": true},
+    {"name": "mistralai/ministral-3-14b", "gb": 9.5, "page": "ministral"},
+    {"name": "google/gemma-4-12b-qat", "gb": 7.4, "page": "gemma-4"},
+    {"name": "qwen/qwen3.5-9b", "gb": 7.0, "page": "qwen3.5"}
+  ]
+}

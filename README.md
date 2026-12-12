@@ -26,8 +26,7 @@ The setup finds them (or you point at them) and only installs what is missing.
 - **A lot to download if you are starting from nothing.** Conjure needs ComfyUI (which makes the pictures), LM Studio
   (which runs the AI that builds and judges) and their models. If you already have any of them, your own copies and
   models are used and nothing is downloaded again. If you have none of them yet, expect to download
-  **tens of gigabytes** before the first result: as a guide, the AI that judges is about 8 GB, the AI that builds
-  workflows 13-15 GB, a picture model 6-12 GB, and a video model 12 GB or more plus its helper files. The setup asks
+  **tens of gigabytes** before the first result (usually 25-60 GB; see [Disk space](#disk-space)). The setup asks
   before every download, but it all has to come down once, and it needs that much free disk space.
 - **Much slower than doing it yourself, if you already know ComfyUI.** Conjure works things out by trying: building a
   new workflow can take 10-20 minutes before the first picture, and each round then makes several results, judges
@@ -140,24 +139,88 @@ are used: the setup finds what you already have (or asks you to point at it) and
 
 ## Install
 
-1. Download this repository (green **Code** button, then **Download ZIP**) and unzip it into a folder of your choice.
-2. Double-click **`Setup.bat`**.
+1. Download **`ConjureSetup.exe`** from this repository's **Releases** page and run it.
+   - Windows may say *"Windows protected your PC"*, because the installer is not signed. Press **More info**, then
+     **Run anyway**.
+2. Pick the folder for Conjure (it shows how much space each part takes, and how much is free) and press
+   **Install and open the setup**. Conjure's own files (under 5 MB) go into that folder, and the setup opens.
+
+*Without the installer:* download this repository (green **Code** button, then **Download ZIP**), unzip it anywhere and
+double-click **`Setup.bat`**. It is the same setup.
 
 The setup:
 
+- **Disk space:** the top of its window shows how much space is still needed for what is missing, and how much is free
+  where it goes. It warns when LM Studio's models would not fit on their drive.
 - **Python:** uses a Python 3.10-3.13 that is already on your computer, preferring the one that already has the most of
   the libraries this program needs. If there is none, it offers to install Python into a folder you pick.
 - **ComfyUI:** asks whether you already have it. If you do, it looks for it (Desktop app, Portable, or your own install)
   and asks you to point at it if it cannot find it. If you don't, it downloads ComfyUI Portable from ComfyUI's GitHub
   page (the right build for your graphics card) and unpacks it where you choose.
-- **LM Studio:** the same: finds your install, or installs LM Studio into the folder you choose. The judge needs a
-  model that can see images; if you have none, the setup can download one with LM Studio.
+- **LM Studio:** the same: finds your install, or installs LM Studio into the folder you choose.
+- **The judge and builder models:** it reads your graphics card's memory and your RAM and suggests a judge (it must
+  see images) and a builder that fit. **Download the suggested models** gets both with LM Studio. You can choose any
+  other model instead. The suggestions come from [`setup/model_suggestions.json`](setup/model_suggestions.json),
+  checked against LM Studio's catalog when the setup runs.
+  - *Why two models?* They do different jobs. The **judge** looks at every picture several times each round (the
+    score, close-ups of possible flaws, a second look at the best), so it must be able to see images and must fit
+    wholly in your graphics memory to stay quick. The **builder** writes the ComfyUI workflow and plans what to change
+    each round: far fewer calls, but harder thinking, so a bigger model does it better. It does not need to see images,
+    and a mixture-of-experts builder may run partly from your RAM. Only one of them is loaded at a time, so the two do
+    not need to fit together. When no model bigger than the judge fits your computer, the judge builds too and nothing
+    more is downloaded.
 - **Python libraries:** anything your Python, or ComfyUI's own Python, already has is used as it is; only missing
   libraries are installed. Sound judging (PyTorch, speech and sound recognition) is optional.
 - **ffmpeg** (to look at videos): uses yours if you have one, or offers to download it.
+- At the end it makes **`Conjure.exe`** in the Conjure folder and, if you like, a desktop shortcut.
 
 Nothing is downloaded without asking first. You can run `Setup.bat` again at any time (or *Settings > Run setup again*
 in the program) to change any of it.
+
+### Disk space
+
+Only what your computer does not have yet is downloaded. Sizes are rough:
+
+| Part | When it is needed | About |
+|---|---|---|
+| Conjure itself | always | under 5 MB |
+| Python 3.12 | no Python 3.10-3.13 found | 0.1 GB |
+| Conjure's Python libraries | always (most are small) | 0.3 GB |
+| Sound judging for videos | optional | 4 GB |
+| ComfyUI Portable | you have no ComfyUI | 8 GB (a 2 GB download, unpacked) |
+| LM Studio | you have none | 1.5 GB |
+| Judge model | you have no model that can see images | 2-19 GB, by graphics card (8 GB on a 16 GB card) |
+| Builder model | optional; the judge builds if none is chosen | 7-22 GB, by graphics card |
+| ffmpeg | you have none | 0.2 GB |
+| A first picture model | ComfyUI has none (asked for during your first run) | 5-25 GB |
+| A video model | your first video, if none is installed | 12 GB or more, plus helper files |
+
+Starting from nothing, plan for **25-60 GB** before the first picture. LM Studio keeps its models in your user folder
+unless you pick another folder in LM Studio (**My Models**), so that drive needs room for the judge and builder.
+
+### Getting more models yourself
+
+Conjure offers downloads when it needs them, but you can add models at any time without being asked. They are used
+from your next run.
+
+- **Picture and video models (ComfyUI):** put the files in ComfyUI's `models` folder, in the subfolder for their kind:
+  `checkpoints` (all-in-one models), `diffusion_models` (the main model when it comes without its text encoder and
+  VAE), `text_encoders`, `vae`, `loras`, `upscale_models`. The folder is `ComfyUI\models` inside ComfyUI Portable,
+  `Documents\ComfyUI\models` for the Desktop app, or the one set in your `extra_model_paths.yaml`. Where to get them:
+  - ComfyUI's own **Templates** (in ComfyUI: *Workflow > Browse Templates*): each one lists and downloads the files it
+    needs. Conjure builds from these templates too.
+  - **ComfyUI-Manager's Model Manager**, if you have ComfyUI-Manager installed.
+  - [Hugging Face](https://huggingface.co/models) and [Civitai](https://civitai.com/models): download the file and put
+    it in the matching folder. Conjure reads the prompting advice that comes with Civitai models.
+- **Judge and builder models (LM Studio):** in LM Studio, open **Discover** (the search icon) and download any model.
+  The judge needs one marked with the **Vision** (eye) icon. Then choose it in the setup (*Settings > Run setup again*)
+  or in `comfy_judge_settings.py` (`judge_model`, `builder_model`). The models the setup suggests are listed at
+  [lmstudio.ai/models](https://lmstudio.ai/models).
+
+### Building the installer (for whoever publishes Conjure)
+
+`venv\Scripts\python.exe setup\build_installer.py` makes `dist\ConjureSetup.exe` from the current commit (only committed
+files: never settings, runs or what Conjure learned on your computer). Attach it to a GitHub release.
 
 ## Use
 
@@ -219,7 +282,7 @@ Set `"research_syntax": "never"` in the settings to stay fully offline.
 
 | File | What it is |
 |---|---|
-| `Setup.bat`, `setup/`, `setup_wizard.py` | the setup |
+| `Setup.bat`, `setup/`, `setup_wizard.py` | the setup (`setup/installer.cs` and `setup/build_installer.py` make `ConjureSetup.exe`; `setup/model_suggestions.json` lists the suggested models) |
 | `Conjure.exe` (made by the setup from `setup/launcher.cs`), `Conjure.bat`, `comfy_judge_gui.py` | the program's window |
 | `Conjure_CLI.bat`, `comfy_judge_loop.py` | the engine (also usable from the command line) |
 | `comfy_agent.py`, `comfy_builder.py`, `comfy_templates.py`, `comfy_models.py`, `comfy_profile.py` | workflow building |
