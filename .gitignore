@@ -16,6 +16,7 @@ comfy_judge_settings.py.bak
 comfy_server_cmd.json
 model_profiles.json
 syntax_guides.json
+syntax_guides.before_update.json
 gui_state.json
 judge_feedback.json
 tags_danbooru.json

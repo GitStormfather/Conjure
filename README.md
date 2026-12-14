@@ -318,7 +318,9 @@ every setting is explained at the top of `comfy_judge_loop.py`.
 Images, videos, prompts and the judge all stay on your computer. The program connects to the internet only to:
 
 - Download things you agreed to (Python, ComfyUI, LM Studio, models, ffmpeg, libraries);
-- Look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`);
+- Look up how to prompt each model you use (a web search, once per model; the answer is kept in `syntax_guides.json`;
+  when an update writes these guides better, each one is written again the next time its model is used, and the old
+  ones are kept in `syntax_guides.before_update.json` - a guide you edited yourself is kept as it is);
 - Look up how to wire a model that has no working workflow yet (a web search, once per model; kept in `recipes.json`);
 - Find each model file you use on Civitai by its fingerprint (SHA-256) and read the prompts of its most-liked
   images, so prompts follow the format people who use that exact model write. Only the fingerprint is

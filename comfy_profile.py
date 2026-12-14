@@ -428,6 +428,21 @@ def _extract_from_text(base, text, ask):
             [surface(t) for t in res.get("negative_required", []) if ok(t)][:20])
 
 
+GUIDE_CHARS = 4000       # the longest a model's prompting guide may be, and all of it is shown wherever it is used
+                         # (its special syntax, such as dialogue markers, is often near the end). The guide is asked
+                         # to be under 2500 characters; this leaves room for one that runs over. About 1000 tokens:
+                         # small next to any builder context
+
+
+def cut_guide(text, n=GUIDE_CHARS):
+    """The guide cut to n characters at the end of a line (never half an example)."""
+    text = str(text or "")
+    if len(text) <= n:
+        return text
+    cut = text.rfind("\n", 0, n + 1)
+    return text[:cut if cut > n // 2 else n].rstrip()
+
+
 PROFILE_VERSION = 3      # profiles built by an older version are rebuilt (unless locked)
 
 
