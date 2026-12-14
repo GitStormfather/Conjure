@@ -674,6 +674,14 @@ def main_model_arch(g, index):
     return ""
 
 
+def _project(url):
+    """The project a download address belongs to (its site and first two path parts: a Hugging Face repository);
+    "" when there is none."""
+    p = urllib.parse.urlparse(str(url or ""))
+    parts = [x for x in p.path.split("/") if x]
+    return ("%s/%s" % (p.netloc.lower(), "/".join(parts[:2]).lower())) if p.netloc and len(parts) >= 2 else ""
+
+
 class Library:
     """The templates usable on this computer, converted and fitted, with what each one still needs."""
 
@@ -731,9 +739,20 @@ class Library:
                 comfy_profile.add_template_prompts(t["name"], fitted)
                 notes = note_texts(ui)
                 if notes:
+                    notes = ["(from ComfyUI's example \"%s\") %s" % (t.get("title") or t["name"], x) for x in notes]
+                    urls = {m["name"]: m.get("url") or "" for ms in models.values() for m in ms}
+                    was = {b.strip(): a.strip() for a, b in (re.match(r"(.+?) -> (.+?) \(", s).groups()
+                                                             for s in swaps if re.match(r"(.+?) -> (.+?) \(", s))}
+                    gone = [m.get("url") or "" for m in missing]
                     for n in fitted.values():
                         for v in n.get("inputs", {}).values():
                             if isinstance(v, str) and re.search(r"\.(safetensors|gguf|ckpt|sft|pt|pth)$", v, re.I):
+                                # an example that needs files from another project than this file's own (a different
+                                # text encoder or prompt rewriter around the same base model) prompts differently:
+                                # its notes are not about prompting this file
+                                own = _project(urls.get(was.get(v, v), ""))
+                                if any(not own or _project(u) != own for u in gone):
+                                    continue
                                 key = os.path.basename(v.replace("\\", "/"))
                                 NOTES.setdefault(key, [])
                                 NOTES[key] += [x for x in notes if x not in NOTES[key]]
