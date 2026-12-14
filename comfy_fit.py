@@ -175,6 +175,27 @@ def kind_of_folder(folder):
 LAST_ERROR = {"code": None}
 
 
+class _SignInStaysOnSite(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but send a sign-in key only to the site it is for. Civitai answers a download with a
+    redirect to its file storage at a signed address: a key sent along there too is refused ("Bad Request: only one
+    auth mechanism allowed"), and the storage has no business seeing it anyway."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlparse(newurl).netloc.lower() != \
+                urllib.parse.urlparse(req.full_url).netloc.lower():
+            new.remove_header("Authorization")
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SignInStaysOnSite)
+
+
+def open_url(req, timeout=60):
+    """urllib.request.urlopen, but a sign-in key never follows a redirect to another site."""
+    return _OPENER.open(req, timeout=timeout)
+
+
 def header_problem(url, name, want_arch=""):
     """Why a model file on the web is not a base model plain ComfyUI loads (from its header only), or ""."""
     if re.search(r"control.?net|ip.?adapter", str(name), re.I):
@@ -209,7 +230,7 @@ def _fetch(url, start, end, out):
     elif civ and host.endswith("civitai.com"):
         headers["Authorization"] = "Bearer " + civ
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with open_url(req, timeout=60) as r:
         data = r.read(end - start + 1)
     out.write(data)
     return len(data)

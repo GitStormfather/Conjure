@@ -302,7 +302,7 @@ class Download(threading.Thread):
             if civ and urllib.parse.urlparse(self.url).netloc.endswith("civitai.com"):
                 headers["Authorization"] = "Bearer " + civ        # only sent to Civitai (some models need a sign-in)
             req = urllib.request.Request(self.url, headers=headers)
-            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+            with comfy_fit.open_url(req, timeout=60) as resp, open(part, "wb") as out:
                 if "text/html" in (resp.headers.get("Content-Type") or "").lower() or \
                         re.search(r"(^|\.)auth\.|/login", resp.geturl() or ""):
                     # the site sent its sign-in page instead of the file
