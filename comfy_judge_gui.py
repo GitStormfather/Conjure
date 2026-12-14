@@ -1794,11 +1794,11 @@ class App:
         f = tk.Frame(w, bg=PANEL)
         f.pack(fill="x", padx=16, pady=(8, 0))
         tk.Label(f, text="Downloads", bg=PANEL, fg=TEXT, font=(FONT, 10, "bold")).pack(anchor="w")
-        tk.Label(f, text="Civitai lets Conjure download models only with your Civitai API key (free: Civitai > Account "
-                 "settings > API Keys). A Hugging Face token is only needed for models you must accept a licence for. "
+        tk.Label(f, text="Civitai lets Conjure download models only with your Civitai API key (free: Get one opens Civitai's "
+                 "account security page, where API Keys are made). A Hugging Face token is only needed for models you must accept a licence for. "
                  "Kept on this computer (gui_state.json); each is only sent to its own site.", bg=PANEL, fg=FAINT,
                  font=(FONT, 9), wraplength=560, justify="left").pack(anchor="w")
-        for label, var, page in (("Civitai API key", self.civitai_key, "https://civitai.com/user/account"),
+        for label, var, page in (("Civitai API key", self.civitai_key, "https://civitai.com/user/account/security"),
                                  ("Hugging Face token", self.hf_token, "https://huggingface.co/settings/tokens")):
             k = tk.Frame(f, bg=PANEL)
             k.pack(fill="x", pady=(4, 0))
