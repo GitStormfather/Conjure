@@ -2810,6 +2810,22 @@ def heard_items(items):
     return _HEARD[key]
 
 
+COMPLAINS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["about"], "properties": {
+    "about": {"type": "boolean"}}}
+
+
+def verdict_complains(v, item):
+    """Whether the whole-picture verdict's own complaints (missing or wrong) include this part of the request."""
+    complaints = [str(x) for x in list(v.get("missing") or []) + list(v.get("wrong") or [])
+                  if not str(x).startswith("defect (")]
+    if not complaints:
+        return False
+    r = ask_schema("A part of a picture request: %s\nComplaints about the picture:\n%s\n\nIs any of these complaints "
+                   "about that part (the same requirement, or something it needs, in any wording)? JSON {\"about\": "
+                   "true|false}" % (item, "\n".join("- " + x for x in complaints)), COMPLAINS_SCHEMA, 0)
+    return True if r is None else bool(r.get("about"))
+
+
 def check_request(media, goal, v, audio=None):
     """Check each part of the request on its own and lower the score for what is missing: the overall score alone
     lets a picture through that shows most of the request. Every answer gets a second opinion (does what the judge said
@@ -2859,6 +2875,23 @@ def check_request(media, goal, v, audio=None):
         except Exception:
             pass
         final.append({"item": item, "answer": answer, "seen": seen, "first": first})
+    # a part the per-part check calls missing or partial, while the whole-picture verdict raised nothing about it:
+    # the two looks disagree, so one more look at the picture for that part decides - with the user's corrections,
+    # which show what they count as there (a small judge describes some things only vaguely, and then its own vague
+    # words do not seem to match the request)
+    for c in final:
+        if c["answer"] != "yes" and not c["seen"].startswith("(heard)") and not verdict_complains(v, c["item"]):
+            try:
+                again = _yes(media, ("Look closely at the %s. Does it show this part of the request: %s\nAnswer yes "
+                                     "when the %s shows it, in whatever form or style it is drawn; no only when it "
+                                     "clearly does not." % ("video" if media[1] else "picture", c["item"],
+                                                            "video" if media[1] else "picture")) + feedback_note(media[1]))
+            except Exception:
+                again = False
+            print("    the whole-picture verdict found nothing missing for \"%s\", the per-part check said %s - "
+                  "looked again: %s" % (c["item"][:100], c["answer"], "it is there" if again else c["answer"]))
+            if again:
+                c["answer"], c["looked_again"] = "yes", True
     v["checklist"] = final
     overruled_by_checks(v, [c for c in final if c["answer"] == "yes"])
     misses = [c for c in final if c["answer"] != "yes"]
