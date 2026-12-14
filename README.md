@@ -92,6 +92,10 @@ expect rough edges, and please report what goes wrong. An [automatic test](https
 on a fresh Ubuntu machine with no graphics card installs Conjure with the installer, checks the Linux parts and opens the
 setup and Conjure's window each time the code changes; making pictures and videos on Linux has not been tried. It needs a Python 3.10 or newer with tkinter and venv (on Ubuntu:
 `sudo apt install python3 python3-tk python3-venv`).
+On atomic Fedora systems (Silverblue, Bluefin, Bazzite), whose own Python has no tkinter, the setup also looks for a
+Python from [uv](https://docs.astral.sh/uv/) or Homebrew, and if it finds none and uv is there, it offers to get one
+with `uv python install 3.12` (no sudo). Without uv: `brew install python-tk@3.13`. ffmpeg there comes from
+`brew install ffmpeg` if your system does not already have it.
 
 1. Download **`conjure-linux-install.sh`** from the [Releases page](https://github.com/GitStormfather/Conjure/releases/latest)
    and run it in a terminal: `sh conjure-linux-install.sh`. It asks for a folder (`~/Conjure` if you just press

@@ -645,6 +645,9 @@ def ffmpeg_candidates(extra_pythons=()):
     local = os.path.join(HERE, "tools", "ffmpeg", "ffmpeg.exe" if WIN else "ffmpeg")
     if os.path.isfile(local):
         out.append(local)
+    brew = "/home/linuxbrew/.linuxbrew/bin/ffmpeg"     # Homebrew on Linux (not on PATH when opened from the menu)
+    if not WIN and os.path.isfile(brew):
+        out.append(brew)
     # imageio-ffmpeg (often installed with ComfyUI) carries its own ffmpeg.exe
     for py in extra_pythons:
         ver, paths = site_packages_of(py)
@@ -1584,9 +1587,12 @@ class Wizard:
 
     def _ffmpeg_ask(self):
         if not WIN:                      # Linux: ffmpeg comes from the system's own packages
-            pm = next(((m, c) for m, c in (("apt-get", "sudo apt install ffmpeg"), ("dnf", "sudo dnf install ffmpeg"),
-                                           ("pacman", "sudo pacman -S ffmpeg"), ("zypper", "sudo zypper install ffmpeg"))
-                       if shutil.which(m)), (None, "your system's package manager"))
+            # atomic Fedora (Silverblue, Bluefin, Bazzite...) cannot use dnf on the system: Homebrew is the usual way
+            managers = (("apt-get", "sudo apt install ffmpeg"), ("dnf", "sudo dnf install ffmpeg"),
+                        ("pacman", "sudo pacman -S ffmpeg"), ("zypper", "sudo zypper install ffmpeg"))
+            if os.path.exists("/run/ostree-booted"):
+                managers = (("brew", "brew install ffmpeg"),)
+            pm = next(((m, c) for m, c in managers if shutil.which(m)), (None, "your system's package manager"))
             messagebox.showinfo("ffmpeg", "ffmpeg (used to look at videos) is not on this computer.\n\nInstall it with:\n\n"
                                 "%s\n\nthen press 'Check what is missing' again." % pm[1])
             self.p_detail.configure(text="ffmpeg: not installed - install it with: %s" % pm[1])
