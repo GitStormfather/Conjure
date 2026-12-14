@@ -2554,14 +2554,24 @@ class Agent:
         except Exception:
             pass
         prof = self.profile or {}
+        # the model's own documentation decides the format (its fields, markers and syntax such as dialogue tags);
+        # the example prompts then only show what people write about, and may be in a looser format
+        doc = prof.get("notes", "") if "web research" in prof.get("sources", []) else ""
+        if doc:
+            fmt_from += (" - an example only: where it differs from HOW TO PROMPT THIS MODEL above, follow the "
+                         "documentation's format and syntax, not this example's")
         text = ("Write the prompt text for this request. The workflow is already built and works; only its prompt text "
-                "changes.\nUSER REQUEST: %s\nMODEL: %s\nPROMPT STYLES (use the one for this model):\n%s\n"
+                "changes.\nUSER REQUEST: %s\nMODEL: %s\n%sPROMPT STYLES (use the one for this model):\n%s\n"
                 "%s (copy its FORMAT - layout, length, tags or sentences, sections - never its subject; "
                 "tags for who or how many are in the picture, such as 1girl, 1boy, solo or 2girls, are subject, not "
                 "format: write the ones THIS request's subjects need):\n%s\n"
                 "%s%s%s\n"
                 "Reply with JSON: positive = the prompt for THIS request in that format; negative = %s." % (
-                    self.goal, ", ".join(main_models(self.g.nodes)), styles, fmt_from, fmt,
+                    self.goal, ", ".join(main_models(self.g.nodes)),
+                    ("HOW TO PROMPT THIS MODEL (its documentation) - write the prompt in exactly this format, using "
+                     "its fields and markers for everything the request asks for (for example spoken words in its "
+                     "dialogue syntax):\n%s\n" % comfy_profile.cut_guide(doc)) if doc else "",
+                    styles, fmt_from, fmt,
                     ("Terms this model's prompt always needs at the start: %s\n" % ", ".join(prof["positive_required"]))
                     if prof.get("positive_required") else "",
                     ("Its current negative prompt: %s\n" % neg_now[:600]) if neg else "",
@@ -2571,7 +2581,7 @@ class Agent:
                     if neg else "an empty string (this graph has "
                     "no negative prompt)"))
         schema = {"type": "object", "additionalProperties": False, "required": ["positive", "negative"],
-                  "properties": {"positive": {"type": "string", "maxLength": 1500},
+                  "properties": {"positive": {"type": "string", "maxLength": 3000},
                                  "negative": {"type": "string", "maxLength": 400}}}
         t0 = time.time()
         r = self.ask(text, schema)

@@ -537,7 +537,7 @@ def build_profile(base, examples, ask, model_dirs=(), log=print, research=None, 
             prof["style"] = style_of(tpl["pos"])
     if guide:
         prof["sources"].append("web research")
-        prof["notes"] = guide[:1200]
+        prof["notes"] = cut_guide(guide)
         if ask:
             prof["positive_required"], prof["negative_required"] = extract_from_text(base, guide, ask)
         if re.search(r"(does not|doesn't|do not|don't) (support|use|need) (a )?negative|negative prompts? (is|are) (ignored|not (used|supported))"
@@ -602,6 +602,18 @@ class Profiles:
         have = self.data.get(base)
         if have and (have.get("locked") or (sorted(have.get("_evidence", [])) == names and have.get("v") == PROFILE_VERSION
                                             and not (have.get("unverified") and research and not have.get("researched")))):
+            if research and "web research" in have.get("sources", []):
+                # the guide may have been written again since (an update writes guides better): use the current one
+                try:
+                    guide = research(base) or ""
+                except Exception:
+                    guide = ""
+                if guide and cut_guide(guide) != have.get("notes"):
+                    have["notes"] = cut_guide(guide)
+                    try:
+                        json.dump(self.data, open(self.path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+                    except OSError:
+                        pass
             return have
         prof = build_profile(base, examples, ask, model_dirs, log, research, history_dirs, template_dirs, community)
         prof["_evidence"] = names
@@ -626,8 +638,10 @@ def describe(prof):
     if prof.get("negative_required"):
         bits.append("the negative prompt must contain: " + ", ".join(prof["negative_required"]))
     if prof.get("notes"):
-        bits.append("%s: " % ("how to prompt this model (from the web)" if "web research" in prof.get("sources", [])
-                              else "notes kept for this model") + re.sub(r"\s+", " ", prof["notes"])[:600])
+        web = "web research" in prof.get("sources", [])
+        bits.append("%s:\n" % ("HOW TO PROMPT THIS MODEL (its documentation, from the web) - write the prompt in exactly "
+                               "this format and syntax" if web else "notes kept for this model")
+                    + (cut_guide(prof["notes"]) if web else re.sub(r"\s+", " ", prof["notes"])[:600]))
     if prof.get("examples"):
         bits.append("REAL PROMPTS people wrote for this exact model (copy their FORMAT - order, tags or sentences, "
                     "quality tags - never their subject):\n" + "\n".join("  - " + x for x in prof["examples"]))

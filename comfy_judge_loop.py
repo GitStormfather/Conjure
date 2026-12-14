@@ -3809,7 +3809,7 @@ def fit_prompt_form(prompt):
     if wants != "sentences":
         r = ask_schema("A model's prompting guide and an example prompt:\nGUIDE: %s\nEXAMPLE: %s\n\nDoes this model want "
                        "its prompts as short comma-separated tags, as full descriptive sentences, or either? JSON "
-                       "{\"wants\": \"tags|sentences|either\"}" % (str(SYNTAX.get("guide") or "")[:2500],
+                       "{\"wants\": \"tags|sentences|either\"}" % (str(SYNTAX.get("guide") or "")[-(comfy_profile.GUIDE_CHARS + 2500):],
                                                                  str(SYNTAX.get("example") or "(none)")[:800]),
                        FORM_SCHEMA, 0) or {}
         wants = r.get("wants")
@@ -6071,6 +6071,15 @@ def main():
             try:
                 if guide:
                     use_guide_required(built["workflow"], guide)
+                    if SYNTAX.get("booru"):
+                        # what people post for this model may be tag lists, but its documentation decides the form
+                        r = ask_schema("A model's prompting guide (from its documentation):\nGUIDE: %s\n\nDoes this "
+                                       "guide say to write prompts as short comma-separated tags, as full descriptive "
+                                       "sentences (or structured fields of sentences), or either? JSON "
+                                       "{\"wants\": \"tags|sentences|either\"}" % comfy_profile.cut_guide(guide), FORM_SCHEMA, 0) or {}
+                        if r.get("wants") == "sentences":
+                            print("  this model's documentation asks for sentences: its prompt is not turned into tags")
+                            SYNTAX.update(booru=False, name="sentences")
                 if SYNTAX.get("booru"):
                     try:
                         active_prompt = tagify(active_prompt, goal)
