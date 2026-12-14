@@ -3454,6 +3454,37 @@ def _styles():
         return {}
 
 
+def learn_not_picture(model, terms):
+    """Remember terms the prompt check found are not about the picture (begging or site tags copied from the model's
+    community prompts), so they are taken out of that model's example prompts from now on."""
+    if not model or not terms:
+        return
+    known = _styles()
+    entry = known.setdefault(model, {})
+    have = entry.setdefault("not_picture_terms", [])
+    new = [t for t in terms if t not in have]
+    if not new:
+        return
+    have.extend(new)
+    try:
+        with open(STYLE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(known, fh, indent=1, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def without_terms(text, terms):
+    """`text` without the given terms: whole terms of a one-line tag prompt, else the phrases inside sentences."""
+    text = str(text or "")
+    if "\n" not in text.strip():
+        kept = [(t, w) for t, w in comfy_tags.split_prompt(text) if t.strip() not in terms]
+        if len(kept) < len(comfy_tags.split_prompt(text)):
+            return comfy_tags.join_prompt(kept)
+    for t in terms:
+        text = drop_phrase(text, t)
+    return text.strip(" ,")
+
+
 def model_makes(base, search=True):
     """One line on what an installed base model's pictures look like, written by the loaded LM Studio model from the
     prompts of the model's most-liked Civitai pictures, else from a web search about it; "" when nothing tells.
@@ -3655,8 +3686,12 @@ def review_prompts(goal, positive, negative="", has_negative=True):
     """(positive, negative) checked by the loaded LM Studio model against the request and the model's prompting guide:
     terms working against the request removed, and what the prompt lost or the guide says to add, added."""
     try:
+        off = []
         pos_rm, neg_rm, add = comfy_style.review_prompt(ask_schema, goal, positive, negative, SYNTAX.get("guide", ""),
-                                                        has_negative, facts=SYNTAX.get("subject", ""))
+                                                        has_negative, facts=SYNTAX.get("subject", ""), not_picture=off)
+        if off:
+            print("  not about the picture (a message to a site's viewers, or a site tag): %s" % ", ".join(off))
+            learn_not_picture(SYNTAX.get("model"), off)
     except Exception as e:
         print("  could not check the prompt against the request: %s" % e)
         return positive, negative
@@ -4321,9 +4356,14 @@ def civitai_entry(model, skip_not_picture=True):
         return None
     entry = comfy_civitai.lookup(path, print)
     if entry and skip_not_picture:
-        skip = set((_styles().get(os.path.basename(path)) or {}).get("skip") or [])
+        known = _styles().get(os.path.basename(path)) or {}
+        skip = set(known.get("skip") or [])
         if skip:
             entry = dict(entry, prompts=[x for x in entry.get("prompts") or [] if x.get("prompt") not in skip])
+        off = set(known.get("not_picture_terms") or [])
+        if off:                          # learned by the prompt check: not about the picture, so not an example either
+            entry = dict(entry, prompts=[dict(x, prompt=without_terms(x.get("prompt"), off))
+                                         for x in entry.get("prompts") or []])
     return entry
 
 
@@ -4334,6 +4374,7 @@ def apply_community(wf):
     prof = comfy_profile.community_profile(mains[0], entry) if entry else None
     if not prof:
         return False
+    SYNTAX["model"] = os.path.basename(str(mains[0]).replace("\\", "/"))
     ex = comfy_civitai.examples(entry, 3, keep=comfy_profile.typical(prof))
     SYNTAX["example"] = "\n".join(ex)[:1500] or SYNTAX["example"]
     SYNTAX["guide"] += COMMUNITY_NOTE % prof["notes"]
@@ -5608,7 +5649,7 @@ def main():
         ex_text = (example or str(wf[pn]["inputs"][field_of(wf, pn, "positive")]))[:1500]
         style = detect_style(wf, ex_text)
         SYNTAX.update(name=style, guide=CFG["prompt_guide"] or PROMPT_STYLES[style], example=ex_text or "(none)",
-                      lead=[], neg_required=[], neg_dropped=[], booru=is_booru(wf, ex_text))
+                      lead=[], neg_required=[], neg_dropped=[], booru=is_booru(wf, ex_text), model="")
         comfy_tags.LEAD[:] = []
         if example and style != "keep" and not CFG["prompt_guide"]:
             SYNTAX["guide"] += " Keep the layout of the EXAMPLE PROMPT (its sections, labels and closing exclusions)."

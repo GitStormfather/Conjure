@@ -26,12 +26,13 @@ LOOK_DEF = ("the look, art style or medium the request's own words name or clear
 _TERMS = {"type": "array", "items": {"type": "string", "maxLength": 120}, "maxItems": 30}
 REVIEW_SCHEMA = {"type": "object", "additionalProperties": False,
                  "required": ["request_look", "look_terms_against", "negative_terms_against", "subject_terms_against",
-                              "contradictions", "unrequested_parts", "lost_from_request"],
+                              "not_picture_terms", "contradictions", "unrequested_parts", "lost_from_request"],
                  "properties": {
                      "request_look": {"type": "string", "maxLength": 160},
                      "look_terms_against": _TERMS,
                      "negative_terms_against": _TERMS,
                      "subject_terms_against": _TERMS,
+                     "not_picture_terms": _TERMS,
                      "contradictions": {"type": "array", "maxItems": 6, "items": {
                          "type": "object", "additionalProperties": False, "required": ["terms", "keep"],
                          "properties": {"terms": _TERMS, "keep": {"type": "string", "maxLength": 80}}}},
@@ -94,7 +95,7 @@ def unfit_models(ask, goal, makes):
     return out
 
 
-def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True, facts=""):
+def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True, facts="", not_picture=None):
     """(positive terms to remove, negative terms to remove, pieces to add to the positive), checked against the request
     and the model's own prompting guide: terms asking for another look than the request, negative terms suppressing
     what it asks for, terms about the subjects that the request contradicts, terms that contradict each other, whole
@@ -119,6 +120,9 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True,
             "request's subjects that its words contradict (a different number of people, gender, pose or action)" +
             (", or that what is KNOWN ABOUT THE NAMED SUBJECTS below contradicts or does not support (clothing, gear or features a named "
              "subject does not have)" if facts else "") + ";\n"
+            "not_picture_terms = terms of the positive prompt, copied exactly, that do not describe the picture at "
+            "all: messages or requests to a website's viewers (asking for likes, tips or the site's points), and "
+            "site, account or contest tags. Never list a term the request itself asks for;\n"
             "contradictions = groups of positive prompt terms that cannot all be true of one picture (for example two "
             "different poses or times of day), each {terms: copied exactly, keep: the one of them the request means, "
             "or the first};\n"
@@ -141,6 +145,12 @@ def review_prompt(ask, goal, positive, negative="", guide="", has_negative=True,
     pos = [str(t).strip() for t in r.get("look_terms_against") or [] if inside(t, positive)]
     neg = [str(t).strip() for t in r.get("negative_terms_against") or [] if inside(t, negative)]
     pos += [str(t).strip() for t in r.get("subject_terms_against") or [] if inside(t, positive)]
+    said = re.sub(r"[\s_]+", " ", str(goal).lower())
+    off = [str(t).strip() for t in r.get("not_picture_terms") or [] if inside(t, positive)
+           and re.sub(r"[\s_]+", " ", str(t).strip(" ()").lower()) not in said]
+    pos += off
+    if not_picture is not None:                       # the caller learns them (for the model's example prompts)
+        not_picture.extend(off)
     for group in r.get("contradictions") or []:
         if isinstance(group, dict):
             terms = [str(t).strip() for t in group.get("terms") or [] if inside(t, positive)]
