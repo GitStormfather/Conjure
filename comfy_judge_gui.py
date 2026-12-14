@@ -3,7 +3,7 @@
 Runs comfy_judge_loop.py as a separate process (a crash or a stop never takes the window down) and reads its
 output line by line. Start it with Conjure.bat, or: venv\\Scripts\\pythonw.exe comfy_judge_gui.py
 """
-import hashlib, json, os, queue, re, runpy, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, webbrowser
+import hashlib, json, os, queue, re, runpy, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -341,7 +341,19 @@ class Download(threading.Thread):
             except OSError:
                 pass
             msg = str(e)
-            if isinstance(e, PermissionError) and "signed-in" not in msg:
+            said = ""
+            if isinstance(e, urllib.error.HTTPError):
+                try:                                  # the site's own explanation (Civitai sends one with each refusal)
+                    body = e.read(4000).decode("utf-8", "replace")
+                    said = str((json.loads(body) or {}).get("message") or "") if body.lstrip().startswith("{") else ""
+                except Exception:
+                    said = ""
+            if said and not re.search(r"(?i)api key|token|logged in|log ?in|sign(ed)? ?in|authenticat", said) and \
+                    urllib.parse.urlparse(self.url).netloc.endswith("civitai.com"):
+                # refused for a reason other than the key (downloads switched off by its creator, early access...)
+                msg = ("Civitai refused this download: %s. Your key is not the problem. Use Open download page to see "
+                       "what it allows." % said.rstrip("."))
+            elif isinstance(e, PermissionError) and "signed-in" not in msg:
                 msg += " - you can still look at it with Open download page and decide for yourself"
             elif ("401" in msg or "403" in msg) and urllib.parse.urlparse(self.url).netloc.endswith("civitai.com"):
                 msg = ("Civitai only lets downloads through with your Civitai API key%s. Add one in Settings > "

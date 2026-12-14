@@ -3965,6 +3965,10 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3):
                 if r["file"].lower() in have or r["url"] in seen or (r.get("sha256") and r["sha256"] in seen):
                     continue                          # installed, or the same file already found (on either site)
                 seen.update([r["url"], r.get("sha256") or r["url"]])
+                ok, why = comfy_civitai.downloadable(r.get("version_id"))
+                if not ok:
+                    print("  not offering %s: %s" % (r["name"], why))
+                    continue
                 cands.append(dict(r, source="Civitai"))
         if CFG["search_hf"]:
             for r in comfy_hf.search(query, bm, 6, CFG.get("hf_bases")):

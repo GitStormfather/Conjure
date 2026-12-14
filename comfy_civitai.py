@@ -261,6 +261,32 @@ def popular_families(log=print, max_age_h=24):
     return dict(items)
 
 
+_DOWNLOADABLE = {}
+
+
+def downloadable(version_id):
+    """(True, "") when Civitai lets this model version's file be downloaded; (False, why) when its creator allows it
+    only in Civitai's own online generator, or it is still early access (paid or limited). The search listing does
+    not say: its own version page does. True when that cannot be checked (the download then says what is wrong)."""
+    if not version_id:
+        return True, ""
+    if version_id not in _DOWNLOADABLE:
+        try:
+            v = _get("%s/model-versions/%s" % (API, version_id))
+            usage, avail = v.get("usageControl"), v.get("availability")
+            if usage and usage != "Download":
+                _DOWNLOADABLE[version_id] = (False, "its creator allows it only in Civitai's online generator "
+                                                    "(downloads are switched off)")
+            elif avail in ("EarlyAccess", "Private"):
+                _DOWNLOADABLE[version_id] = (False, "it is %s on Civitai" % (
+                    "still early access" if avail == "EarlyAccess" else "private"))
+            else:
+                _DOWNLOADABLE[version_id] = (True, "")
+        except Exception:
+            return True, ""
+    return _DOWNLOADABLE[version_id]
+
+
 def search(query, kind="LORA", base_model="", limit=8, log=print):
     """Models on Civitai matching a few words, for one base model ("Pony", "Qwen 2.1"...): [{"name", "kind",
     "base_model", "file", "size_mb", "url" (its page), "download" (direct file link), "downloads", "tags", "about",
