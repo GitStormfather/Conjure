@@ -283,6 +283,15 @@ first time (and `Conjure.bat` still works too).
   had used them all). If another run is going, it carries on once that one ends. Scoring a result lower than the
   judge did also takes back the win of the recipe that made it.
 - **Stop** ends a run cleanly: ComfyUI and the AI models are shut down, and everything made so far is kept.
+- **From your phone:** turn on **Settings > Phone** and scan the code it shows with your phone's camera (the phone must
+  be on the same Wi-Fi). The phone gets a page made for its screen with the same run as the window: the prompt, Image
+  or Video, a picture from the phone to start from, Make and Stop, the progress, the results with their scores and
+  the judge's reasons, Disagree, and Edit this picture / Make a video from this picture. The page works while the Conjure window is open on the computer. Questions such
+  as a model download are still answered on the computer. Only devices on your own network can reach it, and only
+  ones that opened the code's address (it holds a key; **New address** unpairs every phone). Windows may ask once
+  whether to let Python use the network: allow it on private networks. Your Wi-Fi must also be a Private network in
+  Windows (Settings > Network & Internet > Wi-Fi > your network); Settings > Phone warns when it is set to Public. Away from home it works over
+  [Tailscale](https://tailscale.com), never the open internet.
 - **Activity** shows the full log. **Settings** has the number of rounds, results per round, pass score and more.
 - **Updates:** once a day, when it opens, Conjure asks GitHub whether a newer version is out, and if so shows what is
   new. Nothing is downloaded unless you press **Download and install** and agree. Only Conjure's own program files
@@ -326,6 +335,9 @@ Images, videos, prompts and the judge all stay on your computer. The program con
 - Check once a day whether a newer version of Conjure is out (one request to GitHub's list of releases; turn it off
   in Settings), and download it only if you agree.
 
+The phone page (off unless you turn it on) is only served on your own network; pictures you send from the phone
+are kept in `phone_uploads`.
+
 Set `"research_syntax": "never"` in the settings, and turn the update check off in Settings, to stay fully offline.
 
 ## Files
@@ -346,6 +358,7 @@ Set `"research_syntax": "never"` in the settings, and turn the update check off 
 | `comfy_notify.py` | Windows notifications when a run needs you |
 | `comfy_update.py` | new versions of Conjure: checks GitHub's releases, installs one only when you agree, and can go back |
 | `VERSION` | the version of this copy (compared with the latest release) |
+| `comfy_remote.py`, `phone.html`, `comfy_qr.py` | the phone page (Settings > Phone): its server, the page, and the QR code that pairs a phone |
 | `comfy_tags.py` | turns plain words into real Danbooru tags, for models whose own prompts are mostly Danbooru tags |
 | `comfy_feedback.py` | your corrections of the judge's scores |
 | `comfy_recipes.py` | the workflows it learned to work (kept in `recipes.json`, which is yours and not shared) |

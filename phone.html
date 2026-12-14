@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111114">
+<title>Conjure</title>
+<style>
+  :root { --bg:#111114; --panel:#1b1b20; --card:#232329; --hi:#2d2d35; --line:#34343c; --text:#ececef;
+          --muted:#9a9aa2; --faint:#606068; --good:#3fb950; --ok:#d29922; --bad:#f85149; --warn:#e3b341; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { padding:env(safe-area-inset-top) 0 calc(16px + env(safe-area-inset-bottom)); }
+  header { position:sticky; top:0; z-index:5; background:var(--bg); padding:12px 14px 8px; border-bottom:1px solid var(--line); }
+  h1 { font-size:18px; margin:0 0 6px; letter-spacing:.3px; }
+  #stage { font-weight:600; } #step { color:var(--muted); font-size:13px; }
+  .row { display:flex; align-items:center; gap:8px; }
+  .spread { justify-content:space-between; }
+  #elapsed { color:var(--faint); font-size:13px; } #best { color:var(--good); font-weight:600; font-size:13px; }
+  .bar { height:6px; background:var(--card); border-radius:3px; overflow:hidden; margin-top:6px; }
+  .bar > div { height:100%; width:0; background:#fff; transition:width .4s; }
+  #waiting { display:none; margin-top:8px; padding:8px 10px; border:1px solid var(--warn); border-radius:8px; color:var(--warn); font-size:13px; }
+  main { padding:12px 14px; }
+  .box { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px; }
+  textarea { width:100%; background:transparent; color:var(--text); border:0; outline:0; resize:vertical; font-family:inherit; font-size:16px; line-height:1.4; min-height:84px; }
+  .seg { display:inline-flex; background:var(--card); border-radius:999px; padding:3px; flex-wrap:wrap; }
+  .seg button { border:0; background:transparent; color:var(--muted); padding:7px 12px; border-radius:999px; font:inherit; font-size:14px; }
+  .seg button.on { background:var(--hi); color:var(--text); }
+  .opts { display:flex; flex-direction:column; gap:8px; margin-top:8px; }
+  .opts label { color:var(--faint); font-size:12px; min-width:48px; }
+  .pill { border:1px solid var(--line); background:var(--card); color:var(--text); padding:9px 14px; border-radius:999px; font:inherit; }
+  .pill.main { background:#fff; color:#111; border-color:#fff; font-weight:700; min-width:110px; }
+  .pill.danger { background:var(--bad); border-color:var(--bad); color:#111; font-weight:700; }
+  .pill:disabled { opacity:.45; }
+  #chip { display:none; align-items:center; gap:8px; background:var(--card); border-radius:8px; padding:6px 8px; margin-bottom:8px; font-size:13px; color:var(--muted); }
+  #chip b { color:var(--text); font-weight:600; word-break:break-all; }
+  #msg { color:var(--bad); font-size:13px; min-height:18px; margin-top:6px; }
+  h2 { font-size:14px; color:var(--muted); font-weight:600; margin:18px 0 8px; }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; }
+  .card { background:var(--card); border-radius:10px; overflow:hidden; border:2px solid var(--card); }
+  .card.best { border-color:var(--good); }
+  .thumb { aspect-ratio:4/3; background:#000; display:flex; align-items:center; justify-content:center; color:var(--faint); font-size:12px; position:relative; }
+  .thumb img, .thumb video { width:100%; height:100%; object-fit:contain; display:block; }
+  .thumb .play { position:absolute; inset:auto 6px 6px auto; background:rgba(0,0,0,.6); border-radius:4px; padding:1px 6px; font-size:11px; color:#fff; }
+  .cap { display:flex; justify-content:space-between; align-items:center; padding:6px 8px; gap:4px; font-size:12px; color:var(--muted); }
+  .cap .t { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .score { padding:1px 6px; border-radius:4px; color:#111; font-weight:700; white-space:nowrap; }
+  .judge { color:var(--faint); font-size:11px; white-space:nowrap; }
+  .empty { color:var(--faint); text-align:center; padding:28px 8px; }
+  /* the result sheet */
+  #sheet { display:none; position:fixed; inset:0; z-index:20; background:var(--bg); overflow-y:auto; padding:env(safe-area-inset-top) 0 calc(20px + env(safe-area-inset-bottom)); }
+  #sheet .top { position:sticky; top:0; background:var(--bg); padding:10px 14px; border-bottom:1px solid var(--line); z-index:2; }
+  #view { background:#000; text-align:center; }
+  #view img, #view video { max-width:100%; max-height:70vh; display:block; margin:0 auto; }
+  #sheet .in { padding:12px 14px; }
+  pre { white-space:pre-wrap; word-wrap:break-word; font-family:inherit; font-size:13px; line-height:1.45; color:var(--muted); margin:0; user-select:text; }
+  .dis { margin-top:16px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px; }
+  .dis input[type=number] { width:80px; font:inherit; font-size:16px; background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px; }
+  .dis textarea { background:var(--card); border-radius:8px; padding:8px; margin-top:6px; min-height:96px; }
+  #ask { margin-top:10px; font-size:15px; } #ask b.wrong { color:var(--bad); } #ask b.right { color:var(--good); }
+  #hint { color:var(--muted); font-size:12px; margin-top:2px; }
+  .small { color:var(--faint); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row spread"><h1>Conjure</h1><span id="elapsed"></span></div>
+  <div><span id="stage">Connecting...</span> <span id="step"></span></div>
+  <div class="bar"><div id="bar"></div></div>
+  <div class="row spread" style="margin-top:4px"><span class="small" id="conn"></span><span id="best"></span></div>
+  <div id="waiting"></div>
+</header>
+<main>
+  <div class="box">
+    <div id="chip"><span><span id="chiplabel"></span> <b id="chipname"></b></span><button class="pill" id="chipdel" style="margin-left:auto;padding:5px 10px">Remove</button></div>
+    <textarea id="prompt" placeholder="Describe what you want to make..."></textarea>
+    <div class="opts">
+      <div class="row"><label>Make</label><div class="seg" id="media"></div></div>
+      <div class="row" id="lenrow"><label>Length</label><div class="seg" id="length"></div></div>
+      <div class="row"><label>Shape</label><div class="seg" id="shape"></div></div>
+    </div>
+    <div class="row spread" style="margin-top:10px">
+      <label class="pill" style="cursor:pointer">+ Picture<input type="file" id="pic" accept="image/*" hidden></label>
+      <button class="pill main" id="make">Make</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+  <h2 id="gridtitle">Results</h2>
+  <div id="grid"></div>
+</main>
+
+<div id="sheet">
+  <div class="top row spread"><button class="pill" id="back">&larr; Back</button><span id="stitle" class="small"></span><button class="pill" id="todis">Disagree</button></div>
+  <div id="view"></div>
+  <div class="in">
+    <div class="row" id="uses" style="flex-wrap:wrap;margin-bottom:12px">
+      <button class="pill" id="useedit">Edit this picture</button>
+      <button class="pill" id="usevideo">Make a video from this picture</button>
+      <button class="pill" id="usereuse">Use this prompt</button>
+    </div>
+    <pre id="explain"></pre>
+    <div class="dis" id="dis">
+      <div class="row"><b>Disagree with the judge</b><span class="small" id="jscore" style="margin-left:auto"></span></div>
+      <div class="row" style="margin-top:8px"><span>Your score</span><input type="number" id="yours" min="0" max="10" step="0.5"><span class="small">/ 10</span></div>
+      <div id="ask"></div><div id="hint"></div>
+      <textarea id="why"></textarea>
+      <div class="row spread" style="margin-top:8px">
+        <button class="pill" id="undo">Remove my correction</button>
+        <button class="pill main" id="save">Save</button>
+      </div>
+      <div id="dmsg" class="small" style="margin-top:6px"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+if (location.search) history.replaceState(null, "", "/");      // the pairing key stays in the cookie, not the address
+let S = null, lastItems = "", edited = false, open = null, judgeScore = null, wasRunning = null;
+
+async function api(path, body, raw) {
+  const opt = body === undefined ? {} : {method: "POST", headers: {"X-Conjure": "1"}, body: raw ? body : JSON.stringify(body)};
+  if (raw) opt.headers["X-Name"] = raw;
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({error: "unexpected answer (" + r.status + ")"}));
+  if (!r.ok) throw new Error(j.error || ("error " + r.status));
+  return j;
+}
+
+function seg(el, options, value, onPick) {
+  el.innerHTML = "";
+  for (const o of options) {
+    const b = document.createElement("button");
+    b.textContent = o; b.className = o === value ? "on" : "";
+    b.onclick = () => { for (const x of el.children) x.className = ""; b.className = "on"; onPick && onPick(o); };
+    el.appendChild(b);
+  }
+}
+const val = el => (el.querySelector(".on") || {}).textContent;
+
+function colour(s) { return s >= S.pass ? "var(--good)" : s >= 6 ? "var(--ok)" : "var(--bad)"; }
+
+function render(s) {
+  S = s;
+  $("conn").textContent = "";
+  $("stage").textContent = s.stage || "Ready";
+  $("step").textContent = s.step || "";
+  $("elapsed").textContent = s.elapsed || "";
+  $("bar").style.width = (100 * (s.progress || 0)) + "%";
+  $("best").textContent = s.best || "";
+  $("waiting").style.display = s.waiting ? "block" : "none";
+  $("waiting").textContent = s.waiting || "";
+  const mk = $("make");
+  if (s.running) { mk.textContent = s.stopping ? "Stopping" : "Stop"; mk.className = "pill danger"; mk.disabled = !!s.stopping; }
+  else { mk.textContent = "Make"; mk.className = "pill main"; mk.disabled = false; }
+  if (!edited && document.activeElement !== $("prompt")) $("prompt").value = s.prompt || "";
+  // the choices follow the computer when the page opens and when a run starts or ends; in between they are yours
+  if (!$("media").children.length || s.running !== wasRunning) {
+    wasRunning = s.running;
+    seg($("media"), ["Image", "Video"], s.media, m => { $("lenrow").style.display = m === "Video" ? "" : "none"; placeholder(); });
+    seg($("length"), ["Auto", "5s", "6s", "8s", "10s"], s.length);
+    seg($("shape"), ["Auto", "1:1", "16:9", "9:16", "4:3", "3:4"], s.shape);
+    $("lenrow").style.display = s.media === "Video" ? "" : "none";
+  }
+  $("chip").style.display = s.picture ? "flex" : "none";
+  $("chiplabel").textContent = val($("media")) === "Video" ? "The video starts from" : "This picture will be edited:";
+  $("chipname").textContent = s.picture || "";
+  placeholder();
+  $("gridtitle").textContent = s.source === "library" ? "Recent results (Library)" : "This run";
+  const key = JSON.stringify(s.items);
+  if (key !== lastItems) { lastItems = key; grid(s.items); }
+}
+
+function grid(items) {
+  const g = $("grid"); g.innerHTML = "";
+  if (!items.length) { g.innerHTML = '<div class="empty" style="grid-column:1/-1">Results appear here as soon as they are made.</div>'; return; }
+  for (const it of items) {
+    const c = document.createElement("div"); c.className = "card" + (it.best ? " best" : "");
+    const t = document.createElement("div"); t.className = "thumb";
+    if (!it.ready) t.textContent = it.score === null ? "being made..." : "(file missing)";
+    else if (it.video) t.innerHTML = '<video muted playsinline preload="metadata" src="/media/' + it.n + '?v=' + it.v + '#t=0.5"></video><span class="play">&#9654; video</span>';
+    else t.innerHTML = '<img loading="lazy" alt="" src="/thumb/' + it.n + '?v=' + it.v + '">';
+    const cap = document.createElement("div"); cap.className = "cap";
+    const title = document.createElement("span"); title.className = "t"; title.textContent = (it.best ? "BEST " : "") + it.title;
+    cap.appendChild(title);
+    const sc = document.createElement("span");
+    if (it.you !== null && it.you !== undefined) {
+      sc.innerHTML = '<span class="judge">judge ' + (it.score === null ? "?" : it.score.toFixed(1)) + ' </span><span class="score" style="background:' + colour(it.you) + '">you ' + it.you.toFixed(1) + '</span>';
+    } else if (it.score !== null) {
+      sc.innerHTML = '<span class="score" style="background:' + colour(it.score) + '">' + it.score.toFixed(1) + '</span>';
+    } else sc.innerHTML = '<span class="judge">...</span>';
+    cap.appendChild(sc);
+    c.appendChild(t); c.appendChild(cap);
+    if (it.ready || it.score !== null) c.onclick = () => openItem(it);
+    g.appendChild(c);
+  }
+}
+
+async function openItem(it) {
+  open = it;
+  $("sheet").style.display = "block"; document.body.style.overflow = "hidden";
+  $("stitle").textContent = it.title;
+  $("view").innerHTML = it.ready ? (it.video ? '<video controls playsinline src="/media/' + it.n + '?v=' + it.v + '"></video>'
+                                             : '<img alt="" src="/media/' + it.n + '?v=' + it.v + '">') : "";
+  $("explain").textContent = "Loading...";
+  $("dmsg").textContent = "";
+  try {
+    const d = await api("/api/item/" + it.n);
+    $("explain").textContent = d.explain + (d.prompt ? "\n\nPROMPT USED\n" + d.prompt : "");
+    judgeScore = d.judge;
+    $("dis").style.display = $("todis").style.display = d.can_disagree ? "" : "none";
+    $("useedit").style.display = $("usevideo").style.display = d.picture ? "" : "none";
+    $("usereuse").style.display = d.request ? "" : "none";
+    $("jscore").textContent = d.judge !== null ? "the judge gave " + d.judge.toFixed(1) : "";
+    $("yours").value = d.you ?? d.judge ?? 5;
+    $("why").value = d.why || "";
+    $("undo").style.display = d.you !== null && d.you !== undefined ? "" : "none";
+    ask();
+  } catch (e) { $("explain").textContent = e.message; }
+}
+
+function ask() {
+  const y = parseFloat($("yours").value), j = judgeScore;
+  if (isNaN(y) || j === null || y === j) {
+    $("ask").innerHTML = "Change the score: lower to say what was wrong, higher to say what was right.";
+    $("hint").textContent = "";
+  } else if (y < j) {
+    $("ask").innerHTML = 'What was <b class="wrong">WRONG</b> with it?';
+    $("hint").textContent = "You scored it lower than the judge: say what it missed or got wrong.";
+  } else {
+    $("ask").innerHTML = 'What was <b class="right">RIGHT</b> with it?';
+    $("hint").textContent = "You scored it higher than the judge: say what it complained about that is fine, or did not give it credit for.";
+  }
+}
+$("yours").oninput = ask;
+
+function closeSheet() {
+  $("sheet").style.display = "none"; document.body.style.overflow = "";
+  $("view").innerHTML = ""; open = null;
+}
+$("back").onclick = closeSheet;
+$("todis").onclick = () => $("dis").scrollIntoView({behavior: "smooth"});
+
+$("save").onclick = async () => {
+  try {
+    await api("/api/disagree", {n: open.n, score: parseFloat($("yours").value), why: $("why").value});
+    $("dmsg").textContent = "Saved."; lastItems = ""; poll(); setTimeout(closeSheet, 600);
+  } catch (e) { $("dmsg").textContent = e.message; }
+};
+$("undo").onclick = async () => {
+  try { await api("/api/disagree", {n: open.n, remove: true}); lastItems = ""; poll(); closeSheet(); }
+  catch (e) { $("dmsg").textContent = e.message; }
+};
+
+async function usePicture(media) {
+  try {
+    const r = await api("/api/use_picture", {n: open.n, media});
+    closeSheet();
+    $("prompt").value = ""; edited = true;
+    seg($("media"), ["Image", "Video"], r.media, m => { $("lenrow").style.display = m === "Video" ? "" : "none"; placeholder(); });
+    $("lenrow").style.display = r.media === "Video" ? "" : "none";
+    await poll(); placeholder();
+    window.scrollTo({top: 0, behavior: "smooth"}); $("prompt").focus();
+  } catch (e) { $("dmsg").textContent = e.message; }
+}
+$("useedit").onclick = () => usePicture("Image");
+$("usevideo").onclick = () => usePicture("Video");
+$("usereuse").onclick = async () => {
+  try { await api("/api/reuse", {n: open.n}); closeSheet(); edited = false; wasRunning = null; await poll(); window.scrollTo({top: 0, behavior: "smooth"}); }
+  catch (e) { $("dmsg").textContent = e.message; }
+};
+// what the box asks for depends on the picture and the choice, as in the window
+function placeholder() {
+  const vid = val($("media")) === "Video", pic = S && S.picture;
+  $("prompt").placeholder = !pic ? "Describe what you want to make..." :
+    vid ? "Describe what happens in the video (the motion, camera and sound)..." :
+          "Describe the change (e.g. make the jacket red leather, keep everything else)...";
+}
+$("prompt").oninput = () => { edited = true; };
+$("make").onclick = async () => {
+  $("msg").textContent = "";
+  try {
+    if (S && S.running) {
+      if (!confirm("Stop this run? What was made so far is kept.")) return;
+      await api("/api/stop", {});
+    } else {
+      await api("/api/start", {prompt: $("prompt").value, media: val($("media")), length: val($("length")), shape: val($("shape"))});
+      edited = false;
+    }
+    poll();
+  } catch (e) { $("msg").textContent = e.message; }
+};
+$("pic").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (!f) return;
+  $("msg").textContent = "Sending the picture...";
+  try { await api("/api/picture", f, encodeURIComponent(f.name || "picture")); $("msg").textContent = ""; poll(); }
+  catch (err) { $("msg").textContent = err.message; }
+};
+$("chipdel").onclick = async () => { try { await api("/api/picture/clear", {}); poll(); } catch (e) { $("msg").textContent = e.message; } };
+
+let busy = false;
+async function poll() {
+  if (busy) return; busy = true;
+  try { render(await api("/api/state")); }
+  catch (e) { $("conn").textContent = "Not connected: " + e.message; }
+  finally { busy = false; }
+}
+poll();
+setInterval(() => { if (!document.hidden) poll(); }, 2000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+</script>
+</body>
+</html>

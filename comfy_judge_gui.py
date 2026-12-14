@@ -14,6 +14,7 @@ import comfy_fit                                  # will a model run on this com
 import comfy_hf                                   # the security-scan check every download goes through
 import comfy_feedback                             # your corrections of the judge's scores (standard library only)
 import comfy_update                               # new versions of Conjure: checked for, installed only when you agree
+import comfy_qr                                   # the phone page's address as a QR code (Settings > Phone)
 import video_player                               # plays videos in the window (PyAV; without it Open is used)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -888,6 +889,8 @@ class App:
         self.civitai_key = tk.StringVar(value=self.state.get("civitai_key", ""))
         self.hf_token = tk.StringVar(value=self.state.get("hf_token", ""))
         self._apply_keys()
+        self.phone_on = tk.BooleanVar(value=bool(self.state.get("phone_on", False)))   # the phone page (Settings > Phone)
+        self.remote = None
         self._apply_settings_defaults()
 
         self._build_top()
@@ -907,6 +910,8 @@ class App:
         self.refresh_history()
         self.root.after(5000, self.auto_update_check)
         self.show_view("create")
+        if self.phone_on.get():
+            self.root.after(500, self.phone_start)
 
     # ---------------------------------------------------------------- layout
     def _styles(self):
@@ -1428,7 +1433,7 @@ class App:
         v = self.verdict_for(it) or {}
         run = self.run_of(it)
         old = comfy_feedback.for_file(it["file"])
-        judge_score = v.get("score", it.get("score"))
+        judge_score = v.get("judge_score", v.get("score", it.get("score")))
         w = tk.Toplevel(self.root)
         w.title("Disagree with the judge")
         w.configure(bg=PANEL)
@@ -1513,47 +1518,60 @@ class App:
                 messagebox.showerror("Disagree", "Say what was %s with it - that is what the judge learns from." % (
                     "right" if way() == "higher" else "wrong"), parent=w)
                 return
-            f = it["file"]
-            comfy_feedback.save_one({
-                "file": f, "request": run.get("prompt") or it.get("request") or "",
-                "media": "video" if f.lower().endswith(VIDEO_EXT) else "image",
-                "edit": bool(run.get("start_image")) and not f.lower().endswith(VIDEO_EXT),
-                "judge_score": judge_score if isinstance(judge_score, (int, float)) else None,
-                "judge_match": v.get("match_score"), "judge_quality": v.get("quality_score"),
-                "judge_reason": v.get("reason") or "",
-                "judge_missing": v.get("missing") or [], "judge_wrong": v.get("wrong") or [],
-                "your_score": score, "why": text})
-            try:                # scored lower than the judge did: the recipe that made it loses that win
-                if isinstance(judge_score, (int, float)) and score < judge_score:
-                    comfy_recipes.disagree(os.path.dirname(f))
-                else:
-                    comfy_recipes.undisagree(os.path.dirname(f))
-            except Exception:
-                pass
             w.destroy()
-            self._fill_detail()
-            if self.view == "create":
-                sel = self.selected; self._mark_best(); self.selected = sel
-                self.render()
-            if not live:
-                self._resume_after_correction(f, judge_score, score)
+            self.save_correction(it, score, text)
 
         def drop():
-            comfy_feedback.remove(it["file"])
-            try:
-                comfy_recipes.undisagree(os.path.dirname(it["file"]))
-            except Exception:
-                pass
             w.destroy()
-            self._fill_detail()
-            if self.view == "create":
-                sel = self.selected; self._mark_best(); self.selected = sel
-                self.render()
+            self.remove_correction(it)
         Pill(bar, "Save", command=save, selected=True, bg=PANEL).pack(side="right")
         Pill(bar, "Cancel", command=w.destroy, bg=PANEL).pack(side="right", padx=6)
         if old:
             Pill(bar, "Remove my correction", command=drop, bg=PANEL).pack(side="left")
         why.focus_set()
+
+    def save_correction(self, it, score, text):
+        """Save your score of a result and what was wrong (or right) with it - from the Disagree dialog or the phone
+        page - and act on it as the dialog says."""
+        v = self.verdict_for(it) or {}
+        run = self.run_of(it)
+        judge_score = v.get("judge_score", v.get("score", it.get("score")))
+        f = it["file"]
+        live = bool(self.proc and self.proc.poll() is None and self.run_dir and
+                    os.path.normcase(os.path.dirname(os.path.abspath(f))) == os.path.normcase(os.path.abspath(self.run_dir)))
+        comfy_feedback.save_one({
+            "file": f, "request": run.get("prompt") or it.get("request") or "",
+            "media": "video" if f.lower().endswith(VIDEO_EXT) else "image",
+            "edit": bool(run.get("start_image")) and not f.lower().endswith(VIDEO_EXT),
+            "judge_score": judge_score if isinstance(judge_score, (int, float)) else None,
+            "judge_match": v.get("match_score"), "judge_quality": v.get("quality_score"),
+            "judge_reason": v.get("reason") or "",
+            "judge_missing": v.get("missing") or [], "judge_wrong": v.get("wrong") or [],
+            "your_score": score, "why": text})
+        try:                # scored lower than the judge did: the recipe that made it loses that win
+            if isinstance(judge_score, (int, float)) and score < judge_score:
+                comfy_recipes.disagree(os.path.dirname(f))
+            else:
+                comfy_recipes.undisagree(os.path.dirname(f))
+        except Exception:
+            pass
+        self._after_correction()
+        if not live:
+            self._resume_after_correction(f, judge_score, score)
+
+    def remove_correction(self, it):
+        comfy_feedback.remove(it["file"])
+        try:
+            comfy_recipes.undisagree(os.path.dirname(it["file"]))
+        except Exception:
+            pass
+        self._after_correction()
+
+    def _after_correction(self):
+        self._fill_detail()
+        if self.view == "create":
+            sel = self.selected; self._mark_best(); self.selected = sel
+            self.render()
 
     def explain(self, it):
         """Plain-language account of how the score was reached (and your correction of it, if any)."""
@@ -1813,6 +1831,67 @@ class App:
             var.trace_add("write", keys_changed)
         f = tk.Frame(w, bg=PANEL)
         f.pack(fill="x", padx=16, pady=(8, 0))
+        tk.Label(f, text="Phone", bg=PANEL, fg=TEXT, font=(FONT, 10, "bold")).pack(anchor="w")
+        phone_box = tk.Frame(f, bg=PANEL)
+
+        def phone_toggled():
+            if self.phone_on.get():
+                self.phone_start()
+            else:
+                self.phone_stop()
+            self._save_state()
+            show_phone()
+
+        def show_phone():
+            for x in phone_box.winfo_children():
+                x.destroy()
+            if not (self.phone_on.get() and self.remote):
+                phone_box.pack_forget()
+                return
+            phone_box.pack(fill="x", pady=(4, 0))
+            link = self.remote.link()
+            try:
+                rows = comfy_qr.make(link)
+            except Exception:
+                rows = []
+            if rows:
+                cell, quiet = 4, 4
+                side = (len(rows) + 2 * quiet) * cell
+                c = tk.Canvas(phone_box, width=side, height=side, bg="#ffffff", highlightthickness=0)
+                for y, row in enumerate(rows):
+                    for x, dark in enumerate(row):
+                        if dark:
+                            x0, y0 = (x + quiet) * cell, (y + quiet) * cell
+                            c.create_rectangle(x0, y0, x0 + cell, y0 + cell, fill="#000000", outline="")
+                c.pack(side="left", padx=(0, 12))
+            side_box = tk.Frame(phone_box, bg=PANEL)
+            side_box.pack(side="left", fill="x", expand=True)
+            tk.Label(side_box, text="Scan this with your phone's camera (the phone must be on the same Wi-Fi), or "
+                     "open this address on it:", bg=PANEL, fg=MUTED, font=(FONT, 9), wraplength=380,
+                     justify="left").pack(anchor="w")
+            copyable_text(side_box, link, TEXT, (FONT, 9), PANEL).pack(fill="x", pady=(2, 4))
+            tk.Label(side_box, text="Anyone with this address can use Conjure, so keep it to yourself. New address "
+                     "unpairs every phone that has it. Windows may ask once whether to let Python use the network: "
+                     "allow it on private networks. Away from home this works over Tailscale, not the open internet.",
+                     bg=PANEL, fg=FAINT, font=(FONT, 8), wraplength=380, justify="left").pack(anchor="w")
+            Pill(side_box, "New address", command=lambda: (self.phone_new_key(), show_phone())).pack(anchor="w", pady=(4, 0))
+            warn = tk.Label(side_box, text="", bg=PANEL, fg=WARN, font=(FONT, 9), wraplength=380, justify="left")
+            warn.pack(anchor="w", pady=(6, 0))
+
+            def check_network():                  # asking Windows takes a moment: not on the window's thread
+                import comfy_remote
+                name = comfy_remote.public_network()
+                if name:
+                    self.ui.put(lambda: warn.winfo_exists() and warn.configure(text=(
+                        "Windows has %s set to a Public network, so its firewall blocks the phone. If it is your home "
+                        "Wi-Fi: Windows Settings > Network & Internet > Wi-Fi > %s > Network profile: Private." % (
+                            name, name))))
+            threading.Thread(target=check_network, daemon=True).start()
+        ttk.Checkbutton(f, text="Let me use Conjure from my phone (a web page on this Wi-Fi; nothing is sent anywhere "
+                        "else)", variable=self.phone_on, command=phone_toggled).pack(anchor="w")
+        show_phone()
+        f = tk.Frame(w, bg=PANEL)
+        f.pack(fill="x", padx=16, pady=(8, 0))
         tk.Label(f, text="Updates (you have Conjure %s)" % comfy_update.current_version(), bg=PANEL, fg=TEXT,
                  font=(FONT, 10, "bold")).pack(anchor="w")
         ttk.Checkbutton(f, text="Check for a new version when Conjure opens (once a day; nothing is downloaded unless "
@@ -1989,6 +2068,39 @@ class App:
         except Exception:
             return {}
 
+    # ---------------------------------------------------------------- the phone page
+    def phone_start(self):
+        """Serve the phone page (comfy_remote.py) while the window is open."""
+        if self.remote:
+            return
+        import comfy_remote
+        key = self.state.get("phone_key") or comfy_remote.new_key()
+        self.state["phone_key"] = key
+        port = int(self.state.get("phone_port", 8765) or 8765)
+        r = comfy_remote.Remote(self, port, key)
+        try:
+            r.start()
+        except OSError as e:
+            self.phone_on.set(False)
+            messagebox.showerror("Phone", "Could not start the phone page on port %d: %s\n(Another program may be "
+                                 "using it: set \"phone_port\" in gui_state.json to another number.)" % (port, e))
+            return
+        self.remote = r
+        self._save_state()
+        self.log_line("[window] phone page on http://%s:%d/\n" % (comfy_remote.lan_address(), port))
+
+    def phone_stop(self):
+        if self.remote:
+            self.remote.stop()
+            self.remote = None
+
+    def phone_new_key(self):
+        import comfy_remote
+        self.state["phone_key"] = comfy_remote.new_key()
+        self._save_state()
+        if self.remote:
+            self.remote.key = self.state["phone_key"]
+
     def _apply_keys(self):
         """The download keys from Settings, for the downloads in this window and the runs it starts (a key set
         outside Conjure, as an environment variable, is used when the box is empty)."""
@@ -2006,7 +2118,7 @@ class App:
         self.state.update(prompt=self.prompt_text(), media=self.media_seg.value.lower(), length=self.len_seg.value,
                           shape=self.shape_seg.value, style=self.style_var.get(), settings=self.settings_path.get(),
                           workflow=self.workflow_path.get(), geometry=self.root.geometry(),
-                          check_updates=bool(self.check_updates.get()),
+                          check_updates=bool(self.check_updates.get()), phone_on=bool(self.phone_on.get()),
                           civitai_key=self.civitai_key.get().strip(), hf_token=self.hf_token.get().strip(),
                           numbers={"rounds": self.rounds.get(), "per_image": self.per_image.get(),
                                    "per_video": self.per_video.get(), "threshold": self.threshold.get()})
@@ -2183,10 +2295,11 @@ class App:
         proc.wait()
         self.q.put(None)
 
-    def stop(self):
-        if not (self.proc and self.proc.poll() is None):
+    def stop(self, confirm=True):
+        if not (self.proc and self.proc.poll() is None) or self.stopping_since:
             return
-        if not messagebox.askyesno("Stop", "Stop this run? ComfyUI and the judge model are shut down; what was made so far is kept."):
+        if confirm and not messagebox.askyesno("Stop", "Stop this run? ComfyUI and the judge model are shut down; what "
+                                               "was made so far is kept."):
             return
         self.set_stage("Stopping (shutting ComfyUI and LM Studio down)...")
         self.stopping_since = time.time()
@@ -2616,6 +2729,7 @@ class App:
             except Exception:
                 self._force_stop()
         self._save_state()
+        self.phone_stop()
         self.root.destroy()
 
 
