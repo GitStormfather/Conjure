@@ -8,7 +8,7 @@ NO_WINDOW=0
 [ "$1" = "--no-window" ] && NO_WINDOW=1
 VENV_PY="$APP/venv/bin/python"
 
-# prints: usable(1/0) score executable why-not. 3.10-3.13 come first (every library Conjure uses has been made for
+# prints: usable(1/0) score why-not executable (the executable last: its path may have spaces). 3.10-3.13 come first (every library Conjure uses has been made for
 # them for a long time); a newer one is used when it is all there is. _tkinter is checked, not only tkinter: some
 # Pythons (Homebrew's python@3.x) have the tkinter package but not the part that talks to Tk.
 probe='import sys, importlib.util as u
@@ -16,7 +16,7 @@ v = sys.version_info[:2]
 why = ("Python %d.%d is too old" % v) if v < (3, 10) else "no tkinter" if u.find_spec("_tkinter") is None \
     else "no venv" if u.find_spec("venv") is None else ""
 have = sum(u.find_spec(m) is not None for m in ("torch", "transformers", "faster_whisper", "av", "numpy", "PIL", "ddgs"))
-print("%d %d %s %s" % (not why, have + (100 if v <= (3, 13) else 0), sys.executable, why.replace(" ", "_") or "-"))'
+print("%d %d %s %s" % (not why, have + (100 if v <= (3, 13) else 0), why.replace(" ", "_") or "-", sys.executable))'
 
 usable() { [ -x "$1" ] && "$1" -I -c "$probe" 2>/dev/null | grep -q '^1 '; }
 
@@ -52,16 +52,21 @@ candidates() {
 # Tk has scalable fonts comes before every one that has not
 find_python() {
     best=""; best_have=-1; best_xft=0; rejected=""
+    # one candidate per line: a path may have spaces (a home folder named "jo doe")
+    old_ifs=$IFS; IFS='
+'
     for p in $(candidates | awk '!seen[$0]++'); do
+        IFS=$old_ifs
         out="$("$p" -I -c "$probe" 2>/dev/null)" || { rejected="$rejected
   $p: does not run"; continue; }
         set -- $out
         [ "$1" = "1" ] || { rejected="$rejected
-  $p: $(echo "$4" | tr _ ' ')"; continue; }
-        x=0; has_xft "$3" && x=1
+  $p: $(echo "$3" | tr _ ' ')"; continue; }
+        x=0; has_xft "$p" && x=1
         score=$(($2 + 200 * x))
-        if [ "$score" -gt "$best_have" ]; then best="$3"; best_have="$score"; best_xft=$x; fi
+        if [ "$score" -gt "$best_have" ]; then best="$p"; best_have="$score"; best_xft=$x; fi
     done
+    IFS=$old_ifs
     [ -n "$best" ] && best_have=$((best_have % 100))
 }
 
@@ -78,26 +83,32 @@ offer_brew_python() {
 
 fonts_note() {
     [ "$best_xft" = 0 ] && can_check_fonts && echo "Note: $best has no scalable fonts, so the text may be tiny on a sharp" \
-        "screen. For readable text: brew install python-tk@3.13, delete the venv folder and run ./setup.sh again."
+        "screen. For readable text: brew install python-tk@3.13 and run ./setup.sh again."
 }
 
-keep=0
+keep=0; rebuild=0
 if [ -x "$VENV_PY" ] && usable "$VENV_PY"; then
     keep=1
-    # made earlier on a Python without scalable fonts: make it again on one that has them, if there is one now
+    # made earlier on a Python without scalable fonts: offer to make it again on one that has them, if there is one now.
+    # It works as it is, so it is only replaced when the user says yes (the libraries in it are installed again).
     if can_check_fonts && ! has_xft "$VENV_PY"; then
         find_python
         [ "$best_xft" = 1 ] || offer_brew_python
-        if [ "$best_xft" = 1 ]; then
-            echo "The program's environment uses a Python without scalable fonts - making it again on $best."
-            keep=0
+        if [ "$best_xft" = 1 ] && [ -t 0 ]; then
+            echo
+            echo "The program's environment uses a Python without scalable fonts (tiny text on a sharp screen)."
+            printf "Make it again on %s? The libraries in it are installed again (the sound libraries are about 3 GB; the old environment is kept until the new one is made). [Y/n] " "$best"
+            read -r yn || yn=n
+            case "$yn" in [nN]*) ;; *) keep=0; rebuild=1 ;; esac
+        elif [ "$best_xft" = 1 ]; then
+            echo "Note: $best has scalable fonts; run ./setup.sh in a terminal to make the environment again on it."
         fi
     fi
 fi
 if [ "$keep" = 1 ]; then
     echo "The program's Python environment is already here: $APP/venv"
 else
-    [ -d "$APP/venv" ] && { [ -n "$best" ] || echo "The venv folder is not usable - making it again."; rm -rf "$APP/venv"; }
+    [ "$rebuild" = 0 ] && [ -d "$APP/venv" ] && { echo "The venv folder is not usable - making it again."; rm -rf "$APP/venv"; }
     if [ -z "$best" ]; then
         echo "Looking for Python on this computer..."
         find_python
@@ -129,7 +140,21 @@ else
     echo "Using $best ($best_have of 7 libraries already installed - those are used as they are)."
     fonts_note
     echo "Making the program's environment in $APP/venv ..."
-    "$best" -m venv --system-site-packages "$APP/venv" || { echo "Could not make the venv folder with $best."; exit 1; }
+    if [ "$rebuild" = 1 ]; then
+        # the working environment moves aside and comes back if the new one cannot be made
+        rm -rf "$APP/venv.old" && mv "$APP/venv" "$APP/venv.old" || { echo "Could not move the old environment aside - kept it."; rebuild=0; kept_old=1; }
+    fi
+    if [ "${kept_old:-0}" = 1 ]; then
+        echo "Kept the environment you had: $APP/venv"
+    elif "$best" -m venv --system-site-packages "$APP/venv"; then
+        [ "$rebuild" = 1 ] && echo "The previous environment is in $APP/venv.old. Once Conjure works, delete it; to go back:" \
+            "rm -rf venv && mv venv.old venv"
+    elif [ "$rebuild" = 1 ]; then
+        rm -rf "$APP/venv"; mv "$APP/venv.old" "$APP/venv"
+        echo "Could not make the new environment with $best - kept the one you had."
+    else
+        echo "Could not make the venv folder with $best."; exit 1
+    fi
 fi
 [ "$NO_WINDOW" = 1 ] && { echo "The environment is ready: $APP/venv"; exit 0; }
 echo "Opening the setup window..."
