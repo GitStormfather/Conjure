@@ -5500,7 +5500,9 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3, notes=()):
                    "notes first: they watched the results, and a judge model can miss what they saw): %s\nGive 1 to 3 "
                    "short model-site search phrases (1-3 words each) for a LoRA or model made to draw what fails (the "
                    "action, pose, a body part or object it draws badly, a sound or voice, or style), what the user "
-                   "names most often first. JSON {\"queries\": [...]}."
+                   "names most often first. Search only for things the request asks for: something the results show "
+                   "that the request does not ask for is not a search phrase (a LoRA adds things, it does not take "
+                   "them away). JSON {\"queries\": [...]}."
                    % (bm, goal, wrong or "(scores are low)"), SEARCH_SCHEMA)
     queries = [str(x).strip() for x in (q or {}).get("queries", []) if str(x).strip()][:3]
     if not queries:
