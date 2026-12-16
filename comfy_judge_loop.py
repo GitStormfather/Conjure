@@ -157,7 +157,9 @@ PROMPT_STYLES = {
 SYNTAX_NOTE = """
 PROMPT SYNTAX REQUIRED BY THIS MODEL ({name}): {guide}
 EXAMPLE PROMPT (the workflow author's own; copy its format, NOT its subject): {example}
-suggested_prompt and negative_add must follow this syntax, even if the USER REQUEST is written differently.{subject}"""
+suggested_prompt and negative_add must follow this syntax, even if the USER REQUEST is written differently. A form the
+syntax gives for one particular case (an off-screen voice, a flashback, a cut to another shot, a second speaker) is used
+only when the USER REQUEST asks for that case; otherwise use its ordinary form.{subject}"""
 SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru": False, "lead": [], "subject": ""}
 SUBJECT_NOTE = """
 WHAT THE NAMED SUBJECTS OF THE REQUEST LOOK LIKE (looked up on the web): {facts}
@@ -4830,7 +4832,8 @@ def place_spoken_lines(prompt, lines, doc, case=""):
         "through the action in playback order the way the documentation describes action, sound and dialogue together "
         "(or the label of a field, if the documentation gives speech a field of its own); lead_in - the few words "
         "that introduce the line there, naming the speaker the way the prompt does (for example \"She says:\"), or "
-        "\"\" if the documentation writes lines without one. JSON {\"places\": [{\"goes_after\": \"...\", "
+        "\"\" if the documentation writes lines without one; the documentation's ordinary form, not one it gives "
+        "for a particular case (an off-screen voice) unless the prompt already describes that case. JSON {\"places\": [{\"goes_after\": \"...\", "
         "\"lead_in\": \"...\"}]}"
         % (comfy_profile.cut_guide(doc), case, str(prompt)[:3000], "\n".join("%d. %s" % (i + 1, l) for i, l in enumerate(lines))),
         schema, 0.3) or {}
@@ -5055,7 +5058,10 @@ def _fit_prompt_syntax(prompt, goal=""):
         "where someone speaks, talks or says something and the documentation has a syntax for spoken words, the words "
         "must be written out - if the prompt does not give them, write short lines that fit what it says about that "
         "speech (who says it, tone, language). Keep trigger words, weights such as (term:1.2) and file references as "
-        "written. Words that name speech but are not spoken words (small talk, a soft voice) belong where the "
+        "written. A form the documentation gives only for one particular case (an off-screen voice, a flashback, a "
+        "cut to another shot, a second speaker) belongs only where the user's request asks for that case: where the "
+        "prompt uses one the request does not ask for, reply follows=false and use the documentation's ordinary form "
+        "there instead. Words that name speech but are not spoken words (small talk, a soft voice) belong where the "
         "documentation puts speech, not in a field for music or sound effects. speech_marker: the documentation's "
         "opening marker for spoken words, exactly as written (for example a tag, or a quotation mark if spoken words "
         "go in quotation marks), or \"\" if it has none. JSON "
