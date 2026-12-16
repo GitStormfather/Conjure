@@ -9399,10 +9399,11 @@ def main():
                     and rnd >= CFG["suggest_after"] and since_improve >= 1 and (not offered or new_notes)):
                 # installed LoRAs made for this request that no result of this run used yet are tried first: the
                 # planner sees them, and nothing is downloaded while one may still do it
-                tried = {x for c in results if graphs.get(c.get("file")) for x in applied_loras(graphs[c["file"]], True).values()}
+                used_here = {x for c in results if graphs.get(c.get("file"))
+                             for x in applied_loras(graphs[c["file"]], True).values()}
                 try:
                     untried = [k for k, v in fitting_loras(wf, catalog or {}).items()
-                               if k not in tried and not lora_relevant(k, v, goal)]
+                               if k not in used_here and not lora_relevant(k, v, goal)]
                 except Exception:
                     untried = []
                 if untried and lora_waits >= 2:
