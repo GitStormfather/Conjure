@@ -19,7 +19,15 @@
   #elapsed { color:var(--faint); font-size:13px; } #best { color:var(--good); font-weight:600; font-size:13px; }
   .bar { height:6px; background:var(--card); border-radius:3px; overflow:hidden; margin-top:6px; }
   .bar > div { height:100%; width:0; background:#fff; transition:width .4s; }
-  #waiting { display:none; margin-top:8px; padding:8px 10px; border:1px solid var(--warn); border-radius:8px; color:var(--warn); font-size:13px; }
+  #question { display:none; margin:0 0 12px; padding:12px; border:1px solid var(--warn); border-radius:12px; background:var(--panel); }
+  #question .qt { color:var(--warn); font-weight:700; font-size:14px; }
+  #question .qn { font-weight:600; margin-top:4px; word-break:break-all; }
+  #question pre { margin-top:6px; }
+  #question .qbtns { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  #question .qbox { display:none; margin-top:8px; }
+  #question .qbox textarea { background:var(--card); border-radius:8px; padding:8px; min-height:64px; }
+  #qstatus { color:var(--muted); font-size:13px; margin-top:6px; } #qerr { color:var(--bad); font-size:13px; margin-top:4px; }
+  #question a { color:var(--text); font-size:13px; }
   main { padding:12px 14px; }
   .box { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px; }
   textarea { width:100%; background:transparent; color:var(--text); border:0; outline:0; resize:vertical; font-family:inherit; font-size:16px; line-height:1.4; min-height:84px; }
@@ -68,9 +76,17 @@
   <div><span id="stage">Connecting...</span> <span id="step"></span></div>
   <div class="bar"><div id="bar"></div></div>
   <div class="row spread" style="margin-top:4px"><span class="small" id="conn"></span><span id="best"></span></div>
-  <div id="waiting"></div>
 </header>
 <main>
+  <div id="question">
+    <div class="qt" id="qtitle"></div><div class="qn" id="qname"></div>
+    <pre id="qtext"></pre>
+    <div style="margin-top:6px"><a id="qpage" target="_blank" rel="noopener noreferrer">Open its page</a></div>
+    <div id="qstatus"></div><div id="qerr"></div><div id="qmsg" style="color:var(--bad);font-size:13px"></div>
+    <div class="qbox" id="qbox"><div class="small" id="qboxlabel"></div><textarea id="qinstead"></textarea>
+      <div class="row" style="justify-content:flex-end;margin-top:6px"><button class="pill main" id="qsend">Send</button></div></div>
+    <div class="qbtns" id="qbtns"></div>
+  </div>
   <div class="box">
     <div id="chip"><span><span id="chiplabel"></span> <b id="chipname"></b></span><button class="pill" id="chipdel" style="margin-left:auto;padding:5px 10px">Remove</button></div>
     <textarea id="prompt" placeholder="Describe what you want to make..."></textarea>
@@ -102,6 +118,7 @@
     <div class="dis" id="dis">
       <div class="row"><b>Disagree with the judge</b><span class="small" id="jscore" style="margin-left:auto"></span></div>
       <div class="row" style="margin-top:8px"><span>Your score</span><input type="number" id="yours" min="0" max="10" step="0.5"><span class="small">/ 10</span></div>
+      <div id="parts"></div>
       <div id="ask"></div><div id="hint"></div>
       <textarea id="why"></textarea>
       <div class="row spread" style="margin-top:8px">
@@ -149,8 +166,7 @@ function render(s) {
   $("elapsed").textContent = s.elapsed || "";
   $("bar").style.width = (100 * (s.progress || 0)) + "%";
   $("best").textContent = s.best || "";
-  $("waiting").style.display = s.waiting ? "block" : "none";
-  $("waiting").textContent = s.waiting || "";
+  question(s.question);
   const mk = $("make");
   if (s.running) { mk.textContent = s.stopping ? "Stopping" : "Stop"; mk.className = "pill danger"; mk.disabled = !!s.stopping; }
   else { mk.textContent = "Make"; mk.className = "pill main"; mk.disabled = false; }
@@ -171,6 +187,39 @@ function render(s) {
   const key = JSON.stringify(s.items);
   if (key !== lastItems) { lastItems = key; grid(s.items); }
 }
+
+let lastQ = "";
+function question(q) {
+  $("question").style.display = q ? "block" : "none";
+  if (!q) { lastQ = ""; $("qmsg").textContent = ""; return; }
+  $("qstatus").textContent = q.status || "";
+  $("qerr").textContent = q.error ? "Download failed: " + q.error : "";
+  const key = JSON.stringify([q.id, q.actions, q.title, q.text]);
+  if (key === lastQ) return;                       // redrawn only when it changes (a half-typed answer is kept)
+  const fresh = !lastQ.startsWith(JSON.stringify([q.id]).slice(0, -1));
+  lastQ = key;
+  $("qtitle").textContent = q.title; $("qname").textContent = q.name || ""; $("qtext").textContent = q.text || "";
+  $("qpage").style.display = q.page ? "" : "none"; if (q.page) $("qpage").href = q.page;
+  $("qmsg").textContent = "";                      // an answer's message is about the question as it was
+  if (fresh) { $("qbox").style.display = "none"; $("qinstead").value = ""; }
+  $("qboxlabel").textContent = q.text_box || "";
+  const box = $("qbtns"); box.innerHTML = "";
+  for (const act of q.actions) {
+    const b = document.createElement("button");
+    b.className = act.main ? "pill main" : "pill"; b.textContent = act.label;
+    b.onclick = () => act.a === "instead" ? ($("qbox").style.display = "block", $("qinstead").focus()) : answer(act.a);
+    box.appendChild(b);
+  }
+}
+async function answer(a, text) {
+  const q = S && S.question; if (!q) return;
+  $("qmsg").textContent = "";
+  for (const b of $("qbtns").children) b.disabled = true;
+  try { await api("/api/answer", {id: q.id, a: a, text: text || ""}); }
+  catch (e) { $("qmsg").textContent = e.message; }
+  finally { for (const b of $("qbtns").children) b.disabled = false; poll(); }
+}
+$("qsend").onclick = () => answer("instead", $("qinstead").value);
 
 function grid(items) {
   const g = $("grid"); g.innerHTML = "";
@@ -215,9 +264,32 @@ async function openItem(it) {
     $("jscore").textContent = d.judge !== null ? "the judge gave " + d.judge.toFixed(1) : "";
     $("yours").value = d.you ?? d.judge ?? 5;
     $("why").value = d.why || "";
+    showParts(d.parts || [], d.said || {});
     $("undo").style.display = d.you !== null && d.you !== undefined ? "" : "none";
     ask();
   } catch (e) { $("explain").textContent = e.message; }
+}
+
+let partChoice = {};
+function showParts(parts, said) {
+  // each part of the request: there / partly / missing, as you saw it (optional); tap again to clear
+  partChoice = Object.assign({}, said);
+  const box = $("parts"); box.innerHTML = "";
+  if (!parts.length) return;
+  const head = document.createElement("div"); head.className = "small"; head.style.margin = "10px 0 4px";
+  head.textContent = "Each part of the request, as you saw it (optional):"; box.appendChild(head);
+  parts.forEach(p => {
+    const row = document.createElement("div"); row.style.margin = "6px 0";
+    const t = document.createElement("div"); t.textContent = p; row.appendChild(t);
+    const btns = document.createElement("div"); btns.className = "row";
+    ["there", "partly", "missing"].forEach(c => {
+      const b = document.createElement("button"); b.className = "pill"; b.textContent = c;
+      const paint = () => { b.classList.toggle("main", partChoice[p] === c); };
+      b.onclick = () => { partChoice[p] = partChoice[p] === c ? "" : c; [...btns.children].forEach(x => x.onpaint()); };
+      b.onpaint = paint; paint(); btns.appendChild(b);
+    });
+    row.appendChild(btns); box.appendChild(row);
+  });
 }
 
 function ask() {
@@ -244,7 +316,7 @@ $("todis").onclick = () => $("dis").scrollIntoView({behavior: "smooth"});
 
 $("save").onclick = async () => {
   try {
-    await api("/api/disagree", {n: open.n, score: parseFloat($("yours").value), why: $("why").value});
+    await api("/api/disagree", {n: open.n, score: parseFloat($("yours").value), why: $("why").value, parts: partChoice});
     $("dmsg").textContent = "Saved."; lastItems = ""; poll(); setTimeout(closeSheet, 600);
   } catch (e) { $("dmsg").textContent = e.message; }
 };

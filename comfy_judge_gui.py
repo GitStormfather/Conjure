@@ -457,6 +457,7 @@ class DownloadCard(tk.Frame):
         super().__init__(app.body, bg=CARD, highlightthickness=1, highlightbackground=WARN)
         self.app, self.run_dir, self.req = app, run_dir, req
         self.dl = None
+        self.error, self.quiet = "", False     # quiet: started from the phone (its error shows there, not in a dialog)
         name = req.get("filename") or ""
         folder = req.get("folder") or ""
         self.dest = os.path.join(folder, name) if folder and name else ""
@@ -562,6 +563,9 @@ class DownloadCard(tk.Frame):
             self.bar_lbl.configure(text="cancelled" if kind == "cancelled" else "failed")
             if kind == "error":
                 self.app.log_line("[window] download failed: %s\n" % extra)
+                self.error = str(extra)
+                if self.quiet:
+                    return
                 messagebox.showerror("Download failed", "%s\n\nYou can download it yourself with Open download page, "
                                      "save it in the folder, then press I downloaded it." % extra)
 
@@ -618,6 +622,7 @@ class PlanCard(tk.Frame):
         super().__init__(app.body, bg=CARD, highlightthickness=1, highlightbackground=WARN)
         self.app, self.path, self.plan = app, path, plan
         self.dl = None
+        self.error, self.quiet = "", False     # quiet: started from the phone (its error shows there, not in a dialog)
         tk.Label(self, text="Below the pass score (best %s/10) - a plan for the next run" % plan.get("best_score", "?"),
                  bg=CARD, fg=WARN, font=(FONT, 11, "bold"), anchor="w").pack(fill="x", padx=14, pady=(10, 2))
         lines = [plan.get("why_it_failed", "")] + ["- " + s for s in plan.get("steps") or []]
@@ -678,6 +683,9 @@ class PlanCard(tk.Frame):
         else:
             self.dl = None
             self.bar_lbl.configure(text="failed")
+            self.error = str(extra)
+            if self.quiet:
+                return
             messagebox.showerror("Download failed", "%s\n\nYou can download it yourself: use Open download page, save "
                                  "the file in %s (Open folder), then press I downloaded it - run this plan." % (
                                      extra, os.path.dirname(self.dest)), parent=self.app.root)
@@ -725,6 +733,32 @@ class PlanCard(tk.Frame):
         self.app.log_line("[window] using the file you downloaded: %s\n" % got)
         name = os.path.basename(got)
         if name != d.get("file"):                    # saved under another name: the plan uses the real one
+            return self._start(plan=dict(self.plan, download=dict(d, file=name)))
+        self._start()
+
+    def downloaded_found(self):
+        """I downloaded it, from the phone (no dialogs on the computer): the file in the model folder, or the one in
+        Downloads find_user_download recognises (same name, or the one file of the right size) moved there."""
+        d = self.plan.get("download") or {}
+        if self.dl:
+            self.dl.cancelled = True
+            self.dl = None
+        if os.path.isfile(self.dest):
+            return self._start()
+        got = find_user_download(d.get("file") or "", d.get("size_mb") or 0, self.folder)
+        if not got:
+            raise ValueError("%s is not in %s or the computer's Downloads folder yet" % (d.get("file") or "the file",
+                                                                                      self.folder or "the model folder"))
+        if os.path.normcase(os.path.dirname(os.path.abspath(got))) != os.path.normcase(os.path.abspath(self.folder)):
+            target = os.path.join(self.folder, os.path.basename(got))
+            if os.path.exists(target):
+                raise ValueError("%s is already there with another file of that name" % target)
+            os.makedirs(self.folder, exist_ok=True)
+            shutil.move(got, target)
+            got = target
+        self.app.log_line("[window] using the file you downloaded (from the phone): %s\n" % got)
+        name = os.path.basename(got)
+        if name != d.get("file"):
             return self._start(plan=dict(self.plan, download=dict(d, file=name)))
         self._start()
 
@@ -1500,6 +1534,30 @@ class App:
             ask_hint.config(text=hint)
         mine.trace_add("write", asked)
         asked()
+        # each part of the request: there / partly / missing, as you saw it (optional). The judge cannot always see
+        # these; your answers say exactly which judge saw them right, with nothing left to guess from your words.
+        parts = [str(c.get("item")) for c in (v.get("checklist") or []) if isinstance(c, dict) and c.get("item")]
+        said = dict((old or {}).get("parts") or {})
+        part_vars = {}
+        if parts:
+            tk.Label(w, text="Each part of the request, as you saw it (optional):", bg=PANEL, fg=MUTED,
+                     font=(FONT, 10)).pack(anchor="w", padx=16, pady=(10, 2), before=ask)
+            box = tk.Frame(w, bg=PANEL)
+            box.pack(fill="x", padx=16, before=ask)
+            colours = {"there": GOOD, "partly": OK, "missing": BAD}
+            for i, part in enumerate(parts[:8]):
+                var = tk.StringVar(value=said.get(part, ""))
+                part_vars[part] = var
+                tk.Label(box, text=part, bg=PANEL, fg=TEXT, font=(FONT, 9), wraplength=250, justify="left",
+                         anchor="w").grid(row=i, column=0, sticky="w", pady=1)
+                for j, choice in enumerate(("there", "partly", "missing")):
+                    tk.Radiobutton(box, text=choice, value=choice, variable=var, indicatoron=0, width=7,
+                                   bg=CARD, fg=TEXT, selectcolor=colours[choice], activebackground=CARD_HI,
+                                   activeforeground=WHITE, relief="flat", bd=0, font=(FONT, 9),
+                                   highlightthickness=0).grid(row=i, column=1 + j, padx=2, pady=1)
+                tk.Button(box, text="clear", command=lambda v_=var: v_.set(""), bg=PANEL, fg=FAINT, relief="flat",
+                          bd=0, font=(FONT, 8), activebackground=PANEL, activeforeground=MUTED,
+                          cursor="hand2").grid(row=i, column=4, padx=(4, 0))
         why = dark_text(w, height=5, width=60)
         why.pack(fill="x", padx=16)
         if old:
@@ -1531,7 +1589,7 @@ class App:
                     "right" if way() == "higher" else "wrong"), parent=w)
                 return
             w.destroy()
-            self.save_correction(it, score, text)
+            self.save_correction(it, score, text, {k: x.get() for k, x in part_vars.items() if x.get()})
 
         def drop():
             w.destroy()
@@ -1542,9 +1600,10 @@ class App:
             Pill(bar, "Remove my correction", command=drop, bg=PANEL).pack(side="left")
         why.focus_set()
 
-    def save_correction(self, it, score, text):
+    def save_correction(self, it, score, text, parts=None):
         """Save your score of a result and what was wrong (or right) with it - from the Disagree dialog or the phone
-        page - and act on it as the dialog says."""
+        page - and act on it as the dialog says. parts: {request part: there / partly / missing}, the ones you
+        marked."""
         v = self.verdict_for(it) or {}
         run = self.run_of(it)
         judge_score = v.get("judge_score", v.get("score", it.get("score")))
@@ -1559,7 +1618,7 @@ class App:
             "judge_match": v.get("match_score"), "judge_quality": v.get("quality_score"),
             "judge_reason": v.get("reason") or "",
             "judge_missing": v.get("missing") or [], "judge_wrong": v.get("wrong") or [],
-            "your_score": score, "why": text})
+            "your_score": score, "why": text, **({"parts": parts} if parts else {})})
         try:                # scored lower than the judge did: the recipe that made it loses that win
             if isinstance(judge_score, (int, float)) and score < judge_score:
                 comfy_recipes.disagree(os.path.dirname(f))

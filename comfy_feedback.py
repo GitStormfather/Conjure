@@ -80,7 +80,10 @@ def prompt_block(media, edit, limit=6, path=None, before=None):
         way = ("right" if isinstance(ys, (int, float)) and isinstance(js, (int, float)) and ys > js else "wrong")
         lines.append('- request "%s"%s: the judge gave %s; the user says %s. What was %s with it, in the user\'s words: "%s"' % (
             _short(e.get("request"), 120), " (an edit of the user's picture)" if e.get("edit") else "", judge,
-            num(ys) or "a different score", way.upper(), _short(e.get("why"), 300)))
+            num(ys) or "a different score", way.upper(), _short(e.get("why"), 300))
+            + ("; parts of the request as the user saw them: %s" % "; ".join(
+                '"%s" %s' % (_short(k, 80), v) for k, v in e["parts"].items())
+               if isinstance(e.get("parts"), dict) and e["parts"] else ""))
     return ("\nTHE USER'S CORRECTIONS OF EARLIER SCORES. They are about OTHER results, not the ones in front of you; they "
             "show what this user counts as a real problem and what they think is fine. Hold these results to the same "
             "standard (look for the same kinds of problems), but judge only what you can see here, and describe it in "

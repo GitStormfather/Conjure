@@ -290,8 +290,9 @@ first time (and `Conjure.bat` still works too).
 - **From your phone:** turn on **Settings > Phone** and scan the code it shows with your phone's camera (the phone must
   be on the same Wi-Fi). The phone gets a page made for its screen with the same run as the window: the prompt, Image
   or Video, a picture from the phone to start from, Make and Stop, the progress, the results with their scores and
-  the judge's reasons, Disagree, and Edit this picture / Make a video from this picture. The page works while the Conjure window is open on the computer. Questions such
-  as a model download are still answered on the computer. Only devices on your own network can reach it, and only
+  the judge's reasons, Disagree, and Edit this picture / Make a video from this picture. The run's questions show there too, with the window's buttons: a model to download (Conjure downloads
+  it on the computer), a node pack to install, and the plan for the next run. The page works while the Conjure window
+  is open on the computer. Only devices on your own network can reach it, and only
   ones that opened the code's address (it holds a key; **New address** unpairs every phone). Windows may ask once
   whether to let Python use the network: allow it on private networks. Your Wi-Fi must also be a Private network in
   Windows (Settings > Network & Internet > Wi-Fi > your network); Settings > Phone warns when it is set to Public. Away from home it works over

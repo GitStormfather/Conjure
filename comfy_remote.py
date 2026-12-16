@@ -156,9 +156,115 @@ def snapshot(app):
             "pass": app._thr(), "source": source, "items": out,
             "prompt": app.prompt_text(), "media": app.media_seg.value, "length": app.len_seg.value,
             "shape": app.shape_seg.value, "picture": os.path.basename(pic) if pic else "",
-            "waiting": ("A question is waiting on the computer: %s" % (
-                "a model download" if app.download_card else "the plan for the next run")) if (
-                app.download_card or app.plan_card) else ""}
+            "question": question(app)}
+
+
+def _size(mb):
+    return ("about %.1f GB" % (mb / 1024.0)) if mb >= 1024 else ("about %d MB" % mb) if mb else "not known"
+
+
+def question(app):
+    """The question the window is showing (a model download, a node pack, the plan for the next run), with the same
+    buttons, or None. Answered with answer()."""
+    c = app.download_card or app.plan_card
+    if c is None:
+        return None
+    q = {"id": str(id(c)), "status": "", "error": getattr(c, "error", ""), "busy": bool(getattr(c, "dl", None)),
+         "page": "", "text_box": "", "actions": []}
+    try:
+        if getattr(c, "dl", None) or c.bar_lbl.cget("text"):
+            q["status"] = c.bar_lbl.cget("text")
+    except Exception:
+        pass
+    if c is app.plan_card:
+        p, d = c.plan, c.plan.get("download") or {}
+        lines = [p.get("why_it_failed", "")] + ["- " + s for s in p.get("steps") or []]
+        if p.get("use_model"): lines.append("Model: " + p["use_model"])
+        if p.get("add_loras"): lines.append("LoRAs: " + ", ".join(p["add_loras"]))
+        if p.get("prompt_idea"): lines.append("Prompt: " + p["prompt_idea"])
+        need = bool(c.dest and not os.path.exists(c.dest))
+        if d.get("file"):
+            lines.append("Download first: %s (%s, %s)" % (d.get("name"), d.get("kind"), _size(d.get("size_mb") or 0)))
+        q.update(kind="plan", title="Below the pass score (best %s/10) - a plan for the next run" % p.get("best_score", "?"),
+                 name="", text="\n".join(l for l in lines if l), page=(d.get("url") or "") if need else "")
+        acts = [("run", "Cancel download" if c.dl else "Download, then run this plan" if need and c.link else "Run this plan", True)]
+        if need:
+            acts += [("downloaded", "I downloaded it - run this plan", False),
+                     ("run_without", "Run it without the download", False)]
+        acts.append(("dismiss", "Dismiss", False))
+    elif c.req.get("node_pack"):
+        r = c.req
+        lines = ["Why: " + r["why"] if r.get("why") else "", "What it is: " + r["about"] if r.get("about") else "",
+                 "Size: " + (r.get("size") or "not known"),
+                 "Adds nodes such as: " + ", ".join(r["nodes"][:8]) if r.get("nodes") else "",
+                 "Downloads: %s   GitHub stars: %s" % (r.get("downloads", "?"), r.get("stars", "?")),
+                 "Installing it adds code that runs inside ComfyUI, and ComfyUI restarts to load it. The run carries on "
+                 "without it if you skip it."]
+        q.update(kind="node_pack", title="A custom node pack that may help",
+                 name="%s (version %s)" % (r.get("name") or r.get("id"), r.get("version") or "?"),
+                 text="\n".join(l for l in lines if l), page=r.get("page") or "")
+        acts = [("install", "Install", True), ("skip", "Skip", False)]
+    else:
+        r = c.req
+        sugg = bool(r.get("suggestion"))
+        lines = ["What it is: " + (r.get("about") or "not known"), "Size: " + _size(r.get("size_mb") or 0),
+                 "Why: " + r["why"] if r.get("why") else "", "Goes in: " + r["folder"] if r.get("folder") else "",
+                 "The run carries on without it if you skip it (or do not answer within 15 minutes)." if sugg else "",
+                 "Already installed of this kind: " + ", ".join(r["installed"]) if r.get("installed") else ""]
+        q.update(kind="suggestion" if sugg else "missing",
+                 title="A model that may help (scores are stuck below the pass score)" if sugg else "A model needs to be downloaded",
+                 name=r.get("filename") or r.get("file_kind") or "a model file", text="\n".join(l for l in lines if l),
+                 page=(r.get("page") or r.get("url") or "") if str(r.get("page") or r.get("url") or "").startswith("http") else "")
+        acts = []
+        if c.link:
+            acts.append(("download", "Cancel download" if c.dl else "Download and use it" if sugg else "Download automatically", True))
+        acts.append(("downloaded", "I downloaded it - continue", not c.link))
+        if sugg:
+            acts.append(("skip", "Skip", False))
+        else:
+            acts.append(("instead", "Don't download - do this instead", False))
+            q["text_box"] = "What should it do instead?"
+    q["actions"] = [{"a": a, "label": l, "main": m} for a, l, m in acts]
+    return q
+
+
+def answer(app, data):
+    """A button of the window's current question, pressed on the phone."""
+    c = app.download_card or app.plan_card
+    if c is None or str(id(c)) != str(data.get("id")):
+        raise ValueError("that question was already answered")
+    a = data.get("a")
+    if c is app.plan_card:
+        if a == "run":
+            c.quiet, c.error = True, ""
+            c.run()
+        elif a == "downloaded":
+            c.downloaded_found()
+        elif a == "run_without" and c.plan.get("download"):
+            c._start(skip_download=True)
+        elif a == "dismiss":
+            c.dismiss()
+        else:
+            raise ValueError("not a choice here")
+    elif c.req.get("node_pack"):
+        if a not in ("install", "skip"):
+            raise ValueError("not a choice here")
+        c._answer({"decision": "install" if a == "install" else "deny"})
+    else:
+        if a == "download" and c.link:
+            c.quiet, c.error = True, ""
+            c.start_download()                       # a second press cancels, as in the window
+        elif a == "downloaded":
+            c.cont()
+        elif a == "skip" and c.req.get("suggestion"):
+            c._answer({"decision": "deny", "instructions": "skip"})
+        elif a == "instead" and not c.req.get("suggestion"):
+            c._answer({"decision": "deny", "instructions": str(data.get("text") or "").strip()
+                       or "Do not use that model. Continue with what is installed."})
+        else:
+            raise ValueError("not a choice here")
+    app.log_line("[phone] answered the question: %s\n" % a)
+    return {"ok": True}
 
 
 def app_feedback(app, f):
@@ -181,6 +287,8 @@ def details(app, n):
     return {"n": n, "title": it.get("title") or "Round %d  #%d" % (it.get("round", 0), it.get("cand", 0) + 1),
             "explain": app.explain(it) or "", "judge": score if isinstance(score, (int, float)) else None,
             "you": mine.get("your_score") if mine else None, "why": mine.get("why", "") if mine else "",
+            "parts": [str(c.get("item")) for c in (v.get("checklist") or []) if isinstance(c, dict) and c.get("item")][:8],
+            "said": (mine.get("parts") or {}) if mine else {},
             "prompt": v.get("prompt") or it.get("used") or "", "request": it.get("request") or "",
             "can_disagree": bool(it.get("file") and isinstance(score, (int, float))),
             "picture": bool(it.get("file") and os.path.isfile(it["file"]) and it["file"].lower().endswith(PICTURE_EXT))}
@@ -265,7 +373,9 @@ def disagree(app, data):
         raise ValueError("say what was wrong (or right) with it - that is what the judge learns from")
     if not it.get("file"):
         raise ValueError("this result has no file yet")
-    app.save_correction(it, score, text)
+    parts = data.get("parts") if isinstance(data.get("parts"), dict) else {}
+    parts = {str(k): v for k, v in parts.items() if v in ("there", "partly", "missing")}
+    app.save_correction(it, score, text, parts)
     return {"ok": True}
 
 
@@ -419,6 +529,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(200, call(reuse_prompt, app, data))
             if path == "/api/disagree":
                 return self._send(200, call(disagree, app, data))
+            if path == "/api/answer":
+                return self._send(200, call(answer, app, data))
             self._send(404, {"error": "not found"})
         except (ValueError, KeyError) as e:
             self._send(400, {"error": str(e).strip("'")})
