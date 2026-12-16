@@ -3147,7 +3147,8 @@ OVERRULE_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
 
 
 def _stems(text):
-    return {w[:5] for w in _content_words(text)}
+    """Words cut to their first five letters, a plural "s" dropped first ("cats" and "cat" match)."""
+    return {(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)[:5] for w in _content_words(text)}
 
 
 def drop_unasked_missing(v, goal):
@@ -7228,8 +7229,13 @@ def lora_relevant(name, about, goal):
                            % (name, json.dumps(known, ensure_ascii=False)[:1500] or "nothing", goal), RELEVANT_SCHEMA)
         if r is None:
             return "could not check what it is made for (the judge model is not loaded)"
-        # a yes counts only with the request's own words for what it serves: an answer that cannot name them is a guess
-        _RELEVANT[key] = bool(r.get("relates")) and bool(_content_words(r.get("request_words") or "") & _content_words(goal))
+        # a yes counts only with the request's own words for what it serves, and those words must also be what the LoRA
+        # is made for (its name, trigger words, tags, page, or the answer's own made_for): an answer quoting "cat" for
+        # a style LoRA that nothing ties to cats is a guess
+        words = _stems(r.get("request_words") or "")
+        lora_side = _stems(" ".join([str(r.get("made_for") or ""), os.path.basename(str(name)).replace("_", " "),
+                                     json.dumps(known, ensure_ascii=False)]))
+        _RELEVANT[key] = bool(r.get("relates")) and bool(words & _stems(goal)) and bool(words & lora_side)
     if _RELEVANT[key]:
         return ""
     return ("what is known about it (name, trigger words, tags, page%s) does not relate to the request; describe it in "
