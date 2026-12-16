@@ -8957,6 +8957,19 @@ def main():
             for k, c in enumerate(videos if WATCH["models"] else []):
                 progress("watching video %d of %d" % (k + 1, len(videos)))
                 rep = watch_video(base, c["file"])
+                texts = WATCH.setdefault("texts", {})          # every video's report as said, kept when set aside
+                said = " ".join(str(rep).split()).lower()
+                same = [f for f, t in texts.items() if f != c["file"] and t == said] if rep else []
+                if rep:
+                    texts[c["file"]] = said
+                if same:
+                    # word for word what it said about another video: a stock answer, not what it saw in this one
+                    print("  the watcher said word for word the same about cand %d as about %s - not used for either"
+                          % (c["cand"], os.path.basename(same[0])))
+                    for f in same:
+                        WATCH["reports"][f] = ""
+                    WATCH["reports"][c["file"]] = ""
+                    rep = ""
                 if rep:
                     WATCH["reports"][c["file"]] = rep
                     print("  watched cand %d:\n%s" % (c["cand"], "\n".join("    " + l.strip() for l in rep.splitlines()
