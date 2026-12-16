@@ -7728,6 +7728,41 @@ MUST_CHANGE_NOTE = ("\nTHE LAST %d ROUNDS CHANGED ONLY THE PROMPT, AND THE SCORE
                     "history and the LoRAs' earlier results point at, and say why in its reason.")
 
 
+def plan_changes_nothing(plan, wf, info, best):
+    """Why a plan changes nothing (each of its changes is already so, and its prompt is the current one), or [] when
+    it changes something."""
+    if str(plan.get("prompt") or "").strip() not in ("", str(best.get("prompt") or "").strip()):
+        return []
+    have = {}
+    for nid, name in active_loras(wf, info).items():
+        have[comfy_models.base(name).lower()] = strength_of(wf, nid)
+    why = []
+    for c in plan.get("lora_changes") or []:
+        if not isinstance(c, dict):
+            continue
+        n = comfy_models.base(str(c.get("lora") or "")).lower()
+        s = c.get("strength")
+        if c.get("action") == "add" and n in have and (not isinstance(s, (int, float)) or abs(float(s) - have[n]) < 1e-6):
+            why.append("%s is already in the workflow at strength %s" % (c.get("lora"), have[n]))
+        else:
+            return []
+    current = {}
+    try:
+        current = describe_settings(wf, info)
+    except Exception:
+        pass
+    for c in plan.get("changes") or []:
+        if not isinstance(c, dict):
+            continue
+        now = current.get(str(c.get("setting")))
+        now = now[0] if isinstance(now, (list, tuple)) and now else now
+        if now is not None and str(now).strip().lower() == str(c.get("value")).strip().lower():
+            why.append("%s is already %s" % (c.get("setting"), c.get("value")))
+        else:
+            return []
+    return why or (["no change listed"] if not (plan.get("changes") or plan.get("lora_changes")) else [])
+
+
 def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=(), must_change=0):
     """Ask the judge what to change next. Returns a dict, or None if it gave no usable answer. must_change: the
     number of rounds in a row that changed only the prompt without a better score; then the plan must change a
@@ -7775,6 +7810,17 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
         return None
 
     plan = ask(content)
+    same = plan_changes_nothing(plan, wf, info, best) if plan else []
+    if same:
+        # every change it lists is already so, and the prompt is the same: the round would only repeat with new seeds
+        print("  the plan changes nothing (%s) - asking once more" % "; ".join(same))
+        again = ask([dict(content[0], text=content[0]["text"] + "\nAN EARLIER ANSWER CHANGED NOTHING: %s. Change "
+                                                                  "something that is not already so: a setting, another "
+                                                                  "LoRA, a LoRA's strength, or the prompt."
+                                                                  % "; ".join(same))] + content[1:])
+        if again and not plan_changes_nothing(again, wf, info, best):
+            return again
+        print("  it still changes nothing")
     if plan and must_change and not (plan.get("changes") or plan.get("lora_changes")):
         print("  the plan changed only the prompt again - asking once more for a setting or LoRA change")
         again = ask([dict(content[0], text=content[0]["text"] + "\nAN EARLIER ANSWER CHANGED NOTHING BUT THE PROMPT. "
