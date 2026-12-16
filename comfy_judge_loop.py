@@ -345,7 +345,7 @@ ends with the model the results were made with: a note about a different model t
 This never changes what the request asks for."""
 PAST_WRONG = """
 What was WRONG with them - write the prompt so these do not happen again (describe how that part should happen
-instead; a note can also say what was fine, which is kept):
+instead):
 {notes}"""
 PAST_RIGHT = """
 What was RIGHT with them - keep these:
