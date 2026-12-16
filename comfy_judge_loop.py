@@ -797,8 +797,10 @@ def watch_findings(v, report, goal=""):
         # only a YES: a description of the requested thing happening properly ("it comes out of the opening") is not one
         if bad and re.match(r"(?i)\s*\**\s*yes\b", bad):
             bad = re.sub(r"(?i)^\s*\**\s*yes\b[\s*.,:;-]*", "", bad).strip() or bad
-            # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there
-            found.append({"what": bad, "where": "", "cap": 8.0})
+            # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there. A
+            # deformation caps the score; the other two are listed for the planner only, as this watcher names them
+            # wrongly too often (fingers in a garment's opening called passing through it) to hold a result back
+            found.append({"what": bad, "where": "", "cap": 8.0 if head == "DEFORMATION" else None})
     if found and goal:
         try:
             found, asked = drop_asked_for(found, goal)
@@ -808,6 +810,11 @@ def watch_findings(v, report, goal=""):
             print("    not a flaw - the request asks for it (%s): seen watching the video: %s" % (words, what))
     for f in found:
         cap = f["cap"]
+        if cap is None:
+            print("    seen watching the video (listed for the planner, not counted in the score): %s" % f["what"])
+            v.setdefault("defects", []).append({"severity": "minor", "where": "", "unconfirmed": True,
+                                                "what": "seen watching the video (unconfirmed): " + f["what"][:300]})
+            continue
         if cap == 7.0:
             what = "%s (seen watching the video)" % f["what"]
             print("    %s%s" % (what, " - score %.1f -> 7.0" % float(v["score"]) if float(v["score"]) > 7.0 else ""))
