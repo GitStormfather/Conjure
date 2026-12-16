@@ -186,6 +186,38 @@ def describe(rec):
     return line
 
 
+def same_request(a, b):
+    """Whether two requests ask for much the same thing: the same words (a saved note keeps only the start of a long
+    one), or most of the shorter one's words in the other (the same subject asked again in other words)."""
+    a, b = (" ".join(str(x or "").lower().split()) for x in (a, b))
+    short, long_ = sorted((a, b), key=len)
+    if not short:
+        return False
+    if short == long_ or (len(short) >= 20 and long_.startswith(short)):
+        return True
+    wa, wb = (set(re.findall(r"[^\W\d_]{4,}", x)) for x in (a, b))
+    return min(len(wa), len(wb)) >= 4 and len(wa & wb) >= 0.6 * min(len(wa), len(wb))
+
+
+def passed_request(task, models, goal, book=None):
+    """The models whose recipe for this job passed this same request in an earlier run."""
+    book = book or load()
+    out = []
+    for m in models:
+        for r in ((book["recipes"].get("%s | %s" % (task, m)) or {}).get("runs") or []):
+            if not r.get("passed"):
+                continue
+            try:
+                with open(os.path.join(HERE, "runs", r["run"], "results.json"), encoding="utf-8") as fh:
+                    asked = str(json.load(fh).get("prompt") or "")
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if same_request(asked, goal):
+                out.append(m)
+                break
+    return out
+
+
 def track_records(task, models, book=None):
     """{model: how its recipe for this job has done on this PC, with the requests it passed}, for the models that
     have one: the builder weighs a model that already passed a similar request above one never tried."""

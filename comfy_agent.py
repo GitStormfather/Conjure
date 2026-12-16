@@ -2498,8 +2498,18 @@ class Agent:
                 self.log("  [agent] left out %s: %s (it makes: %s)" % (b, why, makes[b]))
             if keep:
                 choices = keep
-        schema["properties"]["base_model"]["enum"] = choices or [""]
         task = ("edit a picture" if self.media == "image" else "video from a picture") if self.start_image else (self.media or "image")
+        try:
+            passed = comfy_recipes.passed_request(task, choices, self.goal)
+        except Exception:
+            passed = []
+        if passed:
+            # a model that already passed this very request goes first, and the builder is told so plainly
+            choices = passed + [b for b in choices if b not in passed]
+            known += ("\nALREADY PASSED THIS SAME REQUEST HERE: %s. Pick it unless the request needs something it "
+                      "cannot do." % ", ".join(passed))
+            self.log("  [agent] already passed this same request here: %s" % ", ".join(passed))
+        schema["properties"]["base_model"]["enum"] = choices or [""]
         try:
             measured = {m: s for m, s in comfy_recipes.timings(task).items() if m in choices}
         except Exception:
@@ -2516,6 +2526,9 @@ class Agent:
             known += ("\nHOW EACH MODEL HAS DONE HERE AT THIS KIND OF JOB (Conjure's own runs; a model not listed was "
                       "never tried): " + "; ".join("%s: %s" % kv for kv in records.items())
                       + ". A model that already passed a request like this one is the safer pick.")
+            self.log("  [agent] how each model has done here (told to the builder): "
+                     + "; ".join("%s: %s" % kv for kv in records.items()))
+        self.log("  [agent] base models to choose from: %s" % ", ".join(choices))
         told = ["%s: %s" % (b, makes[b]) for b in choices if makes.get(b)]
         if told:
             known += ("\nWHAT EACH MODEL'S PICTURES LOOK LIKE (from its most-liked pictures, or the web): "

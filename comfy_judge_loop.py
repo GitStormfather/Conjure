@@ -5417,16 +5417,7 @@ def version_relation(offered, have):
 
 
 def _same_request(a, b):
-    """Whether two requests ask for much the same thing: the same words (a saved note keeps only the start of a long
-    one), or most of the shorter one's words in the other (the same subject asked again in other words)."""
-    a, b = (" ".join(str(x or "").lower().split()) for x in (a, b))
-    short, long_ = sorted((a, b), key=len)
-    if not short:
-        return False
-    if short == long_ or (len(short) >= 20 and long_.startswith(short)):
-        return True
-    wa, wb = (set(re.findall(r"[^\W\d_]{4,}", x)) for x in (a, b))
-    return min(len(wa), len(wb)) >= 4 and len(wa & wb) >= 0.6 * min(len(wa), len(wb))
+    return comfy_recipes.same_request(a, b)
 
 
 def user_notes(goal, results=(), media=None):
@@ -8509,7 +8500,7 @@ def main():
                     except Exception as e:
                         print("  could not check the LoRA trigger words: %s" % e)
                     try:
-                        active_prompt = fit_prompt_syntax(active_prompt, goal)
+                        active_prompt = fit_prompt_syntax(active_prompt, goal, layout=layout_reference())
                         SYNTAX["layout"] = active_prompt     # the layout later rounds keep, when no author's prompt has one
                     except Exception as e:
                         print("  could not check the prompt's syntax: %s" % e)
