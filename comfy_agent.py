@@ -2525,7 +2525,9 @@ class Agent:
         if records:
             known += ("\nHOW EACH MODEL HAS DONE HERE AT THIS KIND OF JOB (Conjure's own runs; a model not listed was "
                       "never tried): " + "; ".join("%s: %s" % kv for kv in records.items())
-                      + ". A model that already passed a request like this one is the safer pick.")
+                      + ". These count every request of this kind of job, whatever it showed: judge from the requests "
+                      "listed whether a model passed pictures like THIS one (the same subject, look and style). A "
+                      "model that passed only other subjects or another style has no record for this request.")
             self.log("  [agent] how each model has done here (told to the builder): "
                      + "; ".join("%s: %s" % kv for kv in records.items()))
         self.log("  [agent] base models to choose from: %s" % ", ".join(choices))

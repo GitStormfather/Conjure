@@ -3146,6 +3146,30 @@ OVERRULE_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
     "overruled": {"type": "array", "maxItems": 20, "items": {"type": "integer"}}}}
 
 
+def _stems(text):
+    return {w[:5] for w in _content_words(text)}
+
+
+def drop_unasked_missing(v, goal):
+    """A "missing" complaint about something the same verdict also calls wrong (not asked for), sharing no word with
+    the request: a judge that took an unwanted extra figure for the subject calls it missing too ("the girl is not
+    part of the request" and "missing: the girl"). It is dropped, so the planner does not try to put it back. A
+    missing part in other words than the request's ("dialogue" for "talk") is kept: it is not also called wrong."""
+    asked = _stems(goal)
+    extra = set().union(*[_stems(w) for w in v.get("wrong") or []]) - asked
+    if len(asked) < 3 or not extra or not v.get("missing"):
+        return
+    joined = re.sub(r"[^a-z]", "", str(goal).lower())       # "bowtie" is the request's "bow tie"
+    keep = []
+    for x in v["missing"]:
+        own = _stems(x)
+        if own and own & extra and not own & asked and not any(s in joined for s in own):
+            print("    not counted as missing - the request does not ask for it: %s" % x)
+        else:
+            keep.append(x)
+    v["missing"] = keep
+
+
 def overruled_by_checks(v, confirmed):
     """The whole-picture verdict lists complaints in one quick pass; the per-part check looked at each part on its
     own, more than once. A complaint about a part that the per-part check confirmed is there is dropped, and when no
@@ -3285,6 +3309,7 @@ def check_request(media, goal, v, audio=None, watched=""):
                 DECLINED["note"] = True
                 refusal_alert()
     v["checklist"] = final
+    drop_unasked_missing(v, goal)
     overruled_by_checks(v, [c for c in final if c["answer"] == "yes"])
     misses = [c for c in final if c["answer"] not in ("yes", "unjudged")]
     if not misses:
