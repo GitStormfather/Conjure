@@ -2493,6 +2493,11 @@ class Agent:
                 unfit = self.unfit_of(self.goal, [b for b in choices if makes.get(b)])
             except Exception:
                 unfit = {}
+            # a model the run asks for by name (an installed model of another family it is trying) is kept: left
+            # out, the builder is told to use a model it cannot choose, and goes round in circles
+            named = {b for b in choices if os.path.basename(b.replace("\\", "/")) in str(self.extra or "")}
+            for b in named & set(unfit):
+                self.log("  [agent] kept %s though %s: this run asks for it" % (b, unfit.pop(b)))
             keep = [b for b in choices if b not in unfit]
             for b, why in unfit.items():
                 self.log("  [agent] left out %s: %s (it makes: %s)" % (b, why, makes[b]))

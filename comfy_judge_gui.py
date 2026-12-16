@@ -2549,6 +2549,7 @@ class App:
             edit_text_file(m.group(1).strip())
             return False
         if s.startswith("Run started"):
+            self.building = False
             self.set_stage("Starting")
         elif s.startswith("Preflight"):
             self.set_stage("Checking the setup")
@@ -2558,10 +2559,13 @@ class App:
             self.set_stage("ComfyUI is running")
         elif "Building a workflow" in s:
             self.set_stage("Building a workflow from your installed models")
+            self.building = True
         elif "Repairing a workflow" in s:
             self.set_stage("The builder is changing the workflow")
+            self.building = True
         elif re.match(r"\s*built: ", s):
             self.set_stage("Workflow built: " + s.split("built:", 1)[1].strip())
+            self.building = False
         elif "WAITING for an answer" in s:
             self.set_stage("Waiting for your answer about a model download")
         elif s.startswith("Stop requested"):
@@ -2571,6 +2575,7 @@ class App:
             self.round, self.max_rounds = int(m.group(1)), int(m.group(2))
             self.round_prompts[self.round] = m.group(3)
             self.collecting_prompt = self.round
+            self.building = False
             self.set_stage("Round %d of %d: generating" % (self.round, self.max_rounds))
             self._progress(0.05)
             return False
@@ -2586,7 +2591,8 @@ class App:
             it = self._item(self.round, int(m.group(1)))
             it["score"], it["notes"] = "failed", m.group(2)[:400]
             return True
-        if "Judge model loaded" in s and self.round:
+        if "Judge model loaded" in s and self.round and not getattr(self, "building", False):
+            # the builder loads the same LM Studio model: while it builds, the judge is not looking at anything
             self.set_stage("Round %d of %d: the judge is looking at the results" % (self.round, self.max_rounds))
         m = re.match(r"\s*judge cand (\d+): score=([\d.]+|None) missing=(\[.*?\]) wrong=(.*)", s)
         if m:
