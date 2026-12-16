@@ -6604,6 +6604,65 @@ def applied_loras(g, stacking_ok=False):
     return out
 
 
+MODEL_FILE = re.compile(r"(?i)\.(safetensors|ckpt|pt|pth|gguf|bin|sft)$")
+
+
+def models_in_use(wf):
+    """[(kind, [file (strength), ...])] of the model files this workflow really runs, for the log: the base model, the
+    LoRAs that apply (with their strengths; ones a switch or strength 0 leaves out are listed apart), text encoders,
+    VAEs and any other model file. Any node pack's loader counts: a loader is a node that names a model file."""
+    info = {n.get("class_type"): {"output": [None],
+                                  "output_node": bool(re.search(r"(?i)save|preview", n.get("class_type", "")))}
+            for n in wf.values() if isinstance(n, dict)}
+    try:
+        live = comfy_templates.resolve_switches(wf, info)
+    except Exception:
+        live = wf
+    used = {str(v[0]) for n in live.values() for v in (n.get("inputs") or {}).values()
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[1], int)}
+    applied = applied_loras(wf, bool(STACKING_NOW["v"]))
+    bases = set(comfy_agent.main_models(live))
+    out = {k: [] for k in ("base model", "LoRAs", "LoRAs not running", "text encoder", "VAE", "other models")}
+
+    def add(kind, item):
+        if item not in out[kind]:
+            out[kind].append(item)
+
+    for nid, n in wf.items():
+        ct, ins = n.get("class_type", ""), n.get("inputs") or {}
+        for k, v in ins.items():
+            if isinstance(v, dict) and isinstance(v.get("lora"), str) and MODEL_FILE.search(v["lora"]):
+                s = v.get("strength", 1)       # a multi-LoRA loader: one entry per LoRA, each with its own switch
+                running = nid in live and v.get("on", True) and s != 0
+                add("LoRAs" if running else "LoRAs not running", "%s (%s)" % (v["lora"], s))
+            if not (isinstance(v, str) and MODEL_FILE.search(v)):
+                continue
+            if re.search(r"(?i)lora", ct + " " + k):
+                if nid in applied:
+                    add("LoRAs", "%s (%s)" % (v, strength_of(wf, nid)))
+                else:
+                    add("LoRAs not running", "%s (%s)" % (v, "off" if nid not in live else strength_of(wf, nid)))
+            elif nid not in live or nid not in used:
+                continue
+            elif v in bases:
+                add("base model", v)
+            elif re.search(r"(?i)vae", ct + " " + k):
+                add("VAE", v)
+            elif re.search(r"(?i)clip|text.?enc", ct + " " + k):
+                add("text encoder", v)
+            else:
+                add("other models", v)
+    return [(k, v) for k, v in out.items() if v]
+
+
+def print_models(wf, title="MODELS IN USE"):
+    """The models block of the log (models_in_use)."""
+    rows = models_in_use(wf)
+    print("  %s:" % title)
+    for kind, items in rows or [("(none found)", [])]:
+        print("    %-18s %s" % (kind + ":", ", ".join(items)))
+
+
 def strength_of(wf, nid):
     """A LoRA node's model strength (1 when it has none that is a number)."""
     ins = wf.get(nid, {}).get("inputs", {})
@@ -7988,6 +8047,7 @@ def main():
     declined = {}                  # model kinds the user said not to download in this run
     stage_best, stage_wf, since_improve = None, None, 0   # best result of the CURRENT workflow
     prompt_only = 0                                       # plans in a row that changed only the prompt (and the seed)
+    last_models = None                                    # the models block last printed (printed again on a change)
     gen_times = {}                                        # seconds per output of the current workflow
     relation_stuck = 0                                    # rounds in a row the same part of the request is still missing
     last_rnd_best = None                                  # the previous round's best result
@@ -8528,6 +8588,8 @@ def main():
                     catalog = lora_catalog(base, info)
                     print("  %d LoRA(s) offered to the judge" % len(catalog))
             switched, unswitched, left_out = bypass_loras(wf, info)
+            running = set(applied_loras(wf, True).values())      # a LoRA a switch leaves out is not named as loaded
+            switched, unswitched = [x for x in switched if x in running], [x for x in unswitched if x in running]
             if switched:
                 print("  the base model is stored below 16 bits: loading %s with the bypass LoRA loader (added while the "
                       "model runs, not rounded into its weights)" % ", ".join(comfy_models.base(x) for x in switched if x))
@@ -8540,6 +8602,10 @@ def main():
                       "ComfyUI bug), and this model needs that loader: %s set to strength 0 so only one LoRA runs. "
                       "Close ComfyUI and let Conjure start it to use several (Conjure then fixes this in memory)"
                       % ", ".join(comfy_models.base(x) for x in left_out if x))
+            shown = models_in_use(wf)
+            if shown != last_models:            # at the first round, and whenever a plan changes the models
+                print_models(wf, "MODELS IN USE" if last_models is None else "MODELS IN USE (changed)")
+                last_models = shown
             batch = []
             # a kept seed means one output: repeating it with the same setup would only duplicate it
             if gen_times.get("wf") is not wf:            # how long this workflow takes: a clip far slower than that is stuck
@@ -9360,6 +9426,8 @@ def main():
             print("\nBest file  : %s\nScore      : %.1f / 10 (%s)\nPrompt     : %s\nNegative   : %s\nMissing    : %s" %
                   (best["file"], best["score"], verdict, best["prompt"],
                    best["negative"] if nn else "(not tuned)", best.get("missing")))
+            if best_wf:
+                print_models(best_wf, "MODELS OF THE BEST RESULT")
         else:
             print("No scored candidates were produced.")
         if best and best_wf and build_mode:
