@@ -7104,15 +7104,66 @@ def apply_lora_changes(wf, changes, catalog, goal="", pinned=(), info=None):
     return applied
 
 # ----------------------------- judge-driven tuning ----------------------------
+_PRIMITIVE_OFF = re.compile(r"(?i)seed|noise_seed|text|prompt|width|height|length|duration|frames|resolution|batch|size|fps")
+
+
+def primitive_uses(wf, nid, when=False):
+    """[(node, input)] that a constant node's value goes into: through switches and math nodes, to the inputs it
+    really sets. when=True: [(node, input, how)] with how naming the switch position that passes it on."""
+    out, todo, seen = [], [(nid, "")], set()
+    while todo:
+        cur, how = todo.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for other, node in wf.items():
+            ct = node.get("class_type", "")
+            for k, v in (node.get("inputs") or {}).items():
+                if isinstance(v, list) and len(v) == 2 and str(v[0]) == str(cur):
+                    if "Switch" in ct and k != "switch":
+                        # a value passed through a switch: followed to where it is used, noting which position passes it
+                        name = (node.get("_meta") or {}).get("title") or ct
+                        pos = {"on_true": "on", "on_false": "off"}.get(k, k)
+                        todo.append((other, "%s when %s is %s" % (how, name, pos) if how else "when %s is %s" % (name, pos)))
+                    elif re.search(r"(?i)math|expression|calc", ct):
+                        todo.append((other, how))     # a value worked into a sum: what the sum sets is what it sets
+                    else:
+                        out.append((other, k, how))
+    return out if when else [(o, k) for o, k, _ in out]
+
+
+def tunable_primitive(wf, nid, node):
+    """A number or on/off constant node (PrimitiveInt/Float/Boolean) whose value sets real settings - steps, a
+    strength, a switch such as 'enable the speed LoRA' - and not a seed, the prompt or the picture/video size."""
+    if not re.fullmatch(r"Primitive(Int|Float|Boolean)", node.get("class_type", "")):
+        return False
+    uses = primitive_uses(wf, nid)
+    title = str((node.get("_meta") or {}).get("title") or "")
+    return bool(uses) and not _PRIMITIVE_OFF.search(title) and not any(
+        _PRIMITIVE_OFF.search(k) or re.search(r"(?i)seed", wf[o].get("class_type", "")) for o, k in uses)
+
+
+def primitive_about(wf, nid):
+    """What a constant node sets, in words: its title and the inputs its value goes into."""
+    node = wf[nid]
+    uses = ["%s.%s%s" % ((wf[o].get("_meta") or {}).get("title") or wf[o].get("class_type"), k, " (%s)" % how if how else "")
+            for o, k, how in primitive_uses(wf, nid, when=True)]
+    return "%s - sets %s" % ((node.get("_meta") or {}).get("title") or node.get("class_type"), ", ".join(uses[:6]))
+
+
 def tunable_settings(wf):
     """Every literal, non-model, non-text input the judge may change: {"node.field": value}."""
     out = {}
     for nid, node in wf.items():
-        if re.search("Loader|Save|Load|Preview|TextEncode|TextGenerate|Primitive|VideoCombine|Switch", node.get("class_type", "")) \
+        if tunable_primitive(wf, nid, node):
+            pass                                  # a constant that sets steps, a strength or a switch: changeable
+        elif re.search("Loader|Save|Load|Preview|TextEncode|TextGenerate|Primitive|VideoCombine|Switch", node.get("class_type", "")) \
                 and "lora" not in node.get("class_type", "").lower():
             continue
         for k, v in node.get("inputs", {}).items():
-            if k in CFG["locked_settings"] or re.search("seed|(?<!sampler)_name|filename|path|text|prompt", k):
+            # a locked word also locks the inputs named after it (resolution_steps is the size's rounding, not steps)
+            if k in CFG["locked_settings"] or any(w in CFG["locked_settings"] for w in k.split("_")) \
+                    or re.search("seed|(?<!sampler)_name|filename|path|text|prompt", k):
                 continue
             # denoise 1 = the sampler starts from pure noise (text-to-image/video): lower values leave unremoved noise that
             # the model turns into random objects. Only a refine/upscale pass (already below 1) may be tuned.
@@ -7186,6 +7237,9 @@ def apply_changes(wf, changes, info):
                 if not options or value not in options: raise ValueError("not a listed option")
             if value == old: continue
             why = outside_recipe(wf, nid, field, value)
+            if wf[nid].get("class_type", "").startswith("Primitive"):
+                for o, k in primitive_uses(wf, nid):
+                    why = why or outside_recipe(wf, o, k, value)
             if why: raise ValueError(why)
             wf[nid]["inputs"][field] = value
             allowed[key] = value
@@ -7214,6 +7268,12 @@ SETTINGS YOU MAY CHANGE (current value, and valid options or range): {settings}
 A sampler setting marked works_with_this_model lists the values known to work with this model: other values are refused
 (fast few-step and distilled models break with other samplers, schedulers, cfg or step counts).
 The verdicts also list DEFECTS found in the picture itself. Those are not part of the request. If the same requested part has been missing in every round, saying the same idea again in other words or raising its weight will not create it. Either describe it as concrete things the picture would show instead (where each end of an object is in the frame and what it touches or rests on, which way it leans, what each hand does), or change a seed, a fitting LoRA, or a setting.
+IN A VIDEO an action happens through movement. When the verdicts say an action is missing or only partly there, or
+the movement is small, slow or stiff, write the movement itself in the prompt: which body parts move, in which
+direction, how far, how fast and how often it repeats, and take out words that ask for stillness or calm (keeps, holds,
+maintains a pose, gently, slowly, softly, subtle, slight) unless the request wants that: in its words or in its mood
+(a calm, slow, relaxing or still scene keeps them, and its movement should stay calm). A LoRA made for motion or
+for that action, or a higher strength for one already running, also gives more movement.
 Names and terms from a story, game or film (a uniform, weapon, mark or place) mean nothing to an image model: write what they look like (materials, shape, colour) instead of, or next to, the name.
 Decide what is most likely to fix the remaining problems: the prompt, the negative prompt, settings,
 or a combination. Consider what this particular model needs. Change only what you have a reason to change.
@@ -7261,9 +7321,17 @@ PLAN_SCHEMA = {"type": "object", "properties": {
 def describe_settings(wf, info):
     lines = {}
     if not CFG["tune_settings"]: return lines
+    try:
+        live = comfy_templates.resolve_switches(wf, info or {})   # nodes a switch leaves out change nothing
+    except Exception:
+        live = wf
     for key, value in tunable_settings(wf).items():
+        if key.split(".", 1)[0] not in live and not wf[key.split(".", 1)[0]].get("class_type", "").startswith("Primitive"):
+            continue
         options, extra = input_spec(info, wf, key)
         d = {"node": wf[key.split(".", 1)[0]].get("class_type"), "current": value}
+        if d["node"].startswith("Primitive"):
+            d["what_it_sets"] = primitive_about(wf, key.split(".", 1)[0])
         if isinstance(value, str):
             if not options: continue
             d["options"] = options[:60]
@@ -7845,6 +7913,7 @@ def main():
     run_dir = None
     if not a.check:
         run_dir = os.path.abspath(a.resume) if resumed else os.path.join(CFG["run_root"], time.strftime("run_%Y%m%d_%H%M%S"))
+        THIS_RUN["dir"] = run_dir
         RUN_START["when"] = time.strftime("%Y-%m-%d %H:%M")
         os.makedirs(run_dir, exist_ok=True)
         log_path = os.path.abspath(os.path.join(run_dir, "log.txt"))
@@ -7887,6 +7956,7 @@ def main():
     results, best, best_wf, graphs = [], None, None, {}
     declined = {}                  # model kinds the user said not to download in this run
     stage_best, stage_wf, since_improve = None, None, 0   # best result of the CURRENT workflow
+    prompt_only = 0                                       # plans in a row that changed only the prompt (and the seed)
     gen_times = {}                                        # seconds per output of the current workflow
     relation_stuck = 0                                    # rounds in a row the same part of the request is still missing
     last_rnd_best = None                                  # the previous round's best result
@@ -8386,7 +8456,7 @@ def main():
                 if CFG["tune_settings"]:
                     applied = apply_changes(wf, plan.get("changes"), info)
                 if CFG["tune_loras"]:
-                    applied += apply_lora_changes(wf, plan.get("lora_changes"), catalog, goal, pinned)
+                    applied += apply_lora_changes(wf, plan.get("lora_changes"), catalog, goal, pinned, info)
                 for a_ in applied:
                     print("  change %s" % a_)
                 made = {"diagnosis_before": plan.get("diagnosis"), "changes_made": applied,
@@ -8562,8 +8632,26 @@ def main():
             if not batch and last_error and undo_point:
                 # the graph ran last round and fails now: the planner's changes since then broke it - undo them
                 # instead of asking the builder to find the fault in a message that may not name it
-                what, wf_ok = undo_point["what"], undo_point["wf"]
+                what, wf_ok, plain = undo_point["what"], undo_point["wf"], undo_point.get("plain") or []
                 undo_point = None
+                rest = [a_ for a_ in what if a_ not in [p_[2] for p_ in plain]]
+                if plain and rest:
+                    # a setting change breaks a graph far more often than a model or LoRA change: undo the settings
+                    # first and try the model and LoRA changes again on their own
+                    for k_, old_, _ in plain:
+                        nid_, field_ = k_.split(".", 1)
+                        if nid_ in wf: wf[nid_]["inputs"][field_] = old_
+                    undone = [p_[2] for p_ in plain]
+                    print("  the workflow ran last round and fails after the planner's changes - undoing its setting "
+                          "changes (%s), keeping its model and LoRA changes" % "; ".join(undone)[:300])
+                    history.append({"round": rnd, "note": "these setting changes made the workflow fail to run, so they "
+                                    "were undone - do not make them again: %s. ComfyUI said: %s" % (
+                                        "; ".join(undone)[:400], last_error[:300])})
+                    undo_point = {"wf": wf_ok, "what": rest, "plain": []}
+                    last_error = ""
+                    made = {"note": "undid setting changes that made the workflow fail: %s" % "; ".join(undone)[:300],
+                            "changes_made": rest}
+                    continue
                 print("  the workflow ran last round and fails after the planner's changes (%s) - undoing them"
                       % "; ".join(what)[:300])
                 history.append({"round": rnd, "note": "these changes made the workflow fail to run, so they were undone "
@@ -9167,7 +9255,8 @@ def main():
                         print("  could not look for prompts of similar pictures: %s" % e)
                 plan = plan_next(rnd_best, goal, wf, info, verdicts, history,
                                  {"score": stage_best["score"], "prompt": stage_best["prompt"],
-                                  "negative": stage_best["negative"], "seed": stage_best["seed"]}, catalog, similar)
+                                  "negative": stage_best["negative"], "seed": stage_best["seed"]}, catalog, similar,
+                                 must_change=prompt_only if prompt_only >= 2 and since_improve >= 2 else 0)
                 if relation_stuck >= 2 and req_miss and not editing() and is_occlusion_miss(goal, req_miss):
                     rewritten, avoid = occlusion_rewrite(goal, req_miss)
                     if rewritten:
@@ -9203,16 +9292,21 @@ def main():
                 active_negative = planned_negative
             applied = []
             before_changes = copy.deepcopy(wf)
+            plain = []                   # setting changes outside the LoRA loaders: (key, old value, what was said)
             if CFG["tune_settings"]:
                 applied = apply_changes(wf, plan.get("changes"), info)
                 for a_ in applied: print("  change %s" % a_)
                 if not applied: print("  no settings changed")
+                was = tunable_settings(before_changes)
+                plain = [(k_, was[k_], a_) for a_ in applied for k_ in [a_.split(": ", 1)[0]]
+                         if k_ in was and "lora" not in wf.get(k_.split(".", 1)[0], {}).get("class_type", "").lower()]
             if CFG["tune_loras"]:
-                lora_done = apply_lora_changes(wf, plan.get("lora_changes"), catalog, goal, pinned)
+                lora_done = apply_lora_changes(wf, plan.get("lora_changes"), catalog, goal, pinned, info)
                 for a_ in lora_done: print("  change %s" % a_)
                 applied = applied + lora_done
+            prompt_only = 0 if applied else prompt_only + 1
             made = {"diagnosis_before": plan.get("diagnosis"), "changes_made": applied}
-            undo_point = {"wf": before_changes, "what": applied} if applied else None
+            undo_point = {"wf": before_changes, "what": applied, "plain": plain} if applied else None
             kept_seed = stage_best["seed"] if plan.get("seed_action") == "keep" else None
             unchanged = (active_prompt == stage_best["prompt"] and active_negative == stage_best["negative"]
                          and tunable_settings(wf) == tunable_settings(stage_wf)
