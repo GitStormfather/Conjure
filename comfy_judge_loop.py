@@ -3176,6 +3176,27 @@ def drop_unasked_missing(v, goal):
     v["missing"] = keep
 
 
+def said_too_often(v, goal, audio):
+    """A line the request quotes that the transcript has said more often than the request does (the line, then part
+    of it again) is wrong, and holds the score at 7: the judge, told the words match, lets the repeat through."""
+    m = re.search(r'speech transcript \([^)]*\): "(.*)"', str(audio or ""))
+    if not m:
+        return
+    heard, asked = _plain_words(m.group(1)).split(), _plain_words(goal).split()
+    for q in quoted_lines(goal):
+        w = _plain_words(q).split()
+        if len(w) < 3:
+            continue
+        times = max(_times(heard, w[i:i + 3]) - _times(asked, w[i:i + 3]) for i in range(len(w) - 2))
+        if times > 0:
+            what = 'the line "%s" (or part of it) is said again: the speech repeats it' % q
+            print("    %s - score %.1f -> %.1f" % (what, v["score"], min(v["score"], 7.0)))
+            v.setdefault("wrong", []).append(what)
+            v["score"] = min(v["score"], 7.0)
+            if v.get("match_score") is not None:
+                v["match_score"] = min(v["match_score"], 7.0)
+
+
 def overruled_by_checks(v, confirmed):
     """The whole-picture verdict lists complaints in one quick pass; the per-part check looked at each part on its
     own, more than once. A complaint about a part that the per-part check confirmed is there is dropped, and when no
@@ -3393,7 +3414,9 @@ def judge_image(path, goal, used, negative=""):
                     v["score"] = min(float(v["score"]), 7.0)
                 if CFG["check_each"]:
                     check_request(media, goal, v, audio, watched)
-                if audio: v["audio_analysis"] = audio
+                if audio:
+                    said_too_often(v, goal, audio)
+                    v["audio_analysis"] = audio
                 if CFG["inspect_quality"]:
                     q = inspect_quality(media, goal, path)
                     if q is not None:
@@ -5159,7 +5182,41 @@ def layout_reference():
 
 def fit_prompt_syntax(prompt, goal="", layout=""):
     """_fit_prompt_syntax, with the LoRA trigger phrases then in the prompt's main description field."""
-    return no_picture_opening(triggers_in_main_field(_fit_prompt_syntax(prompt, goal, layout)))
+    out = no_picture_opening(triggers_in_main_field(_fit_prompt_syntax(prompt, goal, layout)))
+    return said_once(out, goal, SYNTAX.get("speech_marker") or "")
+
+
+def _times(words, seq):
+    """How many times the word list seq occurs in the word list words."""
+    n = len(seq)
+    return sum(1 for i in range(len(words) - n + 1) if words[i:i + n] == seq) if n else 0
+
+
+def said_once(prompt, goal, marker):
+    """The prompt with each spoken line that says a line the request quotes more often than the request does (a
+    rewrite can quote the line inside its own spoken line: "Good evening. Speaking: "Good evening. ..." ...") cut
+    back to its labels and the request's words, once: a model says every word in the line."""
+    quotes = [(q, _plain_words(q).split()) for q in quoted_lines(goal)]
+    quotes = [(q, w) for q, w in quotes if len(w) >= 3]
+    if not marker or not quotes:
+        return prompt
+    text, close = str(prompt or ""), closing_marker(marker) or ""
+    asked = _plain_words(goal).split()
+    for a, end, _ in reversed(spoken_spans(text, marker)):
+        inner = text[a + len(marker):end]
+        inner = inner[:-len(close)] if close and inner.endswith(close) else inner
+        said = _plain_words(inner, marker).split()
+        for q, w in quotes:
+            # the part of the quote said most often (two words of it, or the whole of a shorter one)
+            n = min(2, len(w))
+            head = max((w[i:i + n] for i in range(len(w) - n + 1)), key=lambda x: _times(said, x) - _times(asked, x))
+            if _times(said, w) >= 1 and _times(said, head) > _times(asked, head):
+                labels = re.match(r"\s*((?:\[[^\]]*\]\s*)*)", inner).group(1)
+                text = text[:a] + marker + labels + q + (close if text[a:end].endswith(close) and close else "") + text[end:]
+                print("  the spoken line said the request's words %d times: cut back to saying them once"
+                      % _times(said, head))
+                break
+    return text
 
 
 def _fit_prompt_syntax(prompt, goal="", layout=""):
@@ -5219,6 +5276,7 @@ def _fit_prompt_syntax(prompt, goal="", layout=""):
     marker = str(r.get("speech_marker") or "").strip()
     marker = (marker[0] if marker[:1] in QUOTE_PAIRS else
               re.match(r"<[^<>\s]{1,20}>|[^\s\[]+", marker).group(0)) if marker else ""
+    SYNTAX["speech_marker"] = marker
     final = new if r.get("follows") is False else prompt
     said = spoken_words(final, marker, goal=goal) if marker else []
     wants_speech = bool(goal and SPEECH_RE.search(goal))
