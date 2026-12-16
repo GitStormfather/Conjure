@@ -159,8 +159,9 @@ PROMPT SYNTAX REQUIRED BY THIS MODEL ({name}): {guide}
 EXAMPLE PROMPT (the workflow author's own; copy its format, NOT its subject): {example}
 suggested_prompt and negative_add must follow this syntax, even if the USER REQUEST is written differently. A form the
 syntax gives for one particular case (an off-screen voice, a flashback, a cut to another shot, a second speaker) is used
-only when the USER REQUEST asks for that case; otherwise use its ordinary form.{subject}"""
-SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru": False, "lead": [], "subject": ""}
+only when the USER REQUEST asks for that case; otherwise use its ordinary form.{subject}{past}"""
+SYNTAX = {"name": "keep", "guide": PROMPT_STYLES["keep"], "example": "", "booru": False, "lead": [], "subject": "",
+          "past": ""}
 SUBJECT_NOTE = """
 WHAT THE NAMED SUBJECTS OF THE REQUEST LOOK LIKE (looked up on the web): {facts}
 The USER REQUEST wins wherever it says something different (its age, hair, clothing or pose); this fills in only
@@ -336,6 +337,27 @@ NAMED SUBJECTS WHOSE LOOK COULD NOT BE CONFIRMED: {names}. Write them with their
 request itself uses for them (for a garment or object, those words say what it is: what it is made of, its colour,
 who wears it), and nothing more: do not give them armour, gear, colours, features or a style the request does not
 say (a guess is often wrong, and the image model may know them by name)."""
+
+
+PAST_NOTES_NOTE = """
+WHAT THE USER SAID WAS WRONG WITH EARLIER RESULTS OF THIS REQUEST (they watched them; a judge model can miss these):
+{notes}
+Write the prompt so these do not happen again: describe how that part should happen instead. This never changes what
+the request asks for."""
+
+
+def use_past_notes(goal, media):
+    """The user's notes on earlier failed results of this request (user_notes) go to whoever writes the prompts (the
+    builder and the round planner), so a new run does not repeat what the user already said was wrong."""
+    try:
+        notes = user_notes(goal, (), media)
+    except Exception:
+        notes = []
+    SYNTAX["past"] = PAST_NOTES_NOTE.format(notes="\n".join("- " + n for n in notes)) if notes else ""
+    if notes:
+        print("  your notes on earlier results of this request, given to the prompt writers:")
+        for n in notes:
+            print("    - " + n)
 
 
 def use_subject_facts(goal):
@@ -589,7 +611,7 @@ REFUSAL = re.compile(r"(?i)\b(i (cannot|can't|can not|won't|will not|am unable|a
 
 
 WATCH = {"models": None, "reports": {}, "said": False}
-WATCH_HEADS = ("ACTION", "HANDS", "DEFORMATION", "PASSING THROUGH", "MOTION QUALITY")
+WATCH_HEADS = ("ACTION", "HANDS", "DEFORMATION", "PASSING THROUGH", "APPEARS OR VANISHES", "MOTION QUALITY")
 WATCH_NODES = ("TextGenerateV2", "LoadVideo", "GetVideoComponents", "CLIPLoader", "PreviewAny")
 # neutral on purpose: told what the request is, a small model reports it as there ("it clearly happens") even when the
 # video barely moves; told only to describe, it says how much really moves
@@ -599,9 +621,11 @@ WATCH_ASK = ("Watch this video from start to end. Report only what you actually 
              "where each person's hands are and what they do over time.\nDEFORMATION: every body part that stretches, "
              "twists, melts, or changes shape or size unnaturally, and when; or none.\nPASSING THROUGH: anything that passes "
              "through something solid instead of going around it, into it through an opening, or moving it aside (a "
-             "body part, an object or clothing going through another), and when; or none.\nMOTION QUALITY: natural, "
-             "stiff, or jittery, and why.\nDo not guess what is meant to happen; describe only what moves. Write only "
-             "the five headings and their answers, nothing else.")
+             "body part, an object or clothing going through another), and when; or none.\nAPPEARS OR VANISHES: anything "
+             "that suddenly appears or disappears instead of being brought in, uncovered, taken out or put away (it pops "
+             "into view, or comes in from the edge of the picture when it should come from somewhere in view), and "
+             "when; or none.\nMOTION QUALITY: natural, stiff, or jittery, and why.\nDo not guess what is meant to "
+             "happen; describe only what moves. Write only the six headings and their answers, nothing else.")
 
 
 def _combo(spec):
@@ -767,7 +791,7 @@ def watch_findings(v, report, goal=""):
     if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", quality) \
             and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", quality):
         found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": 7.0})
-    for head in ("DEFORMATION", "PASSING THROUGH"):
+    for head in ("DEFORMATION", "PASSING THROUGH", "APPEARS OR VANISHES"):
         bad = got.get(head, "")
         if bad and not re.match(r"(?i)\s*(no|none|nothing)\b", bad):
             # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there
@@ -5426,6 +5450,20 @@ def user_notes(goal, results=(), media=None):
             continue                                  # a note on a picture says little about a video, and back
         if score < CFG["pass_threshold"] and _same_request(e.get("request"), goal) and str(e.get("why") or "").strip():
             notes.append(str(e["why"]).strip())
+    # corrections given during earlier runs of this request, kept with those runs' results
+    for f in sorted(glob.glob(os.path.join(CFG["run_root"], "run_*", "results.json")), reverse=True)[:200]:
+        if THIS_RUN.get("dir") and os.path.dirname(os.path.abspath(f)) == os.path.abspath(THIS_RUN["dir"]):
+            continue                                  # this run's own are in results
+        try:
+            with open(f, encoding="utf-8") as fh:
+                old = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not _same_request(old.get("prompt"), goal) or (media and old.get("media") and str(old["media"]).lower() != media):
+            continue
+        for c in old.get("candidates") or []:
+            if isinstance(c.get("user_score"), (int, float)) and c["user_score"] < CFG["pass_threshold"] and c.get("user_why"):
+                notes.append(str(c["user_why"]).strip())
     # what you wrote most often comes first (then the newest): a problem noted on many results is the one to fix
     count, first = {}, {}
     for i, n in enumerate(notes):
@@ -5433,7 +5471,7 @@ def user_notes(goal, results=(), media=None):
         count[k] = count.get(k, 0) + 1
         first.setdefault(k, (i, n))
     order = sorted(count, key=lambda k: (-count[k], first[k][0]))
-    return [first[k][1][:240] + (" (noted on %d results)" % count[k] if count[k] > 1 else "") for k in order][:10]
+    return [first[k][1][:600] + (" (noted on %d results)" % count[k] if count[k] > 1 else "") for k in order][:10]
 
 
 def model_suggestions(goal, complaints, wf, info, skip=(), most=3, notes=()):
@@ -7112,8 +7150,9 @@ def _match_name(name, names):
     return comfy_models.Index({}, folders={}).resolve(name, names) or name
 
 
-RELEVANT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["relates"], "properties": {
-    "relates": {"type": "boolean"}}}
+RELEVANT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["made_for", "relates", "request_words"],
+                   "properties": {"made_for": {"type": "string"}, "relates": {"type": "boolean"},
+                                  "request_words": {"type": "string"}}}
 _RELEVANT = {}                     # (LoRA, request) -> True / False, asked once per run
 
 
@@ -7129,14 +7168,18 @@ def lora_relevant(name, about, goal):
         r = None
         if LMS_LOADED:
             r = ask_schema("A LoRA file for an image/video model: %s\nWHAT IS KNOWN ABOUT IT: %s\nREQUEST: %s\n\n"
-                           "Is this LoRA made for something the request asks for (an action, pose, body part, sound, "
-                           "object, character, clothing or style in it)? Answer true only when what is known about it "
-                           "names such a thing; a LoRA made for a different act, subject or style, or one nothing "
-                           "tells about, is false. JSON {\"relates\": true or false}"
+                           "made_for: in a few words, what this LoRA is made for. relates: true only when that is the "
+                           "same thing as something the request asks for (an action, pose, body part, sound, object, "
+                           "character, clothing or style it names). A LoRA made for a different act or subject, for a "
+                           "style or look the request does not name, or a general one (more motion, more detail, a "
+                           "cinematic look) is false unless the request asks for that, and so is one nothing tells "
+                           "about. request_words: the request's own words for that thing, copied from it (\"\" when "
+                           "false). JSON {\"made_for\": \"...\", \"relates\": true or false, \"request_words\": \"...\"}"
                            % (name, json.dumps(known, ensure_ascii=False)[:1500] or "nothing", goal), RELEVANT_SCHEMA)
         if r is None:
             return "could not check what it is made for (the judge model is not loaded)"
-        _RELEVANT[key] = bool(r.get("relates"))
+        # a yes counts only with the request's own words for what it serves: an answer that cannot name them is a guess
+        _RELEVANT[key] = bool(r.get("relates")) and bool(_content_words(r.get("request_words") or "") & _content_words(goal))
     if _RELEVANT[key]:
         return ""
     return ("what is known about it (name, trigger words, tags, page%s) does not relate to the request; describe it in "
@@ -8066,6 +8109,8 @@ def main():
             print(line)
         if SYNTAX.get("subject"):
             print("  " + " ".join(SYNTAX["subject"].split()))
+        if build_mode:
+            use_past_notes(goal, media)
         with open(os.path.join(CFG["run_root"], "latest_log.txt"), "w", encoding="utf-8") as f:
             f.write(log_path + "\n")
         print("Run started %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -8230,6 +8275,8 @@ def main():
             notes = (notes + " " if notes else "") + plan_note(PLAN)
         if SYNTAX.get("subject"):          # what a named character looks like: the first prompt must not make it up
             notes = (notes + " " if notes else "") + SYNTAX["subject"].strip()
+        if SYNTAX.get("past"):             # what the user said was wrong before: the first prompt must not repeat it
+            notes = (notes + " " if notes else "") + SYNTAX["past"].strip()
         if comfy_proc is None or comfy_proc.poll() is not None:
             comfy_proc = start_comfy(gate)
         if CFG.get("start_image") and not START["name"]:
