@@ -5790,9 +5790,17 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3, notes=()):
         current = set(comfy_agent.main_models(wf))
         for name, why_fam in chosen:
             # one you already have comes first: nothing to download
-            for f in base_files(info):
-                path = comfy_profile.find_file(f, FILE_DIRS["models"]) if FILE_DIRS["models"] else None
-                if f in current or "installed:" + f in skip or not path or comfy_civitai.known_base_model(path) != name:
+            mine = [f for f in base_files(info) if f not in current and "installed:" + f not in skip
+                    and FILE_DIRS["models"] and comfy_profile.find_file(f, FILE_DIRS["models"])
+                    and comfy_civitai.known_base_model(comfy_profile.find_file(f, FILE_DIRS["models"])) == name]
+            # the builder leaves out a model whose pictures cannot look like what the request asks for: one it would
+            # leave out is not tried (the run would tell it to use a model it cannot choose)
+            unfit = unfit_for_request(goal, [f for f in mine if model_makes(f)]) if mine else {}
+            for f, why in unfit.items():
+                print("  not trying your installed %s: %s" % (f, why))
+            for f in mine:
+                path = comfy_profile.find_file(f, FILE_DIRS["models"])
+                if f in unfit:
                     continue
                 seen.add("installed:" + f)
                 cands.append({"name": os.path.basename(f), "kind": "Checkpoint" if "checkpoints" in path.replace("\\", "/").lower().split("/") else "DiffusionModel",
