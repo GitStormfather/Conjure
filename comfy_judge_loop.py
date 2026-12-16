@@ -589,7 +589,7 @@ REFUSAL = re.compile(r"(?i)\b(i (cannot|can't|can not|won't|will not|am unable|a
 
 
 WATCH = {"models": None, "reports": {}, "said": False}
-WATCH_HEADS = ("ACTION", "HANDS", "DEFORMATION", "MOTION QUALITY")
+WATCH_HEADS = ("ACTION", "HANDS", "DEFORMATION", "PASSING THROUGH", "MOTION QUALITY")
 WATCH_NODES = ("TextGenerateV2", "LoadVideo", "GetVideoComponents", "CLIPLoader", "PreviewAny")
 # neutral on purpose: told what the request is, a small model reports it as there ("it clearly happens") even when the
 # video barely moves; told only to describe, it says how much really moves
@@ -597,9 +597,11 @@ WATCH_ASK = ("Watch this video from start to end. Report only what you actually 
              "these headings:\nACTION: what the people do, in plain direct words (name body parts and acts as they "
              "are), and how much it actually moves: a large repeated motion, a small motion, or almost none.\nHANDS: "
              "where each person's hands are and what they do over time.\nDEFORMATION: every body part that stretches, "
-             "twists, melts, or changes shape or size unnaturally, and when; or none.\nMOTION QUALITY: natural, stiff, "
-             "or jittery, and why.\nDo not guess what is meant to happen; describe only what moves. Write only the four "
-             "headings and their answers, nothing else.")
+             "twists, melts, or changes shape or size unnaturally, and when; or none.\nPASSING THROUGH: anything that passes "
+             "through something solid instead of going around it, into it through an opening, or moving it aside (a "
+             "body part, an object or clothing going through another), and when; or none.\nMOTION QUALITY: natural, "
+             "stiff, or jittery, and why.\nDo not guess what is meant to happen; describe only what moves. Write only "
+             "the five headings and their answers, nothing else.")
 
 
 def _combo(spec):
@@ -753,25 +755,42 @@ def watch_video(base, path):
 _NOT_WORDS = r"(?i)\b(?:not|no|never|without)\b[^.;]*"
 
 
-def watch_findings(v, report):
-    """Stiff movement and deformations the watcher named go into the verdict: the still frames cannot show either."""
+def watch_findings(v, report, goal=""):
+    """Stiff movement, deformations and things passing through solid ones that the watcher named go into the verdict:
+    the still frames cannot show them. One the request itself asks for (a ghost walking through a wall, a robot's
+    stiff movement) is not a flaw (drop_asked_for)."""
     got = watch_fields(report)
+    found = []
     # a report that calls the motion natural, smooth or fluid is not a stiffness finding, even if it says something
     # else is still (a background person, the camera); too little movement is checked against the request instead
     quality = re.sub(_NOT_WORDS, "", got.get("MOTION QUALITY", ""))
     if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", quality) \
             and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", quality):
-        what = "the movement is stiff (seen watching the video: %s)" % got["MOTION QUALITY"][:200]
-        print("    %s%s" % (what, " - score %.1f -> 7.0" % float(v["score"]) if float(v["score"]) > 7.0 else ""))
-        v.setdefault("wrong", []).append(what)
-        v["score"] = min(float(v["score"]), 7.0)
-    bad = got.get("DEFORMATION", "")
-    if bad and not re.match(r"(?i)\s*(no|none|nothing)\b", bad):
-        # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there
-        print("    seen watching the video (counted as a minor flaw): %s%s" % (
-            bad, " - score %.1f -> 8.0" % float(v["score"]) if float(v["score"]) > 8.0 else ""))
-        v.setdefault("defects", []).append({"severity": "minor", "where": "", "what": "seen watching the video: " + bad[:300]})
-        v["score"] = min(float(v["score"]), 8.0)
+        found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": 7.0})
+    for head in ("DEFORMATION", "PASSING THROUGH"):
+        bad = got.get(head, "")
+        if bad and not re.match(r"(?i)\s*(no|none|nothing)\b", bad):
+            # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there
+            found.append({"what": bad, "where": "", "cap": 8.0})
+    if found and goal:
+        try:
+            found, asked = drop_asked_for(found, goal)
+        except Exception:
+            asked = []
+        for what, words in asked:
+            print("    not a flaw - the request asks for it (%s): seen watching the video: %s" % (words, what))
+    for f in found:
+        cap = f["cap"]
+        if cap == 7.0:
+            what = "%s (seen watching the video)" % f["what"]
+            print("    %s%s" % (what, " - score %.1f -> 7.0" % float(v["score"]) if float(v["score"]) > 7.0 else ""))
+            v.setdefault("wrong", []).append(what)
+        else:
+            print("    seen watching the video (counted as a minor flaw): %s%s" % (
+                f["what"], " - score %.1f -> 8.0" % float(v["score"]) if float(v["score"]) > 8.0 else ""))
+            v.setdefault("defects", []).append({"severity": "minor", "where": "",
+                                                "what": "seen watching the video: " + f["what"][:300]})
+        v["score"] = min(float(v["score"]), cap)
 
 
 def describe_picture(path, ask=None, quiet=False):
@@ -3321,7 +3340,7 @@ def judge_image(path, goal, used, negative=""):
                         v["artifacts"] = bool(v.get("artifacts")) or bool(majors) or quality < 7
                 if watched:
                     v["watched"] = watched
-                    watch_findings(v, watched)
+                    watch_findings(v, watched, goal)
                 try:
                     drifted = drift_from_start(media)
                 except Exception:
