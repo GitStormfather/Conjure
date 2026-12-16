@@ -4774,6 +4774,26 @@ def _flat(t):
     return re.sub(r"[^a-z0-9.]+", " ", str(t).lower()).strip()
 
 
+def no_picture_opening(prompt):
+    """The prompt without an opening line about input pictures when the workflow feeds the model none: a model
+    documented only with picture runs gets one of their opening lines, which tells it to follow a picture there is
+    not. Only sentences the documentation itself lists count as its opening line."""
+    doc = _flat(SYNTAX.get("doc") or "")
+    if not doc or not re.search(r"\b0 input pictures\b", SYNTAX.get("inputs") or ""):
+        return prompt
+    text = str(prompt).strip()
+    first, _, rest = text.partition("\n")
+    sents = re.split(r"(?<=[.!?;])\s+", first)
+    n = 0
+    while n < len(sents) and len(_flat(sents[n])) >= 20 and _flat(sents[n])[:60] in doc:
+        n += 1
+    lead = " ".join(sents[:n])
+    if not n or not re.search(r"(?i)\b(picture|image|reference|frame)s?\b", lead):
+        return prompt
+    print("  took out the opening line about input pictures (this run feeds the model none): %s" % lead)
+    return (" ".join(sents[n:]) + ("\n" + rest if rest else "")).strip()
+
+
 def author_opening(prompt):
     """The prompt with the opening line the workflow author's prompt uses, when the model's documentation lists
     several variants of that opening line (one per input setup) and the prompt opens with a different one of them:
@@ -5139,7 +5159,7 @@ def layout_reference():
 
 def fit_prompt_syntax(prompt, goal="", layout=""):
     """_fit_prompt_syntax, with the LoRA trigger phrases then in the prompt's main description field."""
-    return triggers_in_main_field(_fit_prompt_syntax(prompt, goal, layout))
+    return no_picture_opening(triggers_in_main_field(_fit_prompt_syntax(prompt, goal, layout)))
 
 
 def _fit_prompt_syntax(prompt, goal="", layout=""):
