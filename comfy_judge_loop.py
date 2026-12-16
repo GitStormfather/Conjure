@@ -7243,9 +7243,13 @@ def lora_relevant(name, about, goal):
         # a yes counts only with the request's own words for what it serves, and those words must also be what the LoRA
         # is made for (its name, trigger words, tags, page, or the answer's own made_for): an answer quoting "cat" for
         # a style LoRA that nothing ties to cats is a guess
-        words = _stems(r.get("request_words") or "")
-        lora_side = _stems(" ".join([str(r.get("made_for") or ""), os.path.basename(str(name)).replace("_", " "),
-                                     json.dumps(known, ensure_ascii=False)]))
+        # a few words for one thing, not the whole request; matched against what the LoRA is said to be for, not the
+        # long page text (in which some word of almost any request turns up)
+        quoted = str(r.get("request_words") or "")
+        words = _stems(quoted) if len(quoted.split()) <= 6 else set()
+        lora_side = _stems(" ".join([str(r.get("made_for") or ""), os.path.basename(str(name)).replace("_", " ")]
+                                    + [str(x) for k in ("civitai_name", "trigger_words", "tags")
+                                       for x in ((known.get(k) or []) if isinstance(known.get(k), list) else [known.get(k) or ""])]))
         _RELEVANT[key] = bool(r.get("relates")) and bool(words & _stems(goal)) and bool(words & lora_side)
         if _RELEVANT[key]:
             print("  %s counts as made for the request: made for %r, the request's words %r"
