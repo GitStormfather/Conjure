@@ -3420,6 +3420,36 @@ def drop_settings_lines(guide):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
+def family_sibling(model, want=lambda other: True):
+    """Another model file of the same family as this one (as model sites name families: a fine-tune, merge or
+    re-quantized copy of the same base model) that Conjure already knows here and for which want(other) holds: its
+    file name, or "". Families, not file headers, decide: a GGUF copy or a fine-tune with extra layers has a different
+    header layout from the file it was made from."""
+    fam = model_family([model])
+    if not fam:
+        return ""
+    others = []
+    try:
+        book = comfy_recipes.load()
+        recs = sorted(book["recipes"].values(), key=lambda r: -(r.get("wins", 0) - r.get("losses", 0)))
+        others += [r.get("model") for r in recs]
+    except Exception:
+        pass
+    others += list(_styles())
+    seen = set()
+    for other in others:
+        o = os.path.basename(str(other or "").replace("\\", "/"))
+        if not o or o in seen or o == os.path.basename(str(model).replace("\\", "/")):
+            continue
+        seen.add(o)
+        try:
+            if model_family([other]) == fam and want(other):
+                return other
+        except Exception:
+            continue
+    return ""
+
+
 def research_wiring(model):
     """How a model nobody has a working graph for yet is wired in ComfyUI, read online: its loader, text encoder and
     VAE, the nodes that feed it (an edit model's picture input), and its sampler settings. Kept in recipes.json, so it
@@ -3429,6 +3459,16 @@ def research_wiring(model):
     have = comfy_recipes.wiring(model)
     if have:
         return have
+    sib = family_sibling(model, lambda o: any(r.get("model") == o for r in comfy_recipes.load()["recipes"].values()))
+    if sib:
+        # the same family as a model that already runs here: built like that one, nothing to look up online
+        print("  %s is a %s model like %s, which already has a working workflow here - building it the same way"
+              % (model, model_family([model]), sib))
+        return ("%s is a %s model, the same family as %s, which has a working ComfyUI workflow here (see the learned "
+                "recipe for %s): build it the same way - the same text encoder, VAE, conditioning and latent nodes - "
+                "with %s in that model's loader instead (a file in another format, such as .gguf, needs a loader node "
+                "made for that format: find one with search_nodes). Where this model's maker's notes give other steps, sampler or LoRA "
+                "strengths, follow the notes." % (model, model_family([model]), sib, sib, model))
     family = model_family([model])
     q = ask_json('A ComfyUI user has the model file %s%s and needs to build a working ComfyUI workflow for it. Reply with '
                  'JSON {"queries": [2 web searches]}: one for the official ComfyUI example or documentation of this model '
@@ -3889,6 +3929,11 @@ def model_makes(base, search=True):
     entry = civitai_entry(base, skip_not_picture=False)
     prompts = [x["prompt"] for x in (entry or {}).get("prompts") or []][:40]
     found = []
+    sib = "" if prompts else family_sibling(base, lambda o: bool((_styles().get(os.path.basename(str(o))) or {}).get("makes")))
+    if sib:
+        # the same family as a model already described here: start from that, then the web for this one in particular
+        found.append(("%s (the same model family, described before)" % os.path.basename(sib),
+                      _styles()[os.path.basename(sib)]["makes"]))
     if not prompts:
         name = re.sub(r"\.(safetensors|gguf|ckpt|pt|bin)$", "", k, flags=re.I)
         family = family_from_file(base, False)
@@ -4679,6 +4724,95 @@ def suggest_folder(kind):
         if FILE_DIRS["folders"].get(k):
             return FILE_DIRS["folders"][k][0]
     return ""
+
+
+# what a model's numbers going out of range (NaN / infinity, usually float16 overflow) does further on: the encoder
+# refuses the frames or the sound ("Invalid argument" from avcodec), or a node names the NaN itself
+NUMBERS_BROKEN = re.compile(r"(?i)avcodec_send_frame|\bnan\b|\binf(inity)?\b|non-?finite|invalid value encountered")
+PRECISIONS = ("bf16", "fp32")      # tried in turn: bf16 has float32's range at 16-bit speed; fp32 works on any card
+
+
+HALF_FLAGS = re.compile(r"^--(force-fp16|fp16-unet|fp8\w*-unet)$")
+
+
+def half_precision(base, wf):
+    """Whether the model may be computing at float16 (or less) - the only case a wider number format can fix invalid
+    numbers: ComfyUI started with a half-precision option, a node in the graph set to it, or ComfyUI's log saying a
+    model ran at float16. True when none of this can be read either, so the fix is not lost where it cannot be told."""
+    told = False
+    try:
+        argv = (http_json(base + "/system_stats", timeout=10).get("system") or {}).get("argv") or []
+        # the flags alone do not tell: without them ComfyUI still picks float16 itself on cards without bf16
+        if any(HALF_FLAGS.match(str(a)) for a in argv):
+            return True
+    except Exception:
+        pass
+    if any(HALF_FLAGS.match(f) for f, _ in comfy_flags()):
+        return True
+    for n in (wf or {}).values():
+        for k, v in (n.get("inputs") or {}).items():
+            if "dtype" in k and isinstance(v, str) and re.search(r"fp16|fp8|float16|half", v, re.I):
+                return True
+    try:
+        logs = http_json(base + "/internal/logs", timeout=10)
+        found = re.findall(r"model weight dtype (\S+), manual cast: (\S+)", str(logs))
+        if found:
+            told = True
+            w, cast = found[-1]
+            runs_at = w if cast.strip(",") == "None" else cast        # the format it computes in
+            if "float16" in runs_at and "bfloat16" not in runs_at:
+                return True
+    except Exception:
+        pass
+    return not told
+
+
+def model_loader_nodes(wf, info):
+    """[(node, its MODEL output)] of the nodes that make a model from a file: the known loaders, and any other node
+    ComfyUI lists as giving a MODEL without taking one."""
+    out = []
+    for nid, n in wf.items():
+        cls = n.get("class_type", "")
+        spec = (info or {}).get(cls) or {}
+        outs = spec.get("output") or []
+        takes_model = any(isinstance(v, list) and v and v[0] == "MODEL"
+                          for part in ("required", "optional") for v in ((spec.get("input") or {}).get(part) or {}).values())
+        if cls in MODEL_LOADERS:
+            out.append((nid, MODEL_LOADERS[cls]))
+        elif "MODEL" in outs and not takes_model:
+            out.append((nid, outs.index("MODEL")))
+    return out
+
+
+def more_precision(wf, info):
+    """Run every model in the graph at the next wider number format (ComfyUI's ModelComputeDtype node right after
+    each model loader): the fix for output whose numbers overflowed, whatever model or loader it is. Changes wf in
+    place. Returns what was done, or "" when nothing wider is left or ComfyUI lacks the node."""
+    if info and "ModelComputeDtype" not in info:
+        return ""
+    have = [n for n in wf.values() if n.get("class_type") == "ModelComputeDtype"]
+    now = {str(n["inputs"].get("dtype")) for n in have}
+    nxt = next((d for d in PRECISIONS if d not in now and not (d == "bf16" and "fp32" in now)), None)
+    if nxt is None:
+        return ""
+    if have:
+        for n in have:
+            n["inputs"]["dtype"] = nxt
+        return "set the model's number format to %s" % nxt
+    loaders = model_loader_nodes(wf, info)
+    if not loaders:
+        return ""
+    used = {int(k) for k in wf if str(k).isdigit()}
+    for nid, out in loaders:
+        new = str(max(used | {9000}) + 1)
+        used.add(int(new))
+        for n in wf.values():
+            for k, v in n.get("inputs", {}).items():
+                if v == [nid, out]:
+                    n["inputs"][k] = [new, 0]
+        wf[new] = {"class_type": "ModelComputeDtype", "inputs": {"model": [nid, out], "dtype": nxt},
+                   "_meta": {"title": "Model precision (Conjure: output overflowed)"}}
+    return "runs the model at %s (ModelComputeDtype after %s)" % (nxt, ", ".join(n for n, _ in loaders))
 
 
 def use_new_model(wf, pick, prompt, info=None):
@@ -6650,15 +6784,34 @@ def main():
         if CFG["tune_loras"] and info:
             mains = comfy_agent.main_models(wf)
             catalog = lora_catalog(base, info, mains[0] if mains else "")
-        ex_text = (example or str(wf[pn]["inputs"][field_of(wf, pn, "positive")]))[:1500]
-        style = detect_style(wf, ex_text)
-        SYNTAX.update(name=style, guide=CFG["prompt_guide"] or PROMPT_STYLES[style], example=ex_text or "(none)",
-                      lead=[], neg_required=[], neg_dropped=[], booru=is_booru(wf, ex_text), model="")
-        comfy_tags.LEAD[:] = []
-        if example and style != "keep" and not CFG["prompt_guide"]:
-            SYNTAX["guide"] += " Keep the layout of the EXAMPLE PROMPT (its sections, labels and closing exclusions)."
-        if CFG.get("start_image") and start_loaders(wf):
-            SYNTAX["guide"] += start_guide(wf)
+        models = tuple(comfy_agent.main_models(wf))
+        if build_mode and (fresh or (SYNTAX.get("_models") is not None and SYNTAX.get("_models") != models)):
+            # a newly built graph, or one now on another base model: its maker's recommended settings, once (the
+            # planner may change them later; a workflow file of your own keeps its settings)
+            try:
+                follow_model_settings(wf, info)
+            except Exception as e:
+                print("  could not apply the model's recommended settings: %s" % e)
+        if fresh or SYNTAX.get("_models") != models:
+            # a graph of a different model (or newly built): its prompt syntax is found again. The same model's graph
+            # after an undo or a graph change keeps what was found for it (its documented guide above all)
+            own = str(wf[pn]["inputs"][field_of(wf, pn, "positive")])[:1500]
+            # the format is read from the workflow's own prompt; it is shown as the AUTHOR'S example only when an author
+            # wrote it, never when the builder (or an earlier round) wrote it
+            ex_text = example[:1500] if example else ("" if fresh else own)
+            style = detect_style(wf, ex_text or own)
+            SYNTAX.update(name=style, guide=CFG["prompt_guide"] or PROMPT_STYLES[style], example=ex_text or "(none)",
+                          lead=[], neg_required=[], neg_dropped=[], booru=is_booru(wf, ex_text or own), model="",
+                          doc="", _models=models)
+            SYNTAX["inputs"] = input_note(wf)
+            if fresh:
+                print("  format example for the prompt checks: %s" % (
+                    "the workflow author's own prompt (%d characters)" % len(ex_text) if ex_text else "none found"))
+            comfy_tags.LEAD[:] = []
+            if example and style != "keep" and not CFG["prompt_guide"]:
+                SYNTAX["guide"] += " Keep the layout of the EXAMPLE PROMPT (its sections, labels and closing exclusions)."
+            if CFG.get("start_image") and start_loaders(wf):
+                SYNTAX["guide"] += start_guide(wf)
         if fresh:                  # the builder already wrote the request into the graph's prompt nodes
             active_prompt = wf[pn]["inputs"][field_of(wf, pn, "positive")]
         elif active_prompt:
@@ -6814,12 +6967,16 @@ def main():
                         on_download=on_download if CFG["ask_download"] else None,
                         media=media, library=library.get("lib"), start_image=START["name"], community=civitai_entry,
                         research_wiring=research_wiring if CFG["research_syntax"] != "never" else None,
-                        speed_hint=lambda b: "\n".join(t for t in (speed_hint(b, info), lora_hint(b, info)) if t),
+                        speed_hint=lambda b: "\n".join(t for t in (speed_hint(b, info), lora_hint(b, info),
+                                                                     model_page_hint(b, info)) if t),
                         notes=(notes + (" " if notes else "") + (EDIT_BUILD if editing() else START_BUILD) % START["name"]
                                + ((" THE USER'S PICTURE (as the vision model saw it): %s If the picture is changed with "
                                    "image-to-image, use a base model that draws in this art style (an anime picture needs an "
                                    "anime model, a photo a photographic one) and describe the picture in that style."
-                                   % START["about"]) if editing() and START.get("about") else "")) if START["name"] else notes,
+                                   % START["about"]) if editing() and START.get("about") else "")
+                               + ((" THE USER'S PICTURE, THE VIDEO'S FIRST FRAME (as the vision model saw it): %s The prompt "
+                                   "opens on exactly this: the same setting, subject and art style - never a different place."
+                                   % START["about"]) if not editing() and START.get("about") else "")) if START["name"] else notes,
                         **({"problem_title": title} if title else {}))
                     holder["agent"] = agent
                     built = agent.run()
@@ -7112,31 +7269,55 @@ def main():
                 if trial and i == 0 and kept_seed is None:
                     seed = trial["seed"]                 # the same seed and prompt as the best result before the change
                 progress("making %d of %d" % (i + 1, n_make))
-                try:
-                    pid, graph = queue_image(base, wf, pn, sn, active_prompt, seed, nn, active_negative)
-                    t_gen = time.time()
-                    limit = max(600, 4 * max(gen_times["times"])) if gen_times["times"] else None
+                failed = False
+                for attempt in range(3):
                     try:
-                        hist = poll_history(base, pid, limit)
-                    except Stalled as e:
-                        print("  cand %d: ComfyUI looks stuck (%s) - restarting it and trying once more" % (i, e))
-                        stop_comfy(gate, comfy_proc, baseline)
-                        comfy_proc = start_comfy(gate)
                         pid, graph = queue_image(base, wf, pn, sn, active_prompt, seed, nn, active_negative)
                         t_gen = time.time()
-                        hist = poll_history(base, pid, limit * 2 if limit else None)
-                    gen_times["times"].append(time.time() - t_gen)
-                    files = output_files(hist)
-                    if not files:
-                        print("  cand %d: no saved image or video (the save node must save to output)" % i); continue
-                    ext = os.path.splitext(files[0][0])[1].lower()
-                    dest = os.path.join(run_dir, "r%d_c%02d_s%d%s" % (rnd, i, seed, ext))
-                    save_output(base, *files[0], dest)
-                    note = level_audio(dest)
-                    if note: print("  cand %d: %s" % (i, note))
-                except Exception as e:
-                    last_error = str(e)
-                    print("  cand %d failed: %s" % (i, e)); continue
+                        limit = max(600, 4 * max(gen_times["times"])) if gen_times["times"] else None
+                        try:
+                            hist = poll_history(base, pid, limit)
+                        except Stalled as e:
+                            print("  cand %d: ComfyUI looks stuck (%s) - restarting it and trying once more" % (i, e))
+                            stop_comfy(gate, comfy_proc, baseline)
+                            comfy_proc = start_comfy(gate)
+                            pid, graph = queue_image(base, wf, pn, sn, active_prompt, seed, nn, active_negative)
+                            t_gen = time.time()
+                            hist = poll_history(base, pid, limit * 2 if limit else None)
+                        gen_times["times"].append(time.time() - t_gen)
+                        files = output_files(hist)
+                        if not files:
+                            print("  cand %d: no saved image or video (the save node must save to output)" % i)
+                            failed = True
+                            break
+                        ext = os.path.splitext(files[0][0])[1].lower()
+                        dest = os.path.join(run_dir, "r%d_c%02d_s%d%s" % (rnd, i, seed, ext))
+                        save_output(base, *files[0], dest)
+                        if is_blank(dest) and attempt < 1 and half_precision(base, wf):
+                            fix = more_precision(wf, info)
+                            if fix:
+                                print("  cand %d came out blank (the model's numbers overflow at this precision): %s, "
+                                      "same seed again" % (i, fix))
+                                continue
+                        note = level_audio(dest)
+                        if note: print("  cand %d: %s" % (i, note))
+                        break
+                    except Exception as e:
+                        broken = NUMBERS_BROKEN.search(str(e))
+                        fix = more_precision(wf, info) if attempt < 1 and broken and half_precision(base, wf) else ""
+                        if fix:
+                            print("  cand %d failed in a way invalid numbers cause (%s): %s, same seed again"
+                                  % (i, str(e)[:160], fix))
+                            continue
+                        if broken and attempt:
+                            print("  cand %d failed the same way at a wider number format, so precision is not the "
+                                  "cause" % i)
+                        last_error = str(e)
+                        print("  cand %d failed: %s" % (i, e))
+                        failed = True
+                        break
+                if failed:
+                    continue
                 print("  cand %d: seed=%d -> %s" % (i, seed, os.path.basename(dest)))
                 graphs[dest] = graph
                 batch.append({"round": rnd, "cand": i, "prompt": active_prompt,
