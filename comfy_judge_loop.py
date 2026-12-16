@@ -4575,7 +4575,8 @@ def spoken_parts(prompt, marker, any_quote=False):
         a += len(marker)
         if close:
             b = text.find(close, a)
-            if b < 0: b = len(text)
+            if b < 0 or "\n" in text[a:b]:
+                b = text.find("\n", a) if "\n" in text[a:] else len(text)
             if not quote or any_quote or SPEAKS_RE.search(text[max(0, a - len(marker) - 40):a - len(marker)]):
                 out.append(text[a:b])
             i = b + len(close)
@@ -4593,8 +4594,10 @@ def spoken_spans(prompt, marker, goal=""):
         if a < 0:
             break
         b = text.find(close, a + len(marker)) if close else -1
+        if b >= 0 and "\n" in text[a:b]:
+            b = -1                      # not closed on its own line: it ends there, not in a later field
         if b < 0:
-            m = re.compile(r"</|<[A-Za-z]").search(text, a + len(marker))
+            m = re.compile(r"</|<[A-Za-z]|\n").search(text, a + len(marker))
             b, end = (m.start(), m.start()) if m else (len(text), len(text))
         else:
             end = b + len(close)
@@ -4607,14 +4610,23 @@ def spoken_spans(prompt, marker, goal=""):
 
 def drop_empty_lines(prompt, marker, goal=""):
     """The prompt without spoken lines that hold no words (a placeholder such as [English] ... between the markers):
-    a model given one speaks nothing or makes sounds up. A colon left before a dropped line ends the sentence."""
+    a model given one speaks nothing or makes sounds up. A line that only names the kind of speech (describes_speech)
+    goes back to being those words of the description, so the sentence around it still says what is said. A colon
+    left before a dropped line ends the sentence."""
     text = str(prompt or "")
+    close = closing_marker(marker) or ""
     for a, end, words in reversed(spoken_spans(text, marker, goal)):
         if not words:
+            inner = text[a + len(marker):end]
+            inner = inner[:-len(close)] if close and inner.endswith(close) else inner
+            label = " ".join(re.findall(r"[^\W\d_]{2,}", re.sub(r"\[[^\]]*\]|\([^)]*\)|\.\.\.|\u2026", " ", inner)))
             before = text[:a].rstrip()
-            if before.endswith(":"):
+            if label:
+                before += " " + label + (inner.rstrip()[-1] if inner.rstrip()[-1:] in ".!?" else "")
+            elif before.endswith(":"):
                 before = before[:-1].rstrip() + "."
-            text = before + (" " if text[end:].strip() and not text[end:].startswith(("\n", " ")) else "") + text[end:]
+            text = before + (" " if text[end:].strip() and not text[end:].startswith(("\n", " ", ".", ",", "!", "?"))
+                             else "") + text[end:]
     return re.sub(r"\n{3,}", "\n\n", text).rstrip()
 
 
@@ -4852,7 +4864,7 @@ def drop_quoted_copies(prompt, lines, marker):
     return text
 
 
-def add_spoken_lines(prompt, goal, marker, doc, case=""):
+def add_spoken_lines(prompt, goal, marker, doc, case="", _again=""):
     """The prompt with the speech the request asks for written out as spoken lines in the documentation's syntax
     (marker opens one), each placed where it is said: after the part of the description that happens just before it,
     in playback order, as such documentation describes action, sound and dialogue together. None when no usable lines
@@ -4883,9 +4895,9 @@ def add_spoken_lines(prompt, goal, marker, doc, case=""):
         "what kind of talk it is), write 2 to 4 short new lines of the words themselves that fit that description - "
         "never the request's description itself. line_format: the same form for one line, with WORDS in place of the "
         "words. JSON {\"asks_for_speech\": true|false, \"line_format\": \"...\", "
-        "\"lines\": [...]%s}%s"
+        "\"lines\": [...]%s}%s%s"
         % (comfy_profile.cut_guide(doc), case, goal, str(prompt)[:3000],
-           ", \"quotes_spoken\": [...]" if quotes else "", ask_quotes), schema, 0.3) or {}
+           ", \"quotes_spoken\": [...]" if quotes else "", ask_quotes, _again), schema, 0.3) or {}
     if r.get("asks_for_speech") is False:
         return prompt                                     # no speech asked for (e.g. a sign's text): nothing to add
     fmt = str(r.get("line_format") or "").strip()
@@ -4927,6 +4939,11 @@ def add_spoken_lines(prompt, goal, marker, doc, case=""):
         req = set(re.findall(r"[^\W\d_]{3,}", str(goal).lower()))
         mine = [set(re.findall(r"[^\W\d_]{3,}", re.sub(r"<[^>]*>|\[[^\]]*\]", " ", x).lower())) for x in lines]
         if all(m and m <= req for m in mine):
+            if not _again:              # once more, told what was wrong
+                return add_spoken_lines(prompt, goal, marker, doc, case, _again=(
+                    "\n\nYour last answer gave these lines: %s. They only name the kind of speech the request asks "
+                    "for, in the request's own words; nobody would say them. Write the words the person actually "
+                    "says, in that manner." % "; ".join(lines)[:300]))
             SPOKEN_FAIL["why"] = "the lines written only repeated the request's words: %s" % "; ".join(lines)[:120]
             return None
     out, close = [], (closing_marker(marker) or (fmt.split("WORDS", 1)[1].strip() if fmt else ""))

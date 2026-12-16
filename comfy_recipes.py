@@ -50,7 +50,6 @@ def picture_guides(g):
     return False
 
 
-LOADER_CLASS = re.compile(r"UNETLoader|UnetLoaderGGUF|CheckpointLoader|ImageOnlyCheckpointLoader", re.I)
 FILE_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|gguf|bin|sft)$", re.I)
 KEEP_SCORES = 12
 KEEP_HISTORY = 3
@@ -84,13 +83,11 @@ def _links(n):
 
 
 def main_model(g):
-    """The base model file of a graph (its diffusion model / checkpoint), or ""."""
-    for n in g.values():
-        if LOADER_CLASS.search(n.get("class_type", "")):
-            for k, v in (n.get("inputs") or {}).items():
-                if isinstance(v, str) and FILE_RE.search(v) and re.search(r"ckpt|unet|model", k):
-                    return v
-    return ""
+    """The base model file of a graph (its diffusion model / checkpoint), or "": the first file the builder counts as
+    one (comfy_agent.main_models: a model loader of any node pack whose output reaches the sampling)."""
+    import comfy_agent              # here: comfy_agent imports this module
+    found = comfy_agent.main_models(g)
+    return found[0] if found else ""
 
 
 def task_of(g):
