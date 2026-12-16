@@ -25,6 +25,15 @@ The setup finds them (or you point at them) and only installs what is missing.
 
 ## Limitations - read this first
 
+- **The real limit is the strength of your LM Studio models: they are the brain of the whole operation.** Everything
+  Conjure decides is decided by the models you load in LM Studio: the builder works out the workflow, the judge looks
+  at every result and says what is wrong with it, and between rounds they write the prompt and choose what to change
+  next. ComfyUI only carries out what they decide. So a weak or small LM Studio model holds back every result, however
+  good your ComfyUI models and graphics card are: it may misread what a picture or video shows, praise a flawed result
+  or fault a good one, miss part of your request, or keep changing the wrong thing. A stronger judge and builder
+  improve everything Conjure makes; when results keep going wrong in the same way, try a larger or newer model in
+  LM Studio before anything else. (Conjure checks the models' answers where it can, but it cannot think better than
+  they do.)
 - **A lot to download if you are starting from nothing.** Conjure needs ComfyUI (which makes the pictures), LM Studio
   (which runs the AI that builds and judges) and their models. If you already have any of them, your own copies and
   models are used and nothing is downloaded again. If you have none of them yet, expect to download
@@ -36,9 +45,10 @@ The setup finds them (or you point at them) and only installs what is missing.
   minutes, and a video longer still. It gets faster as it learns (a workflow that worked is reused next time), but it
   trades speed for not needing any knowledge or work from you. (Even experienced ComfyUI users may find it worth
   it: it does the work on its own, so you can leave it running and come back to the results.)
-- **It can only be as good as your models.** It picks the best of what you have installed (and can suggest
-  downloads), but a request your models cannot draw well stays hard: the AI judge then keeps it from calling a weak
-  result good, and you get the best attempt.
+- **It can only be as good as your models - your LM Studio models most of all.** A judge or builder that is too weak
+  for the request limits every result (see the first point). Your ComfyUI models limit what can be drawn: Conjure
+  picks the best of what you have installed (and can suggest downloads), but a request they cannot draw well stays
+  hard. A strong enough judge then keeps Conjure from calling a weak result good, and you get the best attempt.
 - **The quality produced is proportional to the strength of your graphics card.** See [What you need](#what-you-need).
 
 ## Install
@@ -259,6 +269,10 @@ from your next run.
   ComfyUI itself; the NVFP4 check (RTX 50-series only) needs an NVIDIA card to know the card's generation.
 - Disk space: the program itself is small, but ComfyUI, LM Studio and the AI models need tens of GB in all (see
   *Limitations* above).
+- The strongest LM Studio models your computer can run, for the judge (it must be able to see images) and the
+  builder. They are Conjure's brain, so they matter more to the results than anything else here (see *Limitations*
+  above). LM Studio and ComfyUI take turns on the graphics card, so a larger LM Studio model does not take memory away
+  from the pictures; it only needs to fit on the card (or in memory) by itself.
 
 You do **not** need ComfyUI, LM Studio or Python installed beforehand - but if you already have them, your own installs
 are used: the setup finds what you already have (or asks you to point at it) and installs only what is missing.
