@@ -4370,7 +4370,7 @@ def next_prompts(plan, stage_best, goal, nn, check=True, loras=None):
             print("  could not check the LoRA trigger words: %s" % e)
     if check and prompt != stage_best["prompt"]:
         try:
-            prompt = fit_prompt_syntax(prompt, goal)
+            prompt = fit_prompt_syntax(prompt, goal, layout=stage_best["prompt"])
         except Exception as e:
             print("  could not check the prompt's syntax: %s" % e)
     return prompt, negative
@@ -5025,23 +5025,34 @@ def add_spoken_lines(prompt, goal, marker, doc, case="", _again=""):
     return prompt
 
 
-def fit_prompt_syntax(prompt, goal=""):
+def fit_prompt_syntax(prompt, goal="", layout=""):
     """_fit_prompt_syntax, with the LoRA trigger phrases then in the prompt's main description field."""
-    return triggers_in_main_field(_fit_prompt_syntax(prompt, goal))
+    return triggers_in_main_field(_fit_prompt_syntax(prompt, goal, layout))
 
 
-def _fit_prompt_syntax(prompt, goal=""):
+def _fit_prompt_syntax(prompt, goal="", layout=""):
     """The prompt in the format and syntax the model's documentation describes (its fields and labels, markers, and
     its syntax for spoken words), checked by the loaded model, keeping every detail. Whoever wrote the prompt (the
     builder among many graph edits, or the round planner) may have left the documented syntax out. Unchanged when it
-    already follows it, when there is no documented guide, or when the rewrite lost what the prompt said."""
+    already follows it, when there is no documented guide, or when the rewrite lost what the prompt said. layout: an
+    earlier prompt for the same workflow that followed it (the one a round planner started from): its layout is shown
+    as the one to keep, and a prompt that lost field labels it had does not follow the format, whatever the model
+    answers."""
     doc = SYNTAX.get("doc") or ""
     if not doc or not str(prompt or "").strip() or SYNTAX.get("booru"):
         return prompt
+    lost = [lab for _, _, lab in fields_of(layout) if lab not in {l for _, _, l in fields_of(prompt)}]
     case = ("\n\n%s Where the documentation gives different syntax for different inputs (a line or label for one "
             "input picture and another for two), use the one for exactly these inputs." % SYNTAX["inputs"]
             if SYNTAX.get("inputs") else "")
     asked = ("\nThe user's request: %s" % goal) if goal else ""
+    if layout and layout.strip() != str(prompt).strip():
+        case += ("\n\nThe previous prompt for this same workflow, which follows the documentation's format (keep its "
+                 "layout - opening line, fields with their labels, markers - and take its content only where the new "
+                 "prompt says the same):\n%s" % layout[:2500])
+    if lost:
+        case += ("\n\nThe prompt below has lost the fields %s that the previous prompt had: it does not follow the "
+                 "format. Reply follows=false and rewrite it in that layout." % ", ".join(lost))
     ex = str(SYNTAX.get("example") or "").strip()
     if ex and ex != "(none)" and ex != str(prompt).strip():
         # the workflow author's own prompt for this very workflow: where the documentation gives several variants
@@ -5096,6 +5107,9 @@ def _fit_prompt_syntax(prompt, goal=""):
             if any(not w for _, _, w in spoken_spans(new, marker, goal)):
                 new = drop_empty_lines(new, marker, goal)    # never leave a placeholder where the words should be
                 print("  took out the empty spoken line the rewrite left (a placeholder instead of words)")
+    if lost and not (r.get("follows") is False and all(l in {x for _, _, x in fields_of(new)} for l in lost)):
+        print("  WARNING: the new prompt lost the fields %s of the previous one, and the syntax check did not put them "
+              "back - kept as written" % ", ".join(lost))
     if r.get("follows") is not False or len(new) < 0.6 * len(prompt.strip()) or new == prompt.strip():
         return author_opening(prompt)
     words = lambda t: set(re.findall(r"[a-z]{4,}", t.lower()))
