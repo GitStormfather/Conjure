@@ -7190,6 +7190,32 @@ LORA_PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required":
     "pick": {"type": "string"}}}
 
 
+def drop_unrelated_loras(wf, goal, info=None, prompt=""):
+    """Takes out of a built workflow the LoRAs made for something this request does not ask for (lora_relevant): a
+    graph started from an earlier run's recipe keeps that run's LoRAs, and one made for another subject or style changes
+    every output. Speed LoRAs (the graph's step count depends on them) stay. Returns (the files taken out, the prompt
+    without their trigger words that the request does not use itself)."""
+    dropped = []
+    for nid, name in list((active_loras(wf, info) if info else used_loras(wf)).items()):
+        if not name or nid not in wf:
+            continue
+        try:
+            if not LMS_LOADED or comfy_facts.is_speed_lora(name) or not lora_relevant(name, lora_about(name), goal):
+                continue            # unchecked, a speed LoRA, or made for this request: kept
+        except Exception:
+            continue
+        remove_lora(wf, nid)
+        dropped.append(name)
+    if dropped and prompt:
+        asked = goal.lower()
+        for t in lora_triggers(dropped):
+            t = str(t).strip().strip(",").strip()
+            if t and t.lower() not in asked:
+                prompt = re.sub(r"(?i)(^|,)\s*%s\s*(?=,|$)" % re.escape(t), r"\1", prompt)
+        prompt = re.sub(r"\s*,(\s*,)+", ",", prompt).strip().strip(",").strip()
+    return dropped, prompt
+
+
 def ensure_request_lora(wf, catalog, goal, info=None):
     """When none of the LoRAs the workflow runs is made for what the request asks for but installed LoRAs that fit
     the base model are, the one that fits the request's main subject or action best, added after the model loader at
@@ -8546,6 +8572,15 @@ def main():
                         print("  could not check the prompt's form: %s" % e)
                     active_prompt, reviewed = review_prompts(goal, active_prompt, active_negative if nn else "", bool(nn))
                     if nn: active_negative = reviewed
+                    try:
+                        gone = []
+                        if CFG["tune_loras"]:
+                            gone, active_prompt = drop_unrelated_loras(built["workflow"], goal, info, active_prompt)
+                        if gone:
+                            print("  took out LoRAs the workflow brought along that are not made for this request: %s"
+                                  % ", ".join(gone))
+                    except Exception as e:
+                        print("  could not check the workflow's LoRAs against the request: %s" % e)
                     try:
                         if CFG["tune_loras"]:
                             ensure_request_lora(built["workflow"], catalog, goal, info)
