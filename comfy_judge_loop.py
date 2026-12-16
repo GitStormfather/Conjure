@@ -3102,7 +3102,12 @@ def request_checklist(goal):
                        "what kind of picture). One item per detail; at most 8; leave out nothing the request asks for "
                        "and add nothing it does not. Keep each action together with what it acts on in ONE item - never "
                        "make a separate item from one word of a phrase (a verb, an adjective) - and add no count of "
-                       "people or things unless the request states one.\nREQUEST: %s\nJSON {\"items\": [...]}" % goal,
+                       "people or things unless the request states one. Every item is a whole sentence that names who "
+                       "or what it is about (\"the three cats sit on the blue sofa\", not \"on a blue sofa\"; \"the "
+                       "ginger cat wears a red bow tie\", not \"wearing a red bow tie\"): a part without its subject "
+                       "is true of any picture that has that thing anywhere. When the request gives a detail to one "
+                       "of several people or things, say that only that one has it (\"only the ginger cat wears a bow "
+                       "tie\").\nREQUEST: %s\nJSON {\"items\": [...]}" % goal,
                        ITEMS_SCHEMA)
         CHECKLISTS[goal] = [str(x).strip() for x in (r or {}).get("items", []) if str(x).strip()][:8]
         if CHECKLISTS[goal]:
