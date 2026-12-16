@@ -2500,7 +2500,7 @@ class Agent:
                 choices = keep
         task = ("edit a picture" if self.media == "image" else "video from a picture") if self.start_image else (self.media or "image")
         try:
-            passed = comfy_recipes.passed_request(task, choices, self.goal)
+            passed = comfy_recipes.passed_request(task, choices, self.goal, ask=self.ask)
         except Exception:
             passed = []
         if passed:

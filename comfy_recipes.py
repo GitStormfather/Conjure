@@ -186,21 +186,42 @@ def describe(rec):
     return line
 
 
-def same_request(a, b):
-    """Whether two requests ask for much the same thing: the same words (a saved note keeps only the start of a long
-    one), or most of the shorter one's words in the other (the same subject asked again in other words)."""
+_QUOTED = re.compile(r'"([^"\n]{2,600})"|\u201c([^\u201d\n]{2,600})\u201d')
+SAME_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["differences"], "properties": {
+    "differences": {"type": "array", "items": {"type": "string", "maxLength": 200}}}}
+
+
+def same_request(a, b, ask=None):
+    """Whether two requests ask for the same thing. The same text (a saved note keeps only the start of a long one),
+    or the same words in another order or with other punctuation, is the same. Different quoted words (what is said,
+    a sign's text) or few words in common is not. Anything else - a few words changed, which can be a synonym or a
+    different subject (cats for dogs, two for three) - is asked of the loaded model (ask: ask_schema), which lists
+    what they ask for differently; without it, or with no answer, they are taken as different."""
     a, b = (" ".join(str(x or "").lower().split()) for x in (a, b))
     short, long_ = sorted((a, b), key=len)
     if not short:
         return False
     if short == long_ or (len(short) >= 20 and long_.startswith(short)):
         return True
-    wa, wb = (set(re.findall(r"[^\W\d_]{4,}", x)) for x in (a, b))
-    return min(len(wa), len(wb)) >= 4 and len(wa & wb) >= 0.6 * min(len(wa), len(wb))
+    words = lambda t: re.findall(r"[^\W_]+", t)
+    quotes = lambda t: [words(x or y) for x, y in _QUOTED.findall(t)]
+    if quotes(a) != quotes(b):
+        return False
+    wa, wb = set(words(a)), set(words(b))
+    if wa == wb:
+        return True
+    if len(wa & wb) < 0.5 * len(wa | wb) or not ask:
+        return False
+    r = ask("Two requests for a picture or video:\nA: %s\nB: %s\n\nList every difference in what they ask for: a "
+            "subject, a number of them, a colour, size, place, action, style, or words to be said that one asks for "
+            "and the other does not, or asks for differently. A difference only in wording (another word for the same "
+            "thing, another word order) is not one. An empty list if they ask for the same thing. JSON "
+            "{\"differences\": [...]}" % (a, b), SAME_SCHEMA, 0)
+    return isinstance(r, dict) and isinstance(r.get("differences"), list) and not r["differences"]
 
 
-def passed_request(task, models, goal, book=None):
-    """The models whose recipe for this job passed this same request in an earlier run."""
+def passed_request(task, models, goal, book=None, ask=None):
+    """The models whose recipe for this job passed this same request in an earlier run (ask: see same_request)."""
     book = book or load()
     out = []
     for m in models:
@@ -212,7 +233,7 @@ def passed_request(task, models, goal, book=None):
                     asked = str(json.load(fh).get("prompt") or "")
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            if same_request(asked, goal):
+            if same_request(asked, goal, ask):
                 out.append(m)
                 break
     return out

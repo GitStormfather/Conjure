@@ -340,24 +340,35 @@ say (a guess is often wrong, and the image model may know them by name)."""
 
 
 PAST_NOTES_NOTE = """
-WHAT THE USER SAID WAS WRONG WITH EARLIER RESULTS OF THIS REQUEST (they watched them; a judge model can miss these):
-{notes}
-Write the prompt so these do not happen again: describe how that part should happen instead. This never changes what
-the request asks for."""
+WHAT THE USER SAID ABOUT EARLIER RESULTS OF THIS REQUEST (they watched them; a judge model can miss these). Each note
+ends with the model the results were made with: a note about a different model than this workflow's may not apply.{wrong}{right}
+This never changes what the request asks for."""
+PAST_WRONG = """
+What was WRONG with them - write the prompt so these do not happen again (describe how that part should happen
+instead; a note can also say what was fine, which is kept):
+{notes}"""
+PAST_RIGHT = """
+What was RIGHT with them - keep these:
+{notes}"""
 
 
 def use_past_notes(goal, media):
-    """The user's notes on earlier failed results of this request (user_notes) go to whoever writes the prompts (the
-    builder and the round planner), so a new run does not repeat what the user already said was wrong."""
+    """The user's notes on earlier results of this request (user_notes): what was wrong and what was right, each
+    with the model it was about, go to whoever writes the prompts (the builder and the round planner), so a new run
+    does not repeat what the user already said was wrong, nor lose what they said worked."""
     try:
-        notes = user_notes(goal, (), media)
+        wrong = user_notes(goal, (), media, "wrong", models=True)
+        right = user_notes(goal, (), media, "right", models=True)
     except Exception:
-        notes = []
-    SYNTAX["past"] = PAST_NOTES_NOTE.format(notes="\n".join("- " + n for n in notes)) if notes else ""
-    if notes:
-        print("  your notes on earlier results of this request, given to the prompt writers:")
-        for n in notes:
-            print("    - " + n)
+        wrong, right = [], []
+    lst = lambda ns: "\n".join("- " + n for n in ns)
+    SYNTAX["past"] = PAST_NOTES_NOTE.format(wrong=PAST_WRONG.format(notes=lst(wrong)) if wrong else "",
+                                            right=PAST_RIGHT.format(notes=lst(right)) if right else "") if wrong or right else ""
+    for head, ns in (("what was wrong", wrong), ("what was right", right)):
+        if ns:
+            print("  your notes on earlier results of this request (%s), given to the prompt writers:" % head)
+            for n in ns:
+                print("    - " + n)
 
 
 def use_subject_facts(goal):
@@ -5553,53 +5564,117 @@ def version_relation(offered, have):
     return rel, str(r.get("difference") or "").strip()
 
 
+_SAME = {}                         # (request, request) -> whether they ask for the same thing, asked once a run
+
+
 def _same_request(a, b):
-    return comfy_recipes.same_request(a, b)
+    """comfy_recipes.same_request, asking the loaded model where the words alone cannot tell."""
+    key = tuple(sorted((" ".join(str(a or "").split()), " ".join(str(b or "").split()))))
+    if key not in _SAME:
+        def ask(text, schema, temperature):
+            if not LMS_LOADED:
+                start_lms()
+            return ask_schema(text, schema, temperature)
+        _SAME[key] = comfy_recipes.same_request(a, b, ask)
+    return _SAME[key]
 
 
-def user_notes(goal, results=(), media=None):
-    """What you wrote about results for this request that you scored below the pass score: this run's (results)
-    and earlier runs' (the window's saved notes), newest first, each once. You watched them, so they say what really
-    fails - things a judge model can miss entirely (anatomy, garbled speech)."""
-    notes = []
-    for c in results or []:
-        if isinstance(c.get("user_score"), (int, float)) and c["user_score"] < CFG["pass_threshold"] and c.get("user_why"):
-            notes.append(str(c["user_why"]).strip())
+def note_kind(your, judge):
+    """"wrong" or "right": what your note on a result says. The Disagree dialog asks what was wrong with it when
+    your score is under the judge's, and what was right when it is over; with no judge score, or the same one, the
+    pass score decides."""
+    if isinstance(judge, (int, float)) and your != judge:
+        return "wrong" if your < judge else "right"
+    return "wrong" if your < CFG["pass_threshold"] else "right"
+
+
+def _num(x):
     try:
-        saved = sorted(comfy_feedback.load(), key=lambda e: str(e.get("when") or ""), reverse=True)
-    except Exception:
-        saved = []
-    for e in saved:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _run_model(run_dir, cand, graphs):
+    """The base model file a result of a run was made with, from the graph saved with it, or ""."""
+    g = str((cand or {}).get("graph") or "")
+    if not g:
+        return ""
+    path = os.path.join(run_dir, g)
+    if path not in graphs:
         try:
-            score = float(e.get("your_score"))
-        except (TypeError, ValueError):
-            continue
-        if media and e.get("media") and str(e["media"]).lower() != media:
-            continue                                  # a note on a picture says little about a video, and back
-        if score < CFG["pass_threshold"] and _same_request(e.get("request"), goal) and str(e.get("why") or "").strip():
-            notes.append(str(e["why"]).strip())
-    # corrections given during earlier runs of this request, kept with those runs' results
+            with open(path, encoding="utf-8") as fh:
+                graphs[path] = os.path.basename(str((comfy_agent.main_models(json.load(fh)) or [""])[0]).replace("\\", "/"))
+        except (OSError, ValueError):
+            graphs[path] = ""
+    return graphs[path]
+
+
+def user_notes(goal, results=(), media=None, kind="wrong", models=False):
+    """What you wrote about results of this request: what was wrong with them (kind "wrong") or what was right
+    (kind "right", note_kind), from this run's results and earlier runs' (the window's saved notes and the
+    corrections kept with each run), the one noted most often first, then the newest, each once. You watched them,
+    so they say what really fails or works - things a judge model can miss entirely (anatomy, garbled speech).
+    models: each note ends with the base model of the results it was written about."""
+    notes, graphs = [], {}                       # (note, model)
+    here = THIS_RUN.get("dir") or ""
+    for c in results or []:
+        ys = _num(c.get("user_score"))
+        if ys is not None and c.get("user_why") and note_kind(ys, _num(c.get("judge_score", c.get("score")))) == kind:
+            notes.append((str(c["user_why"]).strip(), _run_model(here, c, graphs) if here else ""))
+    done = set()                                 # result files counted already
     for f in sorted(glob.glob(os.path.join(CFG["run_root"], "run_*", "results.json")), reverse=True)[:200]:
-        if THIS_RUN.get("dir") and os.path.dirname(os.path.abspath(f)) == os.path.abspath(THIS_RUN["dir"]):
+        run_dir = os.path.dirname(os.path.abspath(f))
+        if here and run_dir == os.path.abspath(here):
             continue                                  # this run's own are in results
         try:
             with open(f, encoding="utf-8") as fh:
                 old = json.load(fh)
         except (OSError, ValueError):
             continue
-        if not _same_request(old.get("prompt"), goal) or (media and old.get("media") and str(old["media"]).lower() != media):
+        if (media and old.get("media") and str(old["media"]).lower() != media) or not _same_request(old.get("prompt"), goal):
             continue
         for c in old.get("candidates") or []:
-            if isinstance(c.get("user_score"), (int, float)) and c["user_score"] < CFG["pass_threshold"] and c.get("user_why"):
-                notes.append(str(c["user_why"]).strip())
+            ys = _num(c.get("user_score"))
+            if ys is not None and c.get("user_why") and note_kind(ys, _num(c.get("judge_score", c.get("score")))) == kind:
+                notes.append((str(c["user_why"]).strip(), _run_model(run_dir, c, graphs)))
+                done.add(os.path.normcase(os.path.basename(str(c.get("file") or ""))))
+    try:
+        saved = sorted(comfy_feedback.load(), key=lambda e: str(e.get("when") or ""), reverse=True)
+    except Exception:
+        saved = []
+    for e in saved:
+        ys, why = _num(e.get("your_score")), str(e.get("why") or "").strip()
+        if ys is None or not why or note_kind(ys, _num(e.get("judge_score"))) != kind:
+            continue
+        if media and e.get("media") and str(e["media"]).lower() != media:
+            continue                                  # a note on a picture says little about a video, and back
+        if os.path.normcase(os.path.basename(str(e.get("file") or ""))) in done or not _same_request(e.get("request"), goal):
+            continue
+        run_dir = os.path.dirname(os.path.abspath(str(e.get("file") or "")))
+        try:
+            with open(os.path.join(run_dir, "results.json"), encoding="utf-8") as fh:
+                cands = json.load(fh).get("candidates") or []
+        except (OSError, ValueError):
+            cands = []
+        cand = next((c for c in cands if os.path.basename(str(c.get("file") or "")) == os.path.basename(str(e.get("file")))), None)
+        notes.append((why, _run_model(run_dir, cand, graphs)))
     # what you wrote most often comes first (then the newest): a problem noted on many results is the one to fix
-    count, first = {}, {}
-    for i, n in enumerate(notes):
+    count, first, made = {}, {}, {}
+    for i, (n, m) in enumerate(notes):
         k = n.lower()
         count[k] = count.get(k, 0) + 1
         first.setdefault(k, (i, n))
+        if m:
+            made.setdefault(k, []).append(m)
     order = sorted(count, key=lambda k: (-count[k], first[k][0]))
-    return [first[k][1][:600] + (" (noted on %d results)" % count[k] if count[k] > 1 else "") for k in order][:10]
+    out = []
+    for k in order[:10]:
+        n = first[k][1][:600] + (" (noted on %d results)" % count[k] if count[k] > 1 else "")
+        if models and made.get(k):
+            n += " [made with %s]" % ", ".join(dict.fromkeys(made[k]))
+        out.append(n)
+    return out
 
 
 def model_suggestions(goal, complaints, wf, info, skip=(), most=3, notes=()):
