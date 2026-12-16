@@ -5156,11 +5156,17 @@ def _fit_prompt_syntax(prompt, goal="", layout=""):
     case = ("\n\n%s Where the documentation gives different syntax for different inputs (a line or label for one "
             "input picture and another for two), use the one for exactly these inputs." % SYNTAX["inputs"]
             if SYNTAX.get("inputs") else "")
+    if re.search(r"\b0 input pictures\b", SYNTAX.get("inputs") or ""):
+        case += (" With no input picture, a line, label or marker that refers to input or reference pictures does not "
+                 "belong in the prompt, even when every variant the documentation lists has one: leave it out "
+                 "(the file name of the model says nothing about this run's inputs).")
     asked = ("\nThe user's request: %s" % goal) if goal else ""
     ex = str(SYNTAX.get("example") or "").strip()
     if layout and layout.strip() not in (str(prompt).strip(), ex):
         case += ("\n\nA prompt for this same workflow that follows the documentation's format (keep its layout - "
-                 "opening line, fields with their labels, markers - and take nothing else from it):\n%s" % layout[:2500])
+                 "opening line, fields with their labels, markers - and take nothing else from it%s):\n%s" % (
+                     "; it was written for a run with an input picture, so not its lines about input pictures"
+                     if re.search(r"\b0 input pictures\b", SYNTAX.get("inputs") or "") else "", layout[:2500]))
     if lost:
         case += ("\n\nThe prompt below has lost the fields %s that this workflow's prompts have: it does not follow "
                  "the format. Reply follows=false and rewrite it in that layout." % ", ".join(lost))
