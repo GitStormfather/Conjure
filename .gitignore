@@ -14,9 +14,11 @@ __pycache__/
 comfy_judge_settings.py
 comfy_judge_settings.py.bak
 comfy_server_cmd.json
+comfy_checks.json
 model_profiles.json
 syntax_guides.json
 syntax_guides.before_update.json
+syntax_guides.before_v*.json
 gui_state.json
 judge_feedback.json
 tags_danbooru.json
@@ -39,3 +41,4 @@ PUBLISHING.md
 install_manifest.json
 updates/
 phone_uploads/
+comfy_lora_fix_status.json

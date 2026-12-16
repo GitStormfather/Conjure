@@ -364,6 +364,44 @@ def proven(task, book=None):
 
 
 # ----------------------------------------------------------------- speed LoRAs that cost too much quality
+def forget_outcomes(name, unreliable, path=None):
+    """Once (remembered under name): for each recipe where unreliable(recipe) is true, forget how its results did
+    (passes, misses, scores, what kept missing, the user's disagreements) and keep its graph, so it is judged afresh.
+    Returns the keys of the recipes reset."""
+    book = load(path)
+    done = book.setdefault("forgotten", {})
+    if name in done:
+        return []
+    reset = []
+    for key, rec in (book.get("recipes") or {}).items():
+        if unreliable(rec):
+            rec.update(wins=0, losses=0, disagreed=0, scores=[], results=[], problems=[], runs=[])
+            reset.append(key)
+    done[name] = {"when": time.strftime("%Y-%m-%d"), "reset": reset}
+    save(book, path)
+    return reset
+
+
+def forget_lora_tests(name, unreliable, path=None):
+    """Once (remembered under name): drop the LoRA test verdicts (bad_speed_loras, good_loras) for which
+    unreliable(model, lora, entry) is true, so those LoRAs are tested again. Returns how many were dropped."""
+    book = load(path)
+    done = book.setdefault("forgotten", {})
+    if name in done:
+        return 0
+    n = 0
+    for key in ("bad_speed_loras", "good_loras"):
+        for model, loras in list((book.get(key) or {}).items()):
+            for lora in [l for l, e in (loras or {}).items() if unreliable(model, l, e or {})]:
+                del loras[lora]
+                n += 1
+            if not loras:
+                book[key].pop(model, None)
+    done[name] = {"when": time.strftime("%Y-%m-%d"), "dropped": n}
+    save(book, path)
+    return n
+
+
 def bad_speed_lora(model, lora, quality, path=None):
     """Remember that this LoRA (a speed LoRA or any other) made this model's pictures clearly worse."""
     book = load(path)

@@ -110,15 +110,22 @@ CFG = {
 
     # --- Settings tuning: the judge decides what to change --------------------
     "tune_settings":  True,
-    # never offered to the judge (size/length changes can run you out of VRAM)
+    # never offered to the judge: size/length changes can run you out of VRAM, and how the file is saved does not
+    # change what is made. Also locks inputs named after them (resolution_steps, video_codec)
     "locked_settings": ["width", "height", "megapixels", "multiple", "resolution", "aspect_ratio", "scale_by", "upscale_by", "length", "num_frames", "frames", "frame_rate", "fps",
-                        "batch_size", "device", "weight_dtype"],
+                        "batch_size", "device", "weight_dtype", "codec", "bit_depth", "color_space", "crf", "pix_fmt"],
     # optional safety ceilings, e.g. {"steps": [1, 60]}; ComfyUI's own limits always apply
     "setting_limits": {},
     "tune_loras":     True,   # let the judge add and remove LoRAs
     "lora_choices":   {},     # {"file.safetensors": "what it does, trigger words"}; empty = all installed
     "max_loras":      4,      # most LoRA nodes the workflow may end up with
+    "model_page_notes": True,   # give the builder what a base model's Civitai page says about using it (steps, sampler, LoRA strength, prompting)
+    "fix_gguf_model_types": True,   # start ComfyUI so the ComfyUI-GGUF pack loads GGUF models of types ComfyUI knows but the pack does not list yet (in memory; no ComfyUI file is changed)
+    "fix_bypass_loras": True,  # when Conjure starts ComfyUI and that ComfyUI keeps only the last of several chained
+                               # bypass LoRAs (a ComfyUI bug), start it with an in-memory fix (no ComfyUI file changes)
     "tune_negative":  True,   # let the judge add/remove negative prompt terms
+    "watch_model":   "",      # ComfyUI text model that watches each video result as a video, movement included
+                              # ("" = an installed one that can, "off" = never; else its file name)
     "check_each":    True,    # also check each thing the request asks for on its own (with a second look at every "yes"): one overall score is too generous
     "inspect_quality": True,  # second look at every image, independent of the request: counts visible defects and caps the score
     "verify_defects":  False, # re-check each claimed defect with a second look (small judge models reject real defects too, so off by default)
@@ -1493,6 +1500,8 @@ def remember_server_cmd(target):
         if parent and "main.py" in parent[2] and parent[2].split("main.py", 1)[1] == me[2].split("main.py", 1)[1]:
             me = parent
         _ppid, exe, cmd = me
+        # a server Conjure itself started through its in-memory fixes: keep ComfyUI's own command (each start adds them)
+        cmd = re.sub(r'(?i)\s*("[^"]*%s"|\S*%s)(\s+--skip\s+\S+)*' % ((re.escape(os.path.basename(LORA_FIX)),) * 2), "", cmd)
         m = re.search(r'"([^"]*main\.py)"|(\S*main\.py)', cmd)
         main_py = (m.group(1) or m.group(2)) if m else ""
         cwd = ""
@@ -1549,6 +1558,7 @@ def start_headless(gate, base, target):
     os.makedirs(CFG["run_root"], exist_ok=True)
     log = open(log_path, "a", encoding="utf-8", errors="replace")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd, cwd = lora_fix_start(cmd, cwd)
     p = subprocess.Popen(cmd, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags, env=clean_env())
     gate.track(p)
     gate.server = (base, target)
@@ -1587,7 +1597,12 @@ def start_comfy(gate):
         # console can stay invisible and never start its server; the server is then watched and stopped by its port
         p = subprocess.Popen(["explorer.exe", target], cwd=cwd or None, env=clean_env())
     else:
-        p = subprocess.Popen(build_cmd(CFG["comfyui_launch"]), cwd=cwd or None, env=clean_env())
+        cmd, cwd = build_cmd(CFG["comfyui_launch"]), cwd or None
+        if isinstance(CFG["comfyui_launch"], list) or os.path.isfile(target):
+            cmd, cwd = lora_fix_start(CFG["comfyui_launch"] if isinstance(CFG["comfyui_launch"], list) else target, cwd)
+            if isinstance(cmd, str) and cmd == target:
+                cmd = build_cmd(CFG["comfyui_launch"])   # not changed: started as before
+        p = subprocess.Popen(cmd, cwd=cwd, env=clean_env())
     gate.track(p)
     gate.server = (base, target)
     if not wait_up(base + "/system_stats", 600, p, handoff_s=480):
@@ -4746,21 +4761,334 @@ def active_loras(wf, info):
     return {nid: v for nid, v in used_loras(live).items() if nid in wf}
 
 
+UNBYPASS = {v: k for k, v in BYPASS.items()}
+COMFY_CHECKS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comfy_checks.json")
+_STACK_OK = {}                     # ComfyUI code folder + file stamps -> True / False / None, checked once per run
+_FIX_OK = {}                       # the same stamps -> whether comfy_lora_fix.py makes that ComfyUI stack them
+STACKING_NOW = {"v": None}         # whether this run's ComfyUI stacked bypass LoRAs (saved with the run's results)
+LORA_FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comfy_lora_fix.py")
+LORA_FIX_STATUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comfy_lora_fix_status.json")
+
+
+def comfy_code_dir():
+    """The folder holding the ComfyUI code the server runs (where main.py and comfy/ are), or None."""
+    try:
+        with open(SERVER_CMD_FILE, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        m = re.search(r'"([^"]*main\.py)"|(\S*main\.py)', saved.get("cmd", ""))
+        if m:
+            main_py = m.group(1) or m.group(2)
+            main_py = main_py if os.path.isabs(main_py) else os.path.join(saved.get("cwd", ""), main_py)
+            if os.path.isfile(main_py):
+                return os.path.dirname(os.path.abspath(main_py))
+    except (OSError, ValueError):
+        pass
+    launch = CFG.get("comfyui_launch")
+    for x in (launch if isinstance(launch, list) else [str(launch or "").strip('"')]):
+        x = str(x)
+        if x.lower().endswith("main.py") and os.path.isfile(x):
+            return os.path.dirname(os.path.abspath(x))
+        if x.lower().endswith(".bat") and os.path.isfile(os.path.join(os.path.dirname(x), "ComfyUI", "main.py")):
+            return os.path.join(os.path.dirname(os.path.abspath(x)), "ComfyUI")       # ComfyUI Portable
+    return None
+
+
+# Run in the user's ComfyUI Python, on the CPU: two bypass LoRAs on one tiny layer. Prints STACKS when the stacked
+# result adds both LoRAs, DROPS when only the last one is left (the ComfyUI bug: each bypass loader replaced the
+# injections of the one before it).
+_STACK_PROBE = r'''
+import os, sys
+sys.path.insert(0, os.getcwd())
+from comfy.cli_args import args
+args.cpu = True
+import torch, torch.nn as nn
+import comfy.model_management, comfy.lora, comfy.model_patcher, comfy.sd
+cpu = torch.device("cpu")
+comfy.model_management.get_torch_device = lambda: cpu
+class D(nn.Module):
+    def __init__(self):
+        super().__init__(); self.proj = nn.Linear(16, 16, bias=False)
+class B(nn.Module):
+    def __init__(self):
+        super().__init__(); self.diffusion_model = D()
+model = B()
+base = comfy.model_patcher.ModelPatcher(model, load_device=cpu, offload_device=cpu)
+comfy.lora.model_lora_keys_unet = lambda m, key_map=None: dict(key_map or {}, lora_unet_proj="diffusion_model.proj.weight")
+def lora(seed):
+    g = torch.Generator().manual_seed(seed)
+    return {"lora_unet_proj.lora_down.weight": torch.randn(4, 16, generator=g) * .25,
+            "lora_unet_proj.lora_up.weight": torch.randn(16, 4, generator=g) * .25, "lora_unet_proj.alpha": torch.tensor(4.)}
+def out(p, x):
+    p.inject_model(); y = model.diffusion_model.proj(x).clone(); p.eject_model(); return y
+x = torch.randn(3, 16)
+with torch.no_grad():
+    plain = model.diffusion_model.proj(x).clone()
+    one = out(comfy.sd.load_bypass_lora_for_models(base, None, lora(1), 1.0, 0.0)[0], x)
+    two = out(comfy.sd.load_bypass_lora_for_models(base, None, lora(2), 1.0, 0.0)[0], x)
+    both = out(comfy.sd.load_bypass_lora_for_models(comfy.sd.load_bypass_lora_for_models(base, None, lora(1), 1.0, 0.0)[0],
+                                                    None, lora(2), 1.0, 0.0)[0], x)
+print("STACKS" if torch.allclose(both, one + two - plain, atol=1e-4) else "DROPS" if torch.allclose(both, two, atol=1e-4) else "OTHER")
+'''
+
+
+def bypass_lora_stacking_works():
+    """Whether the user's ComfyUI applies every one of several chained bypass LoRAs. Older ComfyUI keeps only the last
+    one and drops the others without a word. Tested once in ComfyUI's own Python and remembered until its code changes;
+    None when it cannot be told (then treated as not working)."""
+    code, py = comfy_code_dir(), comfy_python()
+    if not code or not py:
+        return None
+    files = [os.path.join(code, "comfy", f) for f in ("sd.py", "model_patcher.py", "lora.py")]
+    files += sorted(glob.glob(os.path.join(code, "comfy", "weight_adapter", "*.py")))
+    try:
+        stamp = hashlib.sha1("|".join("%s:%d:%d" % (f, os.path.getsize(f), int(os.path.getmtime(f)))
+                                      for f in files if os.path.isfile(f)).encode()).hexdigest()
+    except OSError:
+        return None
+    if stamp in _STACK_OK:
+        return _STACK_OK[stamp]
+    try:
+        with open(COMFY_CHECKS_FILE, encoding="utf-8") as fh:
+            known = json.load(fh)
+    except (OSError, ValueError):
+        known = {}
+    entry = (known.get("bypass_lora_stacking") or {}).get(code) or {}
+    if entry.get("stamp") == stamp and (entry.get("works") is not False or "fix_works" in entry):
+        _STACK_OK[stamp] = entry.get("works")
+        _FIX_OK[stamp] = entry.get("fix_works")
+        return _STACK_OK[stamp]
+    print("  checking whether this ComfyUI applies several bypass LoRAs together (once, until it is updated)...")
+    try:
+        r = subprocess.run([py, "-c", _STACK_PROBE], cwd=code, capture_output=True, text=True, errors="replace",
+                           timeout=300, env=clean_env())
+        said = (r.stdout.strip().splitlines() or [""])[-1]
+    except Exception as e:
+        said = "error: %s" % e
+    works = True if said == "STACKS" else False if said == "DROPS" else None
+    _STACK_OK[stamp] = works
+    fix = None
+    if works is False and os.path.isfile(LORA_FIX):
+        # the same test with Conjure's in-memory fix in place: whether starting ComfyUI through it helps this version
+        try:
+            r = subprocess.run([py, LORA_FIX, "--exec", _STACK_PROBE], cwd=code, capture_output=True, text=True,
+                               errors="replace", timeout=300, env=dict(clean_env(), CONJURE_LORA_FIX_STATUS=os.devnull))
+            fix = (r.stdout.strip().splitlines() or [""])[-1] == "STACKS"
+        except Exception:
+            fix = None
+    _FIX_OK[stamp] = fix
+    if works is not None:                             # a failed test is tried again next run
+        known.setdefault("bypass_lora_stacking", {})[code] = {"stamp": stamp, "works": works, "fix_works": fix}
+        try:
+            with open(COMFY_CHECKS_FILE, "w", encoding="utf-8") as fh:
+                json.dump(known, fh, indent=2)
+        except OSError:
+            pass
+    else:
+        print("  could not tell (%s) - treated as dropping all but the last" % said[-200:])
+    return works
+
+
+def lora_fix_works():
+    """Whether starting ComfyUI through comfy_lora_fix.py makes this ComfyUI apply every chained bypass LoRA (only
+    asked when it does not do so by itself)."""
+    if bypass_lora_stacking_works() is not False:
+        return False
+    return bool(next(iter(_FIX_OK.values()), None))
+
+
+def server_has_lora_fix():
+    """Whether the ComfyUI serving now was started through comfy_lora_fix.py and the fix was applied in it."""
+    try:
+        with open(LORA_FIX_STATUS, encoding="utf-8") as fh:
+            status = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    return any("load_bypass_lora_for_models" in (status.get(str(pid)) or {}).get("applied", [])
+               for pid in _listening_pids(_port_of(CFG["comfy_base_url"])))
+
+
+def bypass_stacking_now():
+    """Whether the ComfyUI serving now applies every one of several chained bypass LoRAs: its code does, or Conjure
+    started it with the in-memory fix."""
+    return bool(bypass_lora_stacking_works()) or server_has_lora_fix()
+
+
+_BAT_HARMLESS = re.compile(r"(?i)^\s*(@?echo\b.*|@?rem\b.*|::.*|#.*|pause\b.*|title\b.*|exit\b.*|)$")
+
+
+def with_lora_fix(cmd, cwd=None, skip=()):
+    """(command, cwd) that runs ComfyUI's main.py through comfy_lora_fix.py, from a command line, an argument list, or
+    a launcher script (.bat/.sh) whose only command runs main.py with Python; None when it is none of those."""
+    if os.path.basename(LORA_FIX).lower() in str(cmd).lower():
+        return cmd, cwd                                   # already started through it: never twice
+    if isinstance(cmd, list):
+        i = next((k for k, x in enumerate(cmd) if str(x).lower().endswith("main.py")), None)
+        if i is None or not any(re.search(r"(?i)python", os.path.basename(str(x))) for x in cmd[:i]):
+            return None
+        flags = [x for k in skip for x in ("--skip", k)]
+        return cmd[:i] + [LORA_FIX] + flags + cmd[i:], cwd
+    text = str(cmd or "").strip()
+    if re.search(r"(?i)\.(bat|cmd|sh)$", text.strip('"')) and os.path.isfile(text.strip('"')):
+        script = text.strip('"')
+        try:
+            with open(script, encoding="utf-8", errors="replace") as fh:
+                lines = [l.strip() for l in fh.read().splitlines()]
+        except OSError:
+            return None
+        runs = [l for l in lines if not _BAT_HARMLESS.match(l)]
+        if len(runs) != 1 or "main.py" not in runs[0].lower():
+            return None                                   # it does more than start main.py: started as it is
+        here = os.path.dirname(os.path.abspath(script))
+        line = runs[0]
+        m = re.match(r'\s*("([^"]+)"|(\S+))', line)
+        exe = m.group(2) or m.group(3)
+        if not os.path.isabs(exe) and os.path.isfile(os.path.join(here, exe)):
+            line = '"%s"%s' % (os.path.normpath(os.path.join(here, exe)), line[m.end():])
+        return with_lora_fix(line, here, skip)
+    m = re.search(r'"([^"]*main\.py)"|(\S*main\.py)', text)
+    if not m or not re.search(r"(?i)python", text[:m.start()]):
+        return None
+    return text[:m.start()] + '"%s" ' % LORA_FIX + "".join("--skip %s " % k for k in skip) + text[m.start():], cwd
+
+
+def lora_fix_start(cmd, cwd=None):
+    """The ComfyUI start command, run through comfy_lora_fix.py for its in-memory fixes: chained bypass LoRAs (when
+    this ComfyUI needs it and the fix works here) and GGUF model types ComfyUI-GGUF does not list yet. Each fix is
+    applied only where the loaded code still has the fault."""
+    try:
+        lora = bool(CFG["fix_bypass_loras"] and lora_fix_works())
+    except Exception:
+        lora = False
+    gguf = bool(CFG.get("fix_gguf_model_types", True))
+    if not (lora or gguf):
+        return cmd, cwd
+    try:
+        fixed = with_lora_fix(cmd, cwd, skip=[k for k, on in (("lora", lora), ("gguf", gguf)) if not on])
+    except Exception:
+        fixed = None
+    if not fixed:
+        return cmd, cwd
+    print("  starting ComfyUI with Conjure's in-memory fixes (%s; no ComfyUI file is changed)" % "; ".join(
+        x for x, on in (("chained bypass LoRAs: this ComfyUI keeps only the last one by itself", lora),
+                        ("GGUF models of types the ComfyUI-GGUF pack does not list yet", gguf)) if on))
+    return fixed
+
+
+def _lora_chains(wf):
+    """{model the LoRAs sit on: [LoRA nodes stacked on it]}, following each LoRA's model input down through the
+    LoRAs below it."""
+    chains = {}
+    for nid, n in wf.items():
+        if n.get("class_type") not in LORA_NODES:
+            continue
+        root, seen = nid, set()
+        while root in wf and wf[root].get("class_type") in LORA_NODES and root not in seen:
+            seen.add(root)
+            src = wf[root].get("inputs", {}).get("model")
+            if not (isinstance(src, list) and src):
+                break
+            root = str(src[0])
+        chains.setdefault(root, []).append(nid)
+    return chains
+
+
+def applied_loras(g, stacking_ok=False):
+    """{node: LoRA file} of the LoRAs a saved graph really applied: not one a switch leaves out or one at strength 0,
+    and - unless this ComfyUI was checked to stack them (stacking_ok) - of several bypass loaders chained on one model
+    only the outermost, since each replaced the ones before it (the ComfyUI bug bypass_lora_stacking_works tests for).
+    Regular loaders always all apply. Graphs saved before Conjure checked the stacking count as not stacking."""
+    info = {n.get("class_type"): {"output": [None],
+                                  "output_node": bool(re.search(r"(?i)save|preview", n.get("class_type", "")))}
+            for n in g.values() if isinstance(n, dict)}
+    try:
+        live = comfy_templates.resolve_switches(g, info)
+    except Exception:
+        live = g
+
+    def on(nid):
+        ins = live[nid].get("inputs", {})
+        v = ins.get("strength_model", ins.get("strength", 1))
+        return not (isinstance(v, (int, float)) and v == 0) and isinstance(ins.get("lora_name"), str)
+
+    out = {}
+    for root, chain in _lora_chains(live).items():
+        chain = [n for n in chain if n in g and on(n)]
+        bypass = [n for n in chain if live[n]["class_type"] in UNBYPASS]
+        keep = set(chain) if stacking_ok or len(bypass) < 2 else (
+            {n for n in chain if n not in bypass} | {max(bypass, key=lambda n: _lora_depth(live, n))})
+        out.update({n: live[n]["inputs"]["lora_name"] for n in chain if n in keep})
+    return out
+
+
+def strength_of(wf, nid):
+    """A LoRA node's model strength (1 when it has none that is a number)."""
+    ins = wf.get(nid, {}).get("inputs", {})
+    v = ins.get("strength_model", ins.get("strength", 1))
+    return v if isinstance(v, (int, float)) else 1
+
+
+def _lora_depth(wf, nid):
+    """How many LoRA loaders sit below this one on its model (the outermost has the most)."""
+    d, seen = 0, set()
+    while True:
+        src = wf.get(nid, {}).get("inputs", {}).get("model")
+        nid = str(src[0]) if isinstance(src, list) and src else None
+        if nid is None or nid in seen or wf.get(nid, {}).get("class_type") not in LORA_NODES:
+            return d
+        seen.add(nid); d += 1
+
+
+def one_bypass_lora_only(wf, info):
+    """Whether this ComfyUI can run only one LoRA on this workflow's base model: the model is stored below 16 bits (so
+    LoRAs need the bypass loader) and the ComfyUI serving now keeps only the last of several bypass LoRAs."""
+    bases = [b for b in comfy_agent.main_models(wf) if b]
+    if not any(comfy_profile.is_quantised(comfy_profile.find_file(b, FILE_DIRS["models"])) for b in bases):
+        return False
+    STACKING_NOW["v"] = bool(bypass_stacking_now())
+    return not STACKING_NOW["v"]
+
+
 def bypass_loras(wf, info):
     """On a base model stored below 16 bits, load each LoRA with ComfyUI's bypass loader (it adds the LoRA while the
-    model runs, instead of merging it into the weights and rounding them back to the low precision). Returns the
-    LoRA files switched over."""
-    out = []
-    for nid, n in wf.items():
-        to = BYPASS.get(n.get("class_type"))
-        if not to or to not in (info or {}):
-            continue
-        bases = [b for b in comfy_agent.main_models(wf) if b]
-        if not any(comfy_profile.is_quantised(comfy_profile.find_file(b, FILE_DIRS["models"])) for b in bases):
-            return out
-        n["class_type"] = to
-        out.append(n["inputs"].get("lora_name"))
-    return out
+    model runs, instead of merging it into the weights and rounding them back to the low precision, which gives poor
+    results there). Where several LoRAs run on such a model and the ComfyUI serving now keeps only the last of several
+    bypass LoRAs (a ComfyUI bug, which Conjure fixes in memory when it starts ComfyUI itself), only the outermost runs
+    and the others are set to strength 0, so what the records say ran is what ran. On other models a template's bypass
+    LoRAs that would be cut down are loaded the regular way. Returns (switched to bypass, switched to regular,
+    left out)."""
+    to_bypass, to_regular, left_out = [], [], []
+    bases = [b for b in comfy_agent.main_models(wf) if b]
+    quantised = any(comfy_profile.is_quantised(comfy_profile.find_file(b, FILE_DIRS["models"])) for b in bases)
+    stacks_ok = None
+    running = active_loras(wf, info) if info else used_loras(wf)
+
+    for chain in _lora_chains(wf).values():
+        on = [n for n in chain if n in running and strength_of(wf, n) != 0]
+        if len(on) > 1 and stacks_ok is None and (quantised or any(wf[n]["class_type"] in UNBYPASS for n in chain)):
+            stacks_ok = bool(bypass_stacking_now())
+            STACKING_NOW["v"] = stacks_ok
+        stacked_ok = len(on) < 2 or bool(stacks_ok)
+        if quantised:
+            for nid in chain:
+                n = wf[nid]
+                if BYPASS.get(n["class_type"]) in (info or {}):
+                    n["class_type"] = BYPASS[n["class_type"]]
+                    to_bypass.append(n["inputs"].get("lora_name"))
+            if not stacked_ok:
+                keep = max(on, key=lambda n: _lora_depth(wf, n))
+                for nid in on:
+                    if nid != keep:
+                        for f in ("strength_model", "strength_clip", "strength"):
+                            if isinstance(wf[nid]["inputs"].get(f), (int, float)):
+                                wf[nid]["inputs"][f] = 0
+                        left_out.append(wf[nid]["inputs"].get("lora_name"))
+        elif not stacked_ok:
+            for nid in chain:
+                n = wf[nid]
+                if UNBYPASS.get(n["class_type"]) in (info or {}):
+                    n["class_type"] = UNBYPASS[n["class_type"]]
+                    to_regular.append(n["inputs"].get("lora_name"))
+    return to_bypass, to_regular, left_out
 
 _MODEL_FILE = re.compile(r"\.(safetensors|sft|gguf|ckpt|pt|pth|bin)$", re.I)
 
@@ -4802,6 +5130,40 @@ def installed_loras(info):
 FILE_DIRS = {"models": [], "loras": [], "history": [], "templates": [], "folders": {}}
 
 
+BYPASS_FIX_DAY = "2026-12-15"     # Conjure stopped stacking bypass LoRAs on a ComfyUI that drops all but the last
+
+
+def forget_bypass_lora_tests():
+    """Once: LoRA tests made on a base model stored below 16 bits before BYPASS_FIX_DAY ran with bypass loaders, which
+    a ComfyUI bug made drop all but the last LoRA - a LoRA taken out for a test may never have run. Those verdicts are
+    dropped (the LoRAs are tested again when they come up); tests on other models used regular loaders and stay."""
+    def unreliable(model, lora, entry):
+        if str(entry.get("when") or "") >= BYPASS_FIX_DAY:
+            return False
+        path = comfy_profile.find_file(model, FILE_DIRS["models"])
+        return bool(path) and comfy_profile.is_quantised(path)
+    if not FILE_DIRS["models"]:
+        return                                   # the model folders are not known yet: no model can be checked
+    n = comfy_recipes.forget_lora_tests("lora_tests_before_bypass_fix", unreliable)
+    if n:
+        print("  forgot %d LoRA test result(s) made before the bypass LoRA fix (a ComfyUI bug made them unreliable); "
+              "those LoRAs are tested again when they come up" % n)
+
+    def dropped_loras(rec):
+        # a recipe judged before the fix whose graph, on such a model, chains bypass LoRAs that the bug cut down:
+        # its passes and misses were made with fewer LoRAs than it now runs
+        g = rec.get("graph") or {}
+        if not isinstance(g, dict) or str(rec.get("made") or "") >= BYPASS_FIX_DAY:
+            return False
+        path = comfy_profile.find_file(str(rec.get("model") or ""), FILE_DIRS["models"])
+        return (bool(path) and comfy_profile.is_quantised(path)
+                and set(applied_loras(g, False)) != set(applied_loras(g, True)))
+    reset = comfy_recipes.forget_outcomes("recipe_results_before_bypass_fix", dropped_loras)
+    if reset:
+        print("  forgot how %d recipe(s) did before the bypass LoRA fix (only their last LoRA had run): %s - judged "
+              "afresh from now on" % (len(reset), "; ".join(reset)))
+
+
 def find_dirs(base):
     """Folders ComfyUI reads models, LoRAs and outputs from (asked from the running ComfyUI, then the settings)."""
     got = {}
@@ -4832,6 +5194,10 @@ def find_dirs(base):
                 roots.append(up)
     tpl = [d for d in CFG["template_dirs"] if os.path.isdir(d)] + comfy_templates.template_dirs(roots)
     FILE_DIRS.update(models=uniq(models), loras=uniq(loras), history=uniq(hist), templates=uniq(tpl))
+    try:
+        forget_bypass_lora_tests()
+    except Exception as e:
+        print("  could not check the old LoRA test results: %s" % e)
 
 
 def complaints_of(result):
@@ -5089,11 +5455,38 @@ def apply_lora_changes(wf, changes, catalog, goal="", pinned=()):
                 if not present: raise ValueError("not in the workflow")
                 if name in pinned: raise ValueError("the user downloaded it for this run")
                 for nid in present: remove_lora(wf, nid)
+            elif action == "add" and present:
+                # "add" for a LoRA the workflow already has: the planner wants it at this strength (a LoRA is never
+                # useful twice, so it is not added again)
+                if not any(nid in live for nid in present):
+                    raise ValueError("in the workflow but switched off there (a switch leaves its node out), so its "
+                                     "strength changes nothing")
+                strength = float(c.get("strength", 1.0))
+                if not -2.0 <= strength <= 2.0: raise ValueError("strength outside -2..2")
+                ins = wf[present[0]]["inputs"]
+                old = ins.get("strength_model", ins.get("strength"))
+                if isinstance(old, (int, float)) and abs(float(old) - strength) < 0.01:
+                    raise ValueError("already in the workflow at that strength")
+                others = [n for n in active_loras(wf, info) if n not in present and strength_of(wf, n)] if info else []
+                if strength and not strength_of(wf, present[0]) and others and one_bypass_lora_only(wf, info):
+                    raise ValueError("the ComfyUI running now can apply only one LoRA on this model (a ComfyUI bug "
+                                     "with bypass LoRAs): remove the other one first to use this one instead")
+                for nid in present:
+                    for f in ("strength_model", "strength_clip", "strength"):
+                        if isinstance(wf[nid]["inputs"].get(f), (int, float)):
+                            wf[nid]["inputs"][f] = strength
+                applied.append("LoRA %s strength %s -> %s (%s)" % (name, old, strength, c.get("reason", "")))
+                continue
             elif action == "add":
                 if name not in catalog: raise ValueError("not one of the offered LoRAs")
                 why_not = lora_relevant(name, catalog.get(name), goal) if goal else ""
                 if why_not: raise ValueError(why_not)
-                if len(used_loras(wf)) >= CFG["max_loras"]: raise ValueError("max_loras reached")
+                # a LoRA a switch leaves out (a speed LoRA behind "enable" off) does not run, so it does not count
+                running = set(active_loras(wf, info)) if info else set(used_loras(wf))
+                if len(running) >= CFG["max_loras"]: raise ValueError("max_loras reached")
+                if any(strength_of(wf, n) for n in running) and one_bypass_lora_only(wf, info):
+                    raise ValueError("the ComfyUI running now can apply only one LoRA on this model (a ComfyUI bug "
+                                     "with bypass LoRAs): remove the other one first to try this one instead")
                 if present: raise ValueError("already in the workflow (a LoRA is never useful twice)")
                 base = next((v for k, v in wf.get(target, wf[next(iter(model_targets(wf)))])["inputs"].items() if k.endswith("_name")), None) if model_targets(wf) else None
                 if base:
@@ -5276,6 +5669,92 @@ def describe_settings(wf, info):
             d["works_with_this_model"] = sorted(rec[field], key=str)
         lines[key] = d
     return lines
+
+LORA_TRACK = {}       # base model file -> what earlier runs made with each LoRA on it (read once per run)
+THIS_RUN = {"dir": ""}
+
+
+def lora_track(model_file):
+    """{LoRA file: {"you": [your scores], "judge": [judge scores], "with": {other LoRA: times}, "requests": {request:
+    {"you": [...], "judge": [...]}}}} for the results earlier runs made with each LoRA on this base model (this run's
+    own results are in its history already)."""
+    key = os.path.basename(str(model_file).replace("\\", "/")).lower()
+    if key in LORA_TRACK:
+        return LORA_TRACK[key]
+    yours, notes = {}, {}
+    try:
+        for e in comfy_feedback.load():
+            if e.get("your_score") is not None and e.get("file"):
+                yours[os.path.abspath(e["file"]).lower()] = float(e["your_score"])
+                if str(e.get("why") or "").strip():
+                    notes[os.path.abspath(e["file"]).lower()] = str(e["why"]).strip()
+    except Exception:
+        pass
+    out, graphs = {}, {}
+    root = CFG["run_root"]
+    for d in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        folder = os.path.join(root, d)
+        if os.path.abspath(folder).lower() == os.path.abspath(THIS_RUN["dir"] or "-").lower():
+            continue
+        try:
+            with open(os.path.join(folder, "results.json"), encoding="utf-8") as f:
+                res = json.load(f)
+        except Exception:
+            continue
+        request = str(res.get("prompt") or "")[:120]
+        for c in res.get("candidates") or []:
+            gname = c.get("graph")
+            if not gname or c.get("score") is None:
+                continue
+            gpath = os.path.join(folder, gname)
+            if gpath not in graphs:
+                try:
+                    with open(gpath, encoding="utf-8") as f:
+                        graphs[gpath] = json.load(f)
+                except Exception:
+                    graphs[gpath] = None
+            g = graphs[gpath]
+            if not g or key not in [os.path.basename(str(m).replace("\\", "/")).lower() for m in comfy_agent.main_models(g)]:
+                continue
+            # only what really ran: older runs credited LoRAs a switch left out, and every bypass LoRA of a chain that
+            # ComfyUI dropped (see applied_loras); runs since the check say whether stacking worked
+            loras = sorted({v for v in applied_loras(g, res.get("bypass_lora_stacking") is True).values() if v})
+            mine = yours.get(os.path.abspath(str(c.get("file") or "")).lower())
+            note = notes.get(os.path.abspath(str(c.get("file") or "")).lower())
+            for n in loras:
+                t = out.setdefault(n, {"you": [], "judge": [], "with": {}, "requests": {}, "notes": []})
+                if note and note not in t["notes"]:
+                    t["notes"].append(note)     # oldest first: the last ones are the most recent
+                rq = t["requests"].setdefault(request, {"you": [], "judge": []})
+                t["judge"].append(float(c["score"])); rq["judge"].append(float(c["score"]))
+                if mine is not None:
+                    t["you"].append(mine); rq["you"].append(mine)
+                for o in loras:
+                    if o != n:
+                        t["with"][o] = t["with"].get(o, 0) + 1
+    LORA_TRACK[key] = out
+    return out
+
+
+def _avg(xs):
+    return "%.1f over %d result(s)" % (sum(xs) / len(xs), len(xs)) if xs else "none"
+
+
+def lora_record(name, model_file):
+    """One line for the planner: how results made with this LoRA on this base model scored in earlier runs."""
+    t = lora_track(model_file).get(name)
+    if not t:
+        return ""
+    reqs = sorted(t["requests"].items(), key=lambda kv: -(len(kv[1]["you"]) * 10 + len(kv[1]["judge"])))[:3]
+    said = t.get("notes") or []
+    return ("your scores: %s; the judge's scores: %s; it ran together with: %s; by request: %s%s" % (
+        _avg(t["you"]), _avg(t["judge"]),
+        ", ".join("%s (%d)" % (o, k) for o, k in sorted(t["with"].items(), key=lambda kv: -kv[1])[:4]) or "no other LoRA",
+        " | ".join("%r: yours %s, judge %s" % (r[:70], _avg(v["you"]), _avg(v["judge"])) for r, v in reqs),
+        # what the user said about those results: a flaw that comes back with every result made with this LoRA
+        # (stretched skin, a deformed body part) is a reason to replace it, whatever its average score
+        "; what you said about those results (most recent last): " + " / ".join(x[:160] for x in said[-6:]) if said else ""))
+
 
 def fitting_loras(wf, catalog):
     """The catalog minus LoRAs that were made for a different base model than the workflow's (checked from tensor shapes)."""
@@ -6119,7 +6598,11 @@ def main():
             json.dump({"prompt": goal, "start_image": CFG.get("start_image"), "media": media,
                        "edit": bool(editing()) if CFG.get("start_image") else False,
                        "best": best, "candidates": results, "history": history[-40:],
-                       "argv": [x for x in sys.argv[1:]]}, f, indent=2, ensure_ascii=False, default=str)
+                       "argv": [x for x in sys.argv[1:]],
+                       # whether this ComfyUI was checked to apply every one of several chained bypass LoRAs (only
+                       # known when a run had such a chain); the LoRA records read it
+                       "bypass_lora_stacking": STACKING_NOW["v"] if STACKING_NOW["v"] is not None else next(iter(_STACK_OK.values()), None)},
+                      f, indent=2, ensure_ascii=False, default=str)
         if best_wf:
             with open(os.path.join(run_dir, "best_workflow_api.json"), "w", encoding="utf-8") as f:
                 json.dump(best_wf, f, indent=2, ensure_ascii=False)
@@ -6268,10 +6751,19 @@ def main():
                 if CFG["tune_loras"]:
                     catalog = lora_catalog(base, info)
                     print("  %d LoRA(s) offered to the judge" % len(catalog))
-            switched = bypass_loras(wf, info)
+            switched, unswitched, left_out = bypass_loras(wf, info)
             if switched:
                 print("  the base model is stored below 16 bits: loading %s with the bypass LoRA loader (added while the "
                       "model runs, not rounded into its weights)" % ", ".join(comfy_models.base(x) for x in switched if x))
+            if unswitched:
+                print("  this ComfyUI keeps only the last of several bypass LoRAs on one model (a ComfyUI bug; checked "
+                      "again whenever ComfyUI is updated): loading %s with the regular LoRA loader, so all of them apply"
+                      % ", ".join(comfy_models.base(x) for x in unswitched if x))
+            if left_out:
+                print("  WARNING: the ComfyUI running now keeps only the last of several bypass LoRAs on one model (a "
+                      "ComfyUI bug), and this model needs that loader: %s set to strength 0 so only one LoRA runs. "
+                      "Close ComfyUI and let Conjure start it to use several (Conjure then fixes this in memory)"
+                      % ", ".join(comfy_models.base(x) for x in left_out if x))
             batch = []
             # a kept seed means one output: repeating it with the same setup would only duplicate it
             if gen_times.get("wf") is not wf:            # how long this workflow takes: a clip far slower than that is stuck
