@@ -8794,12 +8794,13 @@ def main():
                 print_models(wf, "MODELS IN USE" if last_models is None else "MODELS IN USE (changed)")
                 last_models = shown
             batch = []
-            # a kept seed means one output: repeating it with the same setup would only duplicate it
+            # a kept seed is the first output: it shows the change on the same composition, and the rest of the batch
+            # gets new seeds, so a composition that cannot reach the request is not the only thing tried
             if gen_times.get("wf") is not wf:            # how long this workflow takes: a clip far slower than that is stuck
                 gen_times.clear(); gen_times.update(wf=wf, times=[])
-            n_make = CFG["batch_size"] if kept_seed is None else 1
+            n_make = CFG["batch_size"]
             for i in range(n_make):
-                seed = random.randint(0, 2**31 - 1) if kept_seed is None else kept_seed
+                seed = kept_seed if kept_seed is not None and i == 0 else random.randint(0, 2**31 - 1)
                 if trial and i == 0 and kept_seed is None:
                     seed = trial["seed"]                 # the same seed and prompt as the best result before the change
                 progress("making %d of %d" % (i + 1, n_make))
