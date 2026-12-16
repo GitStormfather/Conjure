@@ -8851,7 +8851,9 @@ def main():
         with open(os.path.join(run_dir, "results.json"), "w", encoding="utf-8") as f:
             json.dump({"prompt": goal, "start_image": CFG.get("start_image"), "media": media,
                        "edit": bool(editing()) if CFG.get("start_image") else False,
-                       "best": best, "candidates": results, "history": history[-40:],
+                       # results not judged yet are left out (saved after each one is judged, so the window can
+                       # show its verdict at once; a resumed run carries on only from judged ones)
+                       "best": best, "candidates": [c for c in results if "score" in c], "history": history[-40:],
                        "argv": [x for x in sys.argv[1:]],
                        # whether this ComfyUI was checked to apply every one of several chained bypass LoRAs (only
                        # known when a run had such a chain); the LoRA records read it
@@ -9240,6 +9242,7 @@ def main():
             for k, c in enumerate(batch):
                 progress("judging %d of %d" % (k + 1, len(batch)))
                 c.update(judge_image(c["file"], goal, c["prompt"], c["negative"]))
+                save_state()                    # the window shows this verdict (and its parts to mark) now
                 if c["score"] is not None:
                     print("  judge cand %d: score=%.1f missing=%s wrong=%s" % (c["cand"], c["score"], c["missing"], c["wrong"]))
                     if "quality_score" in c:
