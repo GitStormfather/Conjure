@@ -281,7 +281,7 @@ def subject_facts(goal):
             try:
                 found += [x for x in web_search(re.sub(r"\s+", " ", q).strip())[:6] if x[0] not in {f[0] for f in found}]
             except Exception as e:
-                _slog("  search failed: %s" % str(e)[:160])
+                _slog("  search failed: %s" % str(e))
         pages = []
         for u, t, _sn in found[:8]:          # many wikis refuse automated reading: the ones that allow it
             txt = page_text(u, focus=r"\b(Appearance|Physical (description|appearance)|Description)\b", n=1800)
@@ -706,7 +706,7 @@ def sees_video(base, model):
         out = (poll_history(base, pid, limit=900).get("outputs") or {}).get("5") or {}
         text = str((out.get("text") or [""])[0]).lower()
     except Exception as e:
-        print("    could not try whether %s watches whole videos (%s)" % (model, str(e)[:200]))
+        print("    could not try whether %s watches whole videos (%s)" % (model, str(e)))
         return False                                      # not kept: tried again next run
     finally:
         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
@@ -737,7 +737,7 @@ def watch_video(base, path):
                 out = (poll_history(base, pid, limit=900).get("outputs") or {}).get("5") or {}
                 text = (out.get("text") or [""])[0]
             except Exception as e:
-                print("    %s could not watch the video (%s) - not used again this run" % (model, str(e)[:200]))
+                print("    %s could not watch the video (%s) - not used again this run" % (model, str(e)))
                 WATCH["models"].remove(model)
                 break
             if REFUSAL.search(str(text)[:300]):
@@ -769,7 +769,7 @@ def watch_findings(v, report):
     if bad and not re.match(r"(?i)\s*(no|none|nothing)\b", bad):
         # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there
         print("    seen watching the video (counted as a minor flaw): %s%s" % (
-            bad[:200], " - score %.1f -> 8.0" % float(v["score"]) if float(v["score"]) > 8.0 else ""))
+            bad, " - score %.1f -> 8.0" % float(v["score"]) if float(v["score"]) > 8.0 else ""))
         v.setdefault("defects", []).append({"severity": "minor", "where": "", "what": "seen watching the video: " + bad[:300]})
         v["score"] = min(float(v["score"]), 8.0)
 
@@ -2354,7 +2354,7 @@ def start_lms(model=None, context=None):
 def stop_lms(baseline, slack=None):
     LMS_LOADED.clear()                  # unloaded on purpose: nothing to reload
     ok, out = run_lms(["unload", "--all"])
-    if not ok: print("  WARNING: lms unload failed: %s" % out.strip()[:300])
+    if not ok: print("  WARNING: lms unload failed: %s" % out.strip())
     run_lms(["server", "stop"])
     vram_gate(baseline, "after judge unload", slack)
 
@@ -2850,11 +2850,11 @@ def drop_unseen(media, defects, path=None):
                 # one still frame of a video hides what goes wrong in motion (skin that stretches and twists, parts
                 # that merge as they move): the claim still counts, a major one as moderate
                 print("    a close-up of %s looks fine in one frame - still counted (it may show only in motion): %s"
-                      % (d["where"][:40], d["what"][:100]))
+                      % (d["where"], d["what"]))
                 if d["severity"] == "major":
                     d = dict(d, severity="moderate", unconfirmed=True)
             elif fine:
-                print("    a close-up of %s looks fine - not counted: %s" % (d["where"][:40], d["what"][:100]))
+                print("    a close-up of %s looks fine - not counted: %s" % (d["where"], d["what"]))
                 continue
         kept.append(d)
     return kept
@@ -2923,7 +2923,7 @@ def inspect_quality(media, goal, path=None):
             except Exception:
                 asked = []
             for what, words in asked:
-                print("    not a flaw - the request asks for it (%s): %s" % (words[:80], what[:120]))
+                print("    not a flaw - the request asks for it (%s): %s" % (words, what))
             defects = drop_unseen(media, defects, path)
             # a claim only counts if a second look at that spot confirms it; the rest stays listed as minor
             if CFG["verify_defects"]:
@@ -3110,7 +3110,7 @@ def overruled_by_checks(v, confirmed):
     if not drop:
         return
     for i in sorted(drop):
-        print("    the per-part check found this present - not counted: %s" % str(complaints[i][1])[:120])
+        print("    the per-part check found this present - not counted: %s" % str(complaints[i][1]))
     v["missing"] = [x for i, (k, x) in enumerate(complaints) if k == "missing" and i not in drop]
     v["wrong"] = [x for i, (k, x) in enumerate(complaints) if k == "wrong" and i not in drop]
     if not v["missing"] and not v["wrong"] and v["score"] <= 7:
@@ -3215,7 +3215,7 @@ def check_request(media, goal, v, audio=None, watched=""):
             except Exception:
                 again = False
             print("    the whole-picture verdict found nothing missing for \"%s\", the per-part check said %s - "
-                  "looked again: %s" % (c["item"][:100], c["answer"], "it is there" if again else c["answer"]))
+                  "looked again: %s" % (c["item"], c["answer"], "it is there" if again else c["answer"]))
             if again:
                 c["answer"], c["looked_again"] = "yes", True
     # The model that watches the whole video does not decide whether a requested part is there: it sees a small copy
@@ -3226,7 +3226,7 @@ def check_request(media, goal, v, audio=None, watched=""):
     for c in final:
         if c["answer"] != "yes" and not c["seen"].startswith("(heard)") and declines(media):
             print("    the vision model declines to look at this result, so its \"%s\" for \"%s\" is no answer - "
-                  "not judged (not counted as missing)" % (c["answer"], c["item"][:100]))
+                  "not judged (not counted as missing)" % (c["answer"], c["item"]))
             c["answer"], c["declined"] = "unjudged", True
             if not DECLINED["note"]:
                 DECLINED["note"] = True
@@ -3244,7 +3244,7 @@ def check_request(media, goal, v, audio=None, watched=""):
     cap = 7.0 if any(c["answer"] == "no" for c in misses) else 8.5
     if v["score"] > cap:
         print("    not every part of the request is there (%s) - score %.1f -> %.1f" % (
-            "; ".join("%s: %s" % (c["item"], c["answer"]) for c in misses)[:300], v["score"], cap))
+            "; ".join("%s: %s" % (c["item"], c["answer"]) for c in misses), v["score"], cap))
         v["score"] = cap
 
 
@@ -3294,7 +3294,7 @@ def judge_image(path, goal, used, negative=""):
             # the picture can still be judged; the sound is skipped for the rest of the run
             _AUDIO["broken"] = True
             print("  WARNING: audio analysis is unavailable (%s) - judging the picture only. "
-                  "For sound judging: pip install faster-whisper transformers torch, then run --setup-audio" % str(e)[:160])
+                  "For sound judging: pip install faster-whisper transformers torch, then run --setup-audio" % str(e))
     last_err = None
     # with reasoning: one thinking attempt, then fall back to forced JSON
     for think in ((True, False) if CFG["judge_reasoning"] else (False, False)):
@@ -3302,7 +3302,7 @@ def judge_image(path, goal, used, negative=""):
             v = parse_verdict(judge_once(media, goal, used, negative, think, audio, watched), bool(audio))
             if v is not None:
                 for item, why in (drop_camera_complaints(v, goal, motion) if media[1] else []):
-                    print("    dropped (%s): %s" % (why, item[:160]))
+                    print("    dropped (%s): %s" % (why, item))
                 request_misses = [w for w in list(v.get("missing") or []) + list(v.get("wrong") or [])
                                   if not str(w).startswith("defect (")]
                 if request_misses:
@@ -3745,7 +3745,7 @@ def research_guide(models, family="", known=()):
         return None
     guide = comfy_profile.cut_guide(drop_settings_lines(str(answer["guide"]).strip()))
     if len(re.findall(r"\w+", guide)) < 25:
-        print("  the guide written was empty (%r)" % guide[:60])
+        print("  the guide written was empty (%r)" % guide)
         return None                                    # an empty answer ("...") is not a guide
     return {"guide": guide, "documented": answer.get("documents_prompting") is not False,
             "sources": [u for u in answer.get("sources", []) if u in found or u == "comfyui notes"]}
@@ -4010,7 +4010,7 @@ def model_page_hint(base_file, info=None):
         "HOW TO USE THE MODEL FILE %s, from its Civitai page (%s, written by its maker): %s\nFollow this where it says "
         "it (it can differ from a template for the original model, which a fine-tune or merge no longer matches)."
         % (k, ci.get("name") or "?", usage))
-    print("  the maker's notes on using %s (from its Civitai page): %s" % (k, usage[:300]))
+    print("  the maker's notes on using %s (from its Civitai page): %s" % (k, usage))
     return MODEL_PAGES[base_file]
 
 
@@ -4354,7 +4354,7 @@ def next_prompts(plan, stage_best, goal, nn, check=True, loras=None):
     nxt = str(plan.get("prompt") or "").strip()
     why_not = off_topic(nxt, goal, stage_best["prompt"]) if len(nxt) > 5 else ""
     if why_not:
-        print("  ignoring the planned prompt (%s): %s" % (why_not, nxt[:160]))
+        print("  ignoring the planned prompt (%s): %s" % (why_not, nxt))
         nxt = ""
     prompt = keep_protected(nxt, stage_best["prompt"]) if len(nxt) > 5 else stage_best["prompt"]
     negative = edit_negative(stage_best["negative"], _terms(plan.get("negative_add")),
@@ -4463,7 +4463,7 @@ def triggers_in_main_field(prompt):
     if moved:
         text = re.sub(r"[ \t]+(?=\n|$)", "", text)
         print("  moved the trigger words of the LoRAs in use into the %s field (they were in another): %s"
-              % (main, "; ".join(moved)[:200]))
+              % (main, "; ".join(moved)))
     return text
 
 
@@ -4707,7 +4707,7 @@ def author_opening(prompt):
     if not theirs or not mine or _flat(mine) == _flat(theirs):
         return prompt
     print("  opening line set to the one the workflow author's prompt uses (the documentation lists several): %s"
-          % theirs[:160])
+          % theirs)
     return theirs + rest
 
 
@@ -4938,7 +4938,7 @@ def add_spoken_lines(prompt, goal, marker, doc, case="", _again=""):
     spoken = [w for w, f in zip(quotes, flags) if f is not False]
     left = [w for w in quotes if w not in spoken]
     if left:
-        print("  quoted in the request but not taken as spoken words: %s" % "; ".join('"%s"' % w[:60] for w in left))
+        print("  quoted in the request but not taken as spoken words: %s" % "; ".join('"%s"' % w for w in left))
     given = [w for w in spoken if w not in have]          # the user's lines the prompt does not speak yet
     already = spoken_words(prompt, marker, goal=goal)
     if (spoken and not given) or (not given and already and all(already)):
@@ -4961,7 +4961,7 @@ def add_spoken_lines(prompt, goal, marker, doc, case="", _again=""):
                     "\n\nYour last answer gave these lines: %s. They only name the kind of speech the request asks "
                     "for, in the request's own words; nobody would say them. Write the words the person actually "
                     "says, in that manner." % "; ".join(lines)[:300]))
-            SPOKEN_FAIL["why"] = "the lines written only repeated the request's words: %s" % "; ".join(lines)[:120]
+            SPOKEN_FAIL["why"] = "the lines written only repeated the request's words: %s" % "; ".join(lines)
             return None
     out, close = [], (closing_marker(marker) or (fmt.split("WORDS", 1)[1].strip() if fmt else ""))
     for line in lines:
@@ -5184,9 +5184,9 @@ def add_triggers(prompt, names):
             # first paragraph) rather than left out: a LoRA does little without its trigger
             new = with_sentences(prompt, missing)
             if not new:
-                print("  could not work the trigger words of the LoRAs in use into the prompt (%s)" % "; ".join(missing)[:200])
+                print("  could not work the trigger words of the LoRAs in use into the prompt (%s)" % "; ".join(missing))
                 return prompt
-    print("  added the trigger words of the LoRAs in use: %s" % "; ".join(missing)[:200])
+    print("  added the trigger words of the LoRAs in use: %s" % "; ".join(missing))
     return new
 
 
@@ -5466,7 +5466,7 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3, notes=()):
                         continue
                     note = ("A newer version of %s, which you have: %s." if rel == "update" else
                             "A variant of %s, which you have: %s.") % (have["file"], diff or "see its notes")
-                    print("  offering another version of %s (%s): %s" % (have["file"], rel, diff[:160]))
+                    print("  offering another version of %s (%s): %s" % (have["file"], rel, diff))
                     r = dict(r, about=note + " " + str(r.get("about") or ""),
                              description=note + "\n\n" + str(r.get("description") or ""))
                 ok, why = comfy_civitai.downloadable(r.get("version_id"))
@@ -5648,7 +5648,7 @@ def node_suggestions(goal, complaints, base, most=1):
             if is_online_pack(c):
                 print("  left out %s: its nodes run on an online service, not on this computer" % c["name"])
                 continue
-            out.append(dict(c, why=str(pick.get("why") or "")[:300]))
+            out.append(dict(c, why=str(pick.get("why") or "")))
     return out
 
 
@@ -6217,7 +6217,7 @@ def research_cached(models):
         # documentation): the old guide stays, marked current so the next run does not research it again (a guide
         # edited by hand or deleted from syntax_guides.json is still looked up again)
         print("  the new guide leaves out syntax the old one documented (%s) - keeping the old guide"
-              % ", ".join(lost[:6]))
+              % ", ".join(lost))
         kept = dict(cache[key], version=GUIDE_VERSION)
         cache = _guide_cache()
         cache[key] = kept
@@ -7648,7 +7648,7 @@ def similar_prompts(goal, wf, missing=()):
                 out.append({"prompt": pool[i][0][:600], "from": pool[i][1]})
     SIMILAR[key] = out
     print("  looked for prompts that worked for similar pictures: %d found%s" % (
-        len(out), (" (" + "; ".join(dict.fromkeys(o["from"][:60] for o in out)) + ")") if out else ""))
+        len(out), (" (" + "; ".join(dict.fromkeys(o["from"] for o in out)) + ")") if out else ""))
     return out
 
 
@@ -8039,7 +8039,7 @@ def main():
         for line in SUBJECT_LOG:          # the lookup ran before this log file was opened
             print(line)
         if SYNTAX.get("subject"):
-            print("  " + " ".join(SYNTAX["subject"].split())[:900])
+            print("  " + " ".join(SYNTAX["subject"].split()))
         with open(os.path.join(CFG["run_root"], "latest_log.txt"), "w", encoding="utf-8") as f:
             f.write(log_path + "\n")
         print("Run started %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -8684,7 +8684,7 @@ def main():
                         fix = more_precision(wf, info) if attempt < 1 and broken and half_precision(base, wf) else ""
                         if fix:
                             print("  cand %d failed in a way invalid numbers cause (%s): %s, same seed again"
-                                  % (i, str(e)[:160], fix))
+                                  % (i, str(e), fix))
                             continue
                         if broken and attempt:
                             print("  cand %d failed the same way at a wider number format, so precision is not the "
@@ -8771,7 +8771,7 @@ def main():
                         if nid_ in wf: wf[nid_]["inputs"][field_] = old_
                     undone = [p_[2] for p_ in plain]
                     print("  the workflow ran last round and fails after the planner's changes - undoing its setting "
-                          "changes (%s), keeping its model and LoRA changes" % "; ".join(undone)[:300])
+                          "changes (%s), keeping its model and LoRA changes" % "; ".join(undone))
                     history.append({"round": rnd, "note": "these setting changes made the workflow fail to run, so they "
                                     "were undone - do not make them again: %s. ComfyUI said: %s" % (
                                         "; ".join(undone)[:400], last_error[:300])})
@@ -8781,7 +8781,7 @@ def main():
                             "changes_made": rest}
                     continue
                 print("  the workflow ran last round and fails after the planner's changes (%s) - undoing them"
-                      % "; ".join(what)[:300])
+                      % "; ".join(what))
                 history.append({"round": rnd, "note": "these changes made the workflow fail to run, so they were undone "
                                 "- do not make them again: %s. ComfyUI said: %s" % ("; ".join(what)[:400], last_error[:300])})
                 keep_prompt, keep_negative = active_prompt, active_negative
@@ -9105,7 +9105,7 @@ def main():
                 searched_notes.update(n.lower() for n in notes)
                 why_search = "made for what you noted" if new_notes else "the scores are stuck below the pass score"
                 if new_notes:
-                    print("  looking for models made for what you noted: %s" % "; ".join(n[:80] for n in new_notes[:3]))
+                    print("  looking for models made for what you noted: %s" % "; ".join(n for n in new_notes))
                 try:
                     picks = model_suggestions(goal, complaints, wf, info, skip=suggested, notes=notes)
                 except Exception as e:
@@ -9328,7 +9328,7 @@ def main():
                             info = http_json(base + "/object_info", timeout=120); learn_loaders(info)
                         history.append({"round": rnd, "note": "the node pack %s failed to load and was switched off" % pack["id"]})
                         break
-                    print("  %s loaded: %d new node type(s): %s" % (pack["id"], len(added_nodes), ", ".join(added_nodes[:12])))
+                    print("  %s loaded: %d new node type(s): %s" % (pack["id"], len(added_nodes), ", ".join(added_nodes)))
                     complaint = ("The user just installed the custom node pack %s (%s). It adds these node types: %s.\n"
                                  "Use them where they can fix what is still wrong in the %s this graph makes, for the "
                                  "request: %s\nMissing: %s\nWrong: %s\nRead node_info for every new node you use. Keep "

@@ -228,7 +228,7 @@ def search(query, installed=(), limit=8, log=print):
                        "stars": n.get("github_stars") or 0, "nodes": node_classes(n["id"], ver)[:30],
                        "page": "https://registry.comfy.org/nodes/%s" % n["id"], "requirements": [str(r) for r in reqs][:20]})
     if skipped:
-        log("  node packs left out: %s" % "; ".join(skipped[:6]))
+        log("  node packs left out: %s" % "; ".join(skipped))
     return picked
 
 

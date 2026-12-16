@@ -181,7 +181,7 @@ def search(query, base_model, limit=6, extra_bases=None, log=print):
                     "about": _about(repo), "trigger_words": trig[:6],
                     "sha256": st[path]["sha256"], "source": "Hugging Face"})
     if skipped:
-        log("  Hugging Face: left out %d repo(s) that are not clearly safe: %s" % (len(skipped), "; ".join(skipped[:4])))
+        log("  Hugging Face: left out %d repo(s) that are not clearly safe: %s" % (len(skipped), "; ".join(skipped)))
     return out
 
 
@@ -341,7 +341,7 @@ def search_models(base_model, current_file, loaders=(), extra_bases=None, limit=
                                               "a fine-tune", m["_base"])) + _about(repo),
                     "trigger_words": [], "sha256": f["sha256"], "source": "Hugging Face"})
     if skipped:
-        log("  Hugging Face models left out: %s" % "; ".join(skipped[:5]))
+        log("  Hugging Face models left out: %s" % "; ".join(skipped))
     return out
 
 

@@ -95,9 +95,10 @@ CAPABILITY = re.compile(r"detail|detect|control|upscale|sam|inpaint|segment", re
 
 
 def _short(v, n=70):
+    """v on one line, cut to n characters for the builder's model (its context is small); n=0: whole, for the log."""
     s = v if isinstance(v, str) else json.dumps(v)
     s = s.replace("\n", " ")
-    return s if len(s) <= n else s[:n] + "...(%d chars)" % len(v)
+    return s if n <= 0 or len(s) <= n else s[:n] + "...(%d chars)" % len(v)
 
 
 WHERE_BY_FOLDER = {
@@ -1143,7 +1144,7 @@ class Agent:
         self.start_image = start_image      # name of the user's first-frame picture in ComfyUI's input folder, or None
         self.examples = load_examples(example_dirs, info, library, start_image)
         for why in getattr(load_examples, "skipped", [])[:8]:
-            log("  [agent] %s your saved workflow %s" % ("using" if ": uses " in why else "left out", _short(why, 200)))
+            log("  [agent] %s your saved workflow %s" % ("using" if ": uses " in why else "left out", _short(why, 0)))
         self.compat = compat or (lambda g: [])
         self.avoid = [a for a in avoid_models if a]
         self.extra = notes
@@ -1901,7 +1902,7 @@ class Agent:
             return "The user already said not to download that. Follow these instructions instead: " + spec["already"]
         ready = concrete_download(spec)
         if ready:
-            self.log("  [agent] needs a model that is not installed: %s" % _short(spec.get("need", ""), 80))
+            self.log("  [agent] needs a model that is not installed: %s" % _short(spec.get("need", ""), 0))
         if not ready:
             return ("Do not ask the user to download %r. A download ask needs an exact filename and a folder. "
                     "Use an installed file, or call request_download with an exact missing filename." % spec.get("need", "that"))
@@ -2255,7 +2256,7 @@ class Agent:
                        if isinstance(v, str) and len(v) > 25 and re.search(r"prompt|^text$|positive|negative|caption", k)
                        and not FILE_RE.search(v) and not name.startswith("starter")}
         filled = comfy_builder.fill_defaults(self.g.nodes, self.info)   # settings the saved example left out
-        if filled: self.log("  [agent] filled %d missing setting(s) with ComfyUI's defaults: %s" % (len(filled), ", ".join(filled[:6])))
+        if filled: self.log("  [agent] filled %d missing setting(s) with ComfyUI's defaults: %s" % (len(filled), ", ".join(filled)))
         self.baseline_errors = set(comfy_builder.validate(self.g.nodes, self.info))
         if act == "load_example": self.start_nodes = copy.deepcopy(self.g.nodes)
         return "loaded %r into the graph (%d nodes). Read it with show_graph, then change what the request needs (prompt text, models, settings, extra stages).%s" % (
@@ -2548,7 +2549,7 @@ class Agent:
             if told:
                 self.extra = (self.extra + "\n" if self.extra else "") + told
                 for line in told.splitlines():
-                    self.log("  [agent] " + line[:220])
+                    self.log("  [agent] " + line)
         except Exception as e:
             self.log("  [agent] could not read the learned recipes: %s" % e)
         if base and self.speed_hint:
@@ -2560,7 +2561,7 @@ class Agent:
             if fast:
                 self.extra = (self.extra + "\n" if self.extra else "") + fast
                 for line in fast.splitlines():
-                    self.log("  [agent] " + line[:300])
+                    self.log("  [agent] " + line)
         if not cands and base and base in unwired:
             name, ref = self.same_family_example(base)
             how = ("No working example uses %s, so build its graph yourself, step by step. Find the loader node that takes "
@@ -2591,7 +2592,7 @@ class Agent:
         self.plan = "needs: %s\nbase model: %s\nextra stages to build: %s\nnegative prompt: %s" % (
             "; ".join(self.reqs) or "-", r.get("base_model", ""), "; ".join(self.stages) or "none",
             "yes" if r.get("negative_prompt_needed") else "no")
-        self.log("  [agent] plan: %s" % self.plan.replace("\n", " | ")[:300])
+        self.log("  [agent] plan: %s" % self.plan.replace("\n", " | "))
 
     def fast_build(self):
         """Started from a working graph for this job, and the plan adds no stage: only the prompt text has to change,
@@ -2670,7 +2671,7 @@ class Agent:
         p = self.problems() + ["denoise lowered: " + n for n in self.noisy_denoise()]
         if p:
             self.g = Graph(before)
-            self.log("  [agent] quick build (prompt only) did not pass its checks - building step by step: %s" % _short("; ".join(p), 200))
+            self.log("  [agent] quick build (prompt only) did not pass its checks - building step by step: %s" % _short("; ".join(p), 0))
             return False
         self.done = True
         self.final_thought = "started from a working graph for this job; only the prompt text was written"
@@ -2744,7 +2745,7 @@ class Agent:
             detail = res.get("class_type") or res.get("query") or res.get("node_id") or ""
             lines = (obs or "").splitlines() or [""]
             head = lines[0] + (" " + lines[1].lstrip("- ") if lines[0].rstrip().endswith(":") and len(lines) > 1 else "")
-            self.log("  [agent] %02d %s %s -> %s  (%d s)" % (step, res["action"], _short(detail, 40), _short(head, 200 if head is not lines[0] else 90), time.time() - t_step))
+            self.log("  [agent] %02d %s %s -> %s  (%d s)" % (step, res["action"], _short(detail, 0), _short(head, 0), time.time() - t_step))
             self.history.append("%d. %s(%s)\n   result: %s" % (step, res["action"], _short(
                 json.dumps({k: v for k, v in res.items() if k not in ("thought", "action") and v not in ("", [], 0)}), 300), _short(obs, 1800)))
             if not self.done and self.g.nodes and not self.problems(final=False):
