@@ -164,6 +164,44 @@ def _text(html, n=20000):
     return s if len(s) <= n else s[:n].rsplit(" ", 1)[0] + "..."
 
 
+def model_of(path, log=print):
+    """(Civitai model number, version number, base model) of a model file you have, or None when Civitai does not
+    know it. Read once per file (older remembered answers did not keep the model number: those are read again)."""
+    e = lora_info(path, log)
+    if e and (not e.get("model_id") or "published" not in e):
+        e = lora_info(path, log, refresh=True)
+    return (e["model_id"], e.get("version_id"), e.get("base_model")) if e and e.get("model_id") else None
+
+
+def version_info(version_id):
+    """{"name", "notes", "published", "base_model", "model_id"} of one version on a Civitai model page (its own name
+    and notes, which say how it differs from the page's other versions), or None. Kept in civitai_cache.json."""
+    if not version_id:
+        return None
+    cache = _load()
+    got = cache.setdefault("versions", {}).get(str(version_id))
+    if got is not None and time.time() - got.get("fetched", 0) < STALE_DAYS * 86400:
+        return got
+    try:
+        v = _get("%s/model-versions/%s" % (API, version_id))
+    except Exception:
+        return got
+    got = {"fetched": time.time(), "name": v.get("name"), "notes": _plain(v.get("description"), 400),
+           "published": (v.get("publishedAt") or "")[:10], "base_model": v.get("baseModel"), "model_id": v.get("modelId")}
+    cache["versions"][str(version_id)] = got
+    _save(cache)
+    return got
+
+
+def hashed(path):
+    """True when this file's fingerprint is already known (finding it for a large file takes a while)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return "%s|%d|%d" % (os.path.abspath(path).lower(), st.st_size, int(st.st_mtime)) in (_load().get("hashes") or {})
+
+
 def lora_info(path, log=print, refresh=False):
     """What a LoRA file was made for, from its Civitai page: {"name", "base_model", "trigger_words", "tags", "about",
     "page"} or None when Civitai does not know the file. Only the file's fingerprint and its Civitai model number
@@ -186,6 +224,8 @@ def lora_info(path, log=print, refresh=False):
             v = None
         if v:
             entry.update(name=(v.get("model") or {}).get("name") or v.get("name"), version=v.get("name"),
+                         model_id=v.get("modelId"), version_id=v.get("id"), published=(v.get("publishedAt") or "")[:10],
+                         version_notes=_plain(v.get("description"), 400),
                          base_model=v.get("baseModel"), trigger_words=[w for w in (v.get("trainedWords") or []) if w][:8],
                          about=_plain(v.get("description"), 300))
             mid = v.get("modelId")
@@ -206,6 +246,51 @@ def lora_info(path, log=print, refresh=False):
         _save(cache)
         log("  Civitai lookup failed for %s: %s" % (os.path.basename(path), e))
         return None
+
+
+_FORMAT_WORDS = re.compile(r"(?i)\b(gguf|ggml|safetensors|fp8|fp16|bf16|nvfp4|fp4|int8|int4|w4a8|q\d(_[a-z0-9]+)*|"
+                           r"quants?|quantized|quantised|pruned|version|convert(ed)?|ema)\b")
+
+
+def original_page(entry, log=print):
+    """For a model whose own Civitai page says little (a GGUF or other converted copy that points to the original),
+    the page of the model it was made from: the same maker's model with the same name once format words are taken
+    out. Returns its text ("" when there is none). Kept in the entry."""
+    if not entry or entry.get("original_page") is not None:
+        return (entry or {}).get("original_page") or ""
+    entry["original_page"] = ""
+    if len(str(entry.get("page") or entry.get("about") or "")) >= 400 or not entry.get("model_id"):
+        return ""
+    def bare(name):
+        return " ".join(re.sub(r"[^a-z0-9]+", " ", _FORMAT_WORDS.sub(" ", str(name or "")).lower()).split())
+    try:
+        m = _get("%s/models/%s" % (API, entry["model_id"]))
+        maker = ((m.get("creator") or {}).get("username") or "").strip()
+        words = " ".join(_FORMAT_WORDS.sub(" ", str(m.get("name") or "")).split())
+        if len(bare(words)) < 3:
+            return ""
+        # the same maker's model of that name, else one of exactly that name for the same base model (a copy is
+        # often posted by someone else)
+        asks = ([{"username": maker, "query": words, "limit": 5, "nsfw": "true"}] if maker else []) + [
+            dict({"query": words, "limit": 20, "types": m.get("type") or "Checkpoint", "nsfw": "true"},
+                 **({"baseModels": entry["base_model"]} if entry.get("base_model") else {}))]
+        found = {"items": []}
+        for q in asks:
+            got = [x for x in (_get("%s/models?%s" % (API, urllib.parse.urlencode(q))).get("items") or [])
+                   if x.get("id") != entry["model_id"] and bare(x.get("name")) == bare(words)]
+            if got:
+                found = {"items": sorted(got, key=lambda x: -((x.get("stats") or {}).get("downloadCount") or 0))}
+                break
+        for other in found.get("items") or []:
+            if other.get("id") != entry["model_id"]:
+                text = _plain(other.get("description"), 2500)
+                if len(text) > len(str(entry.get("page") or "")):
+                    entry["original_page"] = text
+                    entry["original_name"] = other.get("name")
+                    break
+    except Exception as e:
+        log("  could not read the original model's Civitai page: %s" % e)
+    return entry["original_page"]
 
 
 def known_base_model(path):
@@ -264,6 +349,34 @@ def popular_families(log=print, max_age_h=24):
 _DOWNLOADABLE = {}
 
 
+def _early_access(version):
+    """Whether Civitai still keeps this version's file in early access. Its version page does not always say, so with
+    a Civitai key (CIVITAI_TOKEN) the file itself is asked for its first byte: early access answers 403 "Early
+    Access". Without a key that cannot be told (False)."""
+    if version.get("earlyAccessEndsAt") or version.get("earlyAccessConfig"):
+        return True
+    key = os.environ.get("CIVITAI_TOKEN") or os.environ.get("CIVITAI_API_KEY")
+    files = version.get("files") or []
+    f = next((x for x in files if x.get("primary")), files[0] if files else {})
+    url = f.get("downloadUrl") or version.get("downloadUrl")
+    if not key or not url or not urllib.parse.urlparse(url).netloc.endswith("civitai.com"):
+        return False
+    req = urllib.request.Request(url, headers={"User-Agent": "ComfyJudge/1.0", "Authorization": "Bearer " + key,
+                                               "Range": "bytes=0-0"})
+    import comfy_fit                                  # its opener never lets the key follow a redirect off the site
+    try:
+        with comfy_fit.open_url(req, timeout=30):
+            return False
+    except urllib.error.HTTPError as e:
+        try:
+            said = e.read(400).decode("utf-8", "replace")
+        except Exception:
+            said = ""
+        return e.code == 403 and "early access" in said.lower()
+    except Exception:
+        return False
+
+
 def downloadable(version_id):
     """(True, "") when Civitai lets this model version's file be downloaded; (False, why) when its creator allows it
     only in Civitai's own online generator, or it is still early access (paid or limited). The search listing does
@@ -277,9 +390,9 @@ def downloadable(version_id):
             if usage and usage != "Download":
                 _DOWNLOADABLE[version_id] = (False, "its creator allows it only in Civitai's online generator "
                                                     "(downloads are switched off)")
-            elif avail in ("EarlyAccess", "Private"):
+            elif avail in ("EarlyAccess", "Private") or _early_access(v):
                 _DOWNLOADABLE[version_id] = (False, "it is %s on Civitai" % (
-                    "still early access" if avail == "EarlyAccess" else "private"))
+                    "private" if avail == "Private" else "still early access (unlocked with Civitai's Buzz)"))
             else:
                 _DOWNLOADABLE[version_id] = (True, "")
         except Exception:
@@ -313,6 +426,8 @@ def search(query, kind="LORA", base_model="", limit=8, log=print):
         if not f.get("name") or (f.get("pickleScanResult"), f.get("virusScanResult")) != ("Success", "Success"):
             continue                                  # never offer a file Civitai's own scans have not cleared
         out.append({"name": m.get("name"), "kind": m.get("type"), "base_model": v.get("baseModel"), "version_id": v.get("id"),
+                    "model_id": m.get("id"), "version_name": v.get("name"), "published": (v.get("publishedAt") or "")[:10],
+                    "version_notes": _plain(v.get("description"), 400),
                     "file": f["name"], "size_mb": round((f.get("sizeKB") or 0) / 1024),
                     "url": "https://civitai.com/models/%s?modelVersionId=%s" % (m.get("id"), v.get("id")),
                     "download": v.get("downloadUrl") or f.get("downloadUrl"),

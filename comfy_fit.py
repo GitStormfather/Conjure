@@ -109,6 +109,54 @@ def budget_mb(hw=None, headroom=None):
     return hw["vram_mb"] - (HEADROOM_MB if headroom is None else headroom)
 
 
+SPILL_SHARE = 0.5          # at most this share of a base model may run from system memory instead of the card
+SPILL_SPARE_MB = 16384     # system memory left over after the spilled part (the system, LM Studio, the rest of ComfyUI)
+
+
+def system_memory_mb():
+    """The computer's total memory in MB, or None."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _Mem(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = _Mem()
+            m.dwLength = ctypes.sizeof(_Mem)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return int(m.ullTotalPhys // 1048576)
+            return None
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
+            return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 1048576)
+        out = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=10).stdout
+        return int(out.strip()) // 1048576 if out.strip().isdigit() else None
+    except Exception:
+        return None
+
+
+def spill_mb(size_mb, hw=None, headroom=None):
+    """How much of a base model of this size would run from system memory instead of the card (0 when it fits, None
+    when the card is unknown). ComfyUI keeps such a part in system memory and moves it in for each step: slower (on
+    the order of 1.5 to 3 times per step), but it runs - unlike a part that does not fit in system memory either."""
+    room = budget_mb(hw, headroom)
+    if not room:
+        return None
+    return max(0, int(size_mb or 0) - room)
+
+
+def spill_note(size_mb, hw=None, headroom=None):
+    """A note for a model that will partly run from system memory, or ""."""
+    over = spill_mb(size_mb, hw, headroom)
+    if not over:
+        return ""
+    return ("about %.1f GB of it will not fit on the graphics card and runs from system memory: each step is slower "
+            "(roughly 1.5 to 3 times), though a model made for fewer steps can still be quick" % (over / 1024.0))
+
+
 def disk_free_mb(folder):
     """Free space on the drive a folder is on (its nearest existing parent), or None."""
     p = os.path.abspath(folder or ".")
@@ -154,9 +202,15 @@ def problem(name, size_mb, kind, folder="", loaders=(), hw=None, headroom=None):
     room = budget_mb(hw, headroom)
     if kind in BASE_KINDS and room and size > room:
         total = (hw or hardware()).get("vram_mb")
-        return "%s needs about %d MB of graphics memory and ComfyUI can use %d MB%s for a model - " \
-               "it would spill into system memory and run very slowly" % (
-                   os.path.basename(str(name)), size, room, (" of this card's %d MB" % total) if total else "")
+        ram = system_memory_mb()
+        over = size - room
+        if not (ram and over <= SPILL_SHARE * size and over + SPILL_SPARE_MB <= ram):
+            return "%s needs about %d MB of graphics memory and ComfyUI can use %d MB%s for a model, and %s - " \
+                   "it would spill into system memory and run very slowly" % (
+                       os.path.basename(str(name)), size, room, (" of this card's %d MB" % total) if total else "",
+                       "the computer's memory could not be read" if not ram else
+                       "more than half of it would have to run from system memory" if over > SPILL_SHARE * size else
+                       "the %d MB left over would not fit in the computer's %d MB of memory" % (over, ram))
     if folder and size:
         free = disk_free_mb(folder)
         if free is not None and size + DISK_SPARE_MB > free:
@@ -201,6 +255,9 @@ def header_problem(url, name, want_arch=""):
     if re.search(r"control.?net|ip.?adapter", str(name), re.I):
         return "%s is a ControlNet / IP-Adapter, not a model that makes pictures" % name
     head = remote_header(url, name)
+    if not head and LAST_ERROR.get("code") in (401, 403) and signed_in(url):
+        return ("the site refused %s even with your sign-in (on Civitai: early access, unlocked with Buzz, or the "
+                "creator allows only online use)" % name)
     if not head and LAST_ERROR.get("code") in (401, 403):
         return ("the site only lets signed-in accounts download %s (add a Civitai API key or Hugging Face token in "
                 "the window's Settings > Downloads, or set a CIVITAI_TOKEN or HF_TOKEN environment variable, to include "
@@ -217,6 +274,16 @@ def header_problem(url, name, want_arch=""):
     if want_arch and head.get("arch") != want_arch:
         return "%s is %s, not %s" % (name, head.get("arch") or "an unknown kind", want_arch)
     return ""
+
+
+def signed_in(url):
+    """Whether a sign-in key is known for this site (one the downloads send along)."""
+    host = urllib.parse.urlparse(url).netloc.lower()
+    if host.endswith("huggingface.co"):
+        return bool(os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"))
+    if host.endswith("civitai.com"):
+        return bool(os.environ.get("CIVITAI_TOKEN") or os.environ.get("CIVITAI_API_KEY"))
+    return False
 
 
 def _fetch(url, start, end, out):
