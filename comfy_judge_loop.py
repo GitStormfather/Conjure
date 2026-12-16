@@ -8055,6 +8055,7 @@ def main():
     stage_best, stage_wf, since_improve = None, None, 0   # best result of the CURRENT workflow
     prompt_only = 0                                       # plans in a row that changed only the prompt (and the seed)
     last_models = None                                    # the models block last printed (printed again on a change)
+    lora_waits = 0                                        # stalled rounds the model search waited for installed LoRAs
     gen_times = {}                                        # seconds per output of the current workflow
     relation_stuck = 0                                    # rounds in a row the same part of the request is still missing
     last_rnd_best = None                                  # the previous round's best result
@@ -9050,11 +9051,31 @@ def main():
                     continue
             notes = user_notes(goal, results, "video" if is_video_workflow(wf) else "image") if CFG["suggest_models"] else []
             new_notes = [n for n in notes if n.lower() not in searched_notes]
+            untried = []
             if (not done and build_mode and CFG["suggest_models"] and rnd < CFG["max_rounds"]
-                    and ((rnd >= CFG["suggest_after"] and since_improve >= 1 and not offered) or new_notes)):
-                # several rounds below the pass score and the last one did not improve, or you wrote down a problem
-                # (now or in an earlier run of this request) that the search has not looked for yet: maybe the model
-                # cannot draw it without help - look for a LoRA or checkpoint made for what fails, and offer it
+                    and rnd >= CFG["suggest_after"] and since_improve >= 1 and (not offered or new_notes)):
+                # installed LoRAs made for this request that no result of this run used yet are tried first: the
+                # planner sees them, and nothing is downloaded while one may still do it
+                tried = {x for c in results if graphs.get(c.get("file")) for x in applied_loras(graphs[c["file"]], True).values()}
+                try:
+                    untried = [k for k, v in fitting_loras(wf, catalog or {}).items()
+                               if k not in tried and not lora_relevant(k, v, goal)]
+                except Exception:
+                    untried = []
+                if untried and lora_waits >= 2:
+                    untried = []                # waited two stalled rounds for them: look for downloads after all
+                if untried:
+                    lora_waits += 1
+                    note = ("not looking for models to download yet: installed LoRAs made for this request have not "
+                            "been tried in this run: %s. Try them first." % ", ".join(untried[:6]))
+                    print("  " + note)
+                    history.append({"round": rnd, "note": note})
+            if (not done and build_mode and CFG["suggest_models"] and rnd < CFG["max_rounds"] and not untried
+                    and rnd >= CFG["suggest_after"] and since_improve >= 1 and (not offered or new_notes)):
+                # several rounds below the pass score and the last one did not improve: maybe the model cannot draw
+                # what fails without help - look for a LoRA or checkpoint made for it, and offer it. What you wrote
+                # down about the results (now or in an earlier run of this request) is searched for first, and a new
+                # note searches again
                 complaints = [str(x) for x in list(stage_best.get("missing") or []) + list(stage_best.get("wrong") or [])
                               if not str(x).startswith("defect (") and not str(x).startswith("the user says")] \
                     if stage_best else []
