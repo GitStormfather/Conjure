@@ -22,6 +22,17 @@ def load(path=None):
         return []
 
 
+def parts_note(parts):
+    """Your marks of the request's parts in words, for a correction saved without a note: "missing: ...; only partly
+    there: ...; there: ..."."""
+    out = []
+    for mark, said in (("missing", "missing"), ("partly", "only partly there"), ("there", "there")):
+        got = [k for k, v in (parts or {}).items() if v == mark]
+        if got:
+            out.append("%s: %s" % (said, ", ".join(got)))
+    return "; ".join(out)
+
+
 def save_one(entry, path=None):
     """Add a correction, replacing an earlier one for the same result file."""
     path = path or FILE

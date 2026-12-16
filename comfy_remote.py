@@ -370,12 +370,13 @@ def disagree(app, data):
     except (TypeError, ValueError):
         raise ValueError("your score must be a number from 0 to 10")
     text = str(data.get("why") or "").strip()
-    if not text:
-        raise ValueError("say what was wrong (or right) with it - that is what the judge learns from")
     if not it.get("file"):
         raise ValueError("this result has no file yet")
     parts = data.get("parts") if isinstance(data.get("parts"), dict) else {}
     parts = {str(k): v for k, v in parts.items() if v in ("there", "partly", "missing")}
+    if not text and not parts:
+        raise ValueError("say what was wrong (or right) with it, or mark the parts of the request - that is what "
+                         "the judge learns from")
     app.save_correction(it, score, text, parts)
     return {"ok": True}
 

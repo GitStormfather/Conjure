@@ -1541,7 +1541,8 @@ class App:
         said = dict((old or {}).get("parts") or {})
         part_vars = {}
         if parts:
-            tk.Label(w, text="Each part of the request, as you saw it (optional):", bg=PANEL, fg=MUTED,
+            tk.Label(w, text="Each part of the request, as you saw it (optional; with these marked, the note below "
+                             "is optional too):", bg=PANEL, fg=MUTED, wraplength=460, justify="left",
                      font=(FONT, 10)).pack(anchor="w", padx=16, pady=(10, 2), before=ask)
             box = tk.Frame(w, bg=PANEL)
             box.pack(fill="x", padx=16, before=ask)
@@ -1585,12 +1586,13 @@ class App:
             except ValueError:
                 messagebox.showerror("Disagree", "Your score must be a number from 0 to 10.", parent=w)
                 return
-            if not text:
-                messagebox.showerror("Disagree", "Say what was %s with it - that is what the judge learns from." % (
-                    "right" if way() == "higher" else "wrong"), parent=w)
+            marked = {k: x.get() for k, x in part_vars.items() if x.get()}
+            if not text and not marked:
+                messagebox.showerror("Disagree", "Say what was %s with it, or mark the parts of the request - that is "
+                                     "what the judge learns from." % ("right" if way() == "higher" else "wrong"), parent=w)
                 return
             w.destroy()
-            self.save_correction(it, score, text, {k: x.get() for k, x in part_vars.items() if x.get()})
+            self.save_correction(it, score, text, marked)
 
         def drop():
             w.destroy()
@@ -1619,7 +1621,9 @@ class App:
             "judge_match": v.get("match_score"), "judge_quality": v.get("quality_score"),
             "judge_reason": v.get("reason") or "",
             "judge_missing": v.get("missing") or [], "judge_wrong": v.get("wrong") or [],
-            "your_score": score, "why": text, **({"parts": parts} if parts else {})})
+            # no note, only parts marked: the marks in words are the note
+            "your_score": score, "why": text or comfy_feedback.parts_note(parts),
+            **({"parts": parts} if parts else {})})
         try:                # scored lower than the judge did: the recipe that made it loses that win
             if isinstance(judge_score, (int, float)) and score < judge_score:
                 comfy_recipes.disagree(os.path.dirname(f))
