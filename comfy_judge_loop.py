@@ -4781,6 +4781,13 @@ def fill_placeholders(line, marker, doc):
     for l, n in labels.items():
         if n[0] and not n[1] and l in line:
             line = line.replace(l, real[-1][1])
+    m = re.match(r"\s*%s\s*(\[([^\]\n]{1,30})\])" % re.escape(marker), line)
+    if m and m.group(1) not in labels:
+        # a label the documentation never shows that only names the kind of label (its description says "the
+        # language tag" in lower case; a real value such as a language is a name): the label its examples use
+        word = m.group(2).strip()
+        if re.search(r"(?<![\w\[])%s(?![\w\]])" % re.escape(word.lower()), doc):
+            line = line.replace(m.group(1), real[-1][1], 1)
     return line
 
 
