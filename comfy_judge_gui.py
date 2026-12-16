@@ -466,7 +466,8 @@ class DownloadCard(tk.Frame):
         top = tk.Frame(self, bg=CARD)
         top.pack(fill="x", padx=14, pady=(10, 2))
         sugg = bool(req.get("suggestion"))
-        tk.Label(top, text="A model that may help (scores are stuck below the pass score)" if sugg else
+        tk.Label(top, text=("A model that may help (%s)" % req["reason"] if req.get("reason") else "A model that may help")
+                 if sugg else
                  "A model needs to be downloaded", bg=CARD, fg=WARN, font=(FONT, 11, "bold")).pack(side="left")
         copyable_text(self, name or req.get("file_kind") or "a model file", TEXT, (FONT, 10, "bold"), CARD).pack(
             fill="x", padx=14)

@@ -5772,13 +5772,14 @@ def suggestion_about(pick):
     return about or plain
 
 
-def ask_user_model(run_dir, pick, folder, note=""):
-    """Offer one suggested model in the window (or console) and wait up to suggest_wait_s for an answer.
+def ask_user_model(run_dir, pick, folder, note="", reason=""):
+    """Offer one suggested model in the window (or console) and wait up to suggest_wait_s for an answer. reason: what
+    started the search, for the question's heading.
     Returns "continue" (it is downloaded), "deny", or "timeout"."""
     req, resp = os.path.join(run_dir, "download_request.json"), os.path.join(run_dir, "download_response.json")
     for f in (resp,):
         if os.path.isfile(f): os.remove(f)
-    spec = {"suggestion": True, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
+    spec = {"suggestion": True, "reason": reason, "filename": pick["file"], "url": pick.get("download") or pick["url"], "page": pick["url"],
             "folder": folder, "file_kind": pick["kind"], "size_mb": pick["size_mb"], "sha256": pick.get("sha256"),
             "about": suggestion_about(pick)[:300],
             "title": pick.get("name") or "", "description": str(pick.get("description") or ""), "description_from": "Civitai" if "civitai.com" in
@@ -9058,6 +9059,7 @@ def main():
                               if not str(x).startswith("defect (") and not str(x).startswith("the user says")] \
                     if stage_best else []
                 searched_notes.update(n.lower() for n in notes)
+                why_search = "made for what you noted" if new_notes else "the scores are stuck below the pass score"
                 if new_notes:
                     print("  looking for models made for what you noted: %s" % "; ".join(n[:80] for n in new_notes[:3]))
                 try:
@@ -9083,7 +9085,7 @@ def main():
                     folders = [suggest_folder(pick["kind"])]
                     if not folders[0]:
                         print("  no %s folder known - cannot offer %s" % (pick["kind"], pick["name"])); break
-                    if ask_user_model(run_dir, pick, folders[0]) != "continue":
+                    if ask_user_model(run_dir, pick, folders[0], reason=why_search) != "continue":
                         history.append({"round": rnd, "note": "the user did not download the suggested %s" % pick["name"]})
                         break
                     got = find_download(pick, folders[0])
@@ -9097,7 +9099,7 @@ def main():
                                 if busy else
                                 "COULD NOT FIND %s in %s (or in your Downloads folder). Save the file in that folder and "
                                 "press I downloaded it. " % (pick["file"], folders[0]))
-                        if ask_user_model(run_dir, pick, folders[0], note=note) != "continue":
+                        if ask_user_model(run_dir, pick, folders[0], note=note, reason=why_search) != "continue":
                             break
                         got = find_download(pick, folders[0])
                     if not got:

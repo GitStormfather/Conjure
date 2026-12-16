@@ -212,7 +212,8 @@ def question(app):
                  "The run carries on without it if you skip it (or do not answer within 15 minutes)." if sugg else "",
                  "Already installed of this kind: " + ", ".join(r["installed"]) if r.get("installed") else ""]
         q.update(kind="suggestion" if sugg else "missing",
-                 title="A model that may help (scores are stuck below the pass score)" if sugg else "A model needs to be downloaded",
+                 title=(("A model that may help (%s)" % r["reason"] if r.get("reason") else "A model that may help")
+                        if sugg else "A model needs to be downloaded"),
                  name=r.get("filename") or r.get("file_kind") or "a model file", text="\n".join(l for l in lines if l),
                  page=(r.get("page") or r.get("url") or "") if str(r.get("page") or r.get("url") or "").startswith("http") else "")
         acts = []
