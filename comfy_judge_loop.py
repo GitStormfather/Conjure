@@ -4370,7 +4370,7 @@ def next_prompts(plan, stage_best, goal, nn, check=True, loras=None):
             print("  could not check the LoRA trigger words: %s" % e)
     if check and prompt != stage_best["prompt"]:
         try:
-            prompt = fit_prompt_syntax(prompt, goal, layout=stage_best["prompt"])
+            prompt = fit_prompt_syntax(prompt, goal, layout=layout_reference())
         except Exception as e:
             print("  could not check the prompt's syntax: %s" % e)
     return prompt, negative
@@ -5025,6 +5025,15 @@ def add_spoken_lines(prompt, goal, marker, doc, case="", _again=""):
     return prompt
 
 
+def layout_reference():
+    """A prompt whose layout (opening line, labelled fields, markers) a later round's prompt keeps: the workflow
+    author's own prompt when it is laid out in fields - written for this workflow, so no round can have spoiled it -
+    else the prompt the build's syntax check gave, kept once per workflow. Never a later round's prompt, which may
+    itself have lost the layout."""
+    ex = str(SYNTAX.get("example") or "")
+    return ex if fields_of(ex) else str(SYNTAX.get("layout") or "")
+
+
 def fit_prompt_syntax(prompt, goal="", layout=""):
     """_fit_prompt_syntax, with the LoRA trigger phrases then in the prompt's main description field."""
     return triggers_in_main_field(_fit_prompt_syntax(prompt, goal, layout))
@@ -5035,9 +5044,8 @@ def _fit_prompt_syntax(prompt, goal="", layout=""):
     its syntax for spoken words), checked by the loaded model, keeping every detail. Whoever wrote the prompt (the
     builder among many graph edits, or the round planner) may have left the documented syntax out. Unchanged when it
     already follows it, when there is no documented guide, or when the rewrite lost what the prompt said. layout: an
-    earlier prompt for the same workflow that followed it (the one a round planner started from): its layout is shown
-    as the one to keep, and a prompt that lost field labels it had does not follow the format, whatever the model
-    answers."""
+    prompt for the same workflow known to follow it (layout_reference): its layout is shown as the one to keep, and a
+    prompt that lost field labels it has does not follow the format, whatever the model answers."""
     doc = SYNTAX.get("doc") or ""
     if not doc or not str(prompt or "").strip() or SYNTAX.get("booru"):
         return prompt
@@ -5046,14 +5054,13 @@ def _fit_prompt_syntax(prompt, goal="", layout=""):
             "input picture and another for two), use the one for exactly these inputs." % SYNTAX["inputs"]
             if SYNTAX.get("inputs") else "")
     asked = ("\nThe user's request: %s" % goal) if goal else ""
-    if layout and layout.strip() != str(prompt).strip():
-        case += ("\n\nThe previous prompt for this same workflow, which follows the documentation's format (keep its "
-                 "layout - opening line, fields with their labels, markers - and take its content only where the new "
-                 "prompt says the same):\n%s" % layout[:2500])
-    if lost:
-        case += ("\n\nThe prompt below has lost the fields %s that the previous prompt had: it does not follow the "
-                 "format. Reply follows=false and rewrite it in that layout." % ", ".join(lost))
     ex = str(SYNTAX.get("example") or "").strip()
+    if layout and layout.strip() not in (str(prompt).strip(), ex):
+        case += ("\n\nA prompt for this same workflow that follows the documentation's format (keep its layout - "
+                 "opening line, fields with their labels, markers - and take nothing else from it):\n%s" % layout[:2500])
+    if lost:
+        case += ("\n\nThe prompt below has lost the fields %s that this workflow's prompts have: it does not follow "
+                 "the format. Reply follows=false and rewrite it in that layout." % ", ".join(lost))
     if ex and ex != "(none)" and ex != str(prompt).strip():
         # the workflow author's own prompt for this very workflow: where the documentation gives several variants
         # (an opening line per input setup, a layout per task), it shows the one that applies here
@@ -5108,8 +5115,8 @@ def _fit_prompt_syntax(prompt, goal="", layout=""):
                 new = drop_empty_lines(new, marker, goal)    # never leave a placeholder where the words should be
                 print("  took out the empty spoken line the rewrite left (a placeholder instead of words)")
     if lost and not (r.get("follows") is False and all(l in {x for _, _, x in fields_of(new)} for l in lost)):
-        print("  WARNING: the new prompt lost the fields %s of the previous one, and the syntax check did not put them "
-              "back - kept as written" % ", ".join(lost))
+        print("  WARNING: the new prompt lost the fields %s this workflow's prompts have, and the syntax check did not "
+              "put them back - kept as written" % ", ".join(lost))
     if r.get("follows") is not False or len(new) < 0.6 * len(prompt.strip()) or new == prompt.strip():
         return author_opening(prompt)
     words = lambda t: set(re.findall(r"[a-z]{4,}", t.lower()))
@@ -8146,7 +8153,7 @@ def main():
             style = detect_style(wf, ex_text or own)
             SYNTAX.update(name=style, guide=CFG["prompt_guide"] or PROMPT_STYLES[style], example=ex_text or "(none)",
                           lead=[], neg_required=[], neg_dropped=[], booru=is_booru(wf, ex_text or own), model="",
-                          doc="", _models=models)
+                          doc="", layout="", _models=models)
             SYNTAX["inputs"] = input_note(wf)
             if fresh:
                 print("  format example for the prompt checks: %s" % (
@@ -8430,6 +8437,7 @@ def main():
                         print("  could not check the LoRA trigger words: %s" % e)
                     try:
                         active_prompt = fit_prompt_syntax(active_prompt, goal)
+                        SYNTAX["layout"] = active_prompt     # the layout later rounds keep, when no author's prompt has one
                     except Exception as e:
                         print("  could not check the prompt's syntax: %s" % e)
             finally:
