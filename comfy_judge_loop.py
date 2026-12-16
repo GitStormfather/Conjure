@@ -3026,7 +3026,7 @@ def user_corrections(results):
             "%.1f" % c["judge_score"] if isinstance(c["judge_score"], (int, float)) else "none", c["user_why"])
         print("  your correction of round %d cand %d: %.1f (the judge gave %s) - %s" % (
             c["round"], c["cand"], c["user_score"],
-            "%.1f" % c["judge_score"] if isinstance(c["judge_score"], (int, float)) else "none", c["user_why"][:200]))
+            "%.1f" % c["judge_score"] if isinstance(c["judge_score"], (int, float)) else "none", c["user_why"]))
         changed.append(c)
     return changed
 
@@ -8740,7 +8740,8 @@ def main():
                 rep = watch_video(base, c["file"])
                 if rep:
                     WATCH["reports"][c["file"]] = rep
-                    print("  watched cand %d: %s" % (c["cand"], rep.replace("\n", " | ")[:600]))
+                    print("  watched cand %d:\n%s" % (c["cand"], "\n".join("    " + l.strip() for l in rep.splitlines()
+                                                                if l.strip())))
             if videos and not WATCH["models"] and not WATCH["said"]:
                 WATCH["said"] = True
                 print("  NOTE: no model here can watch the videos as videos, so the judge sees only still frames and "
