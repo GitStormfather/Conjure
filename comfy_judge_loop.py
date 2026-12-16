@@ -3584,7 +3584,7 @@ GUIDE_ABOUT = (r"(?i)\bprompt", r"(?i)\b(syntax|format|structure)\b", r"(?i)\bex
 GUIDE_PAGE, GUIDE_READ = 8000, 28000   # characters read of each page / of all pages, when writing a prompting guide
 # bumped when guides are written better: guides written by an older version are written again, once (a guide the
 # user edited since it was written is kept)
-GUIDE_VERSION = 4
+GUIDE_VERSION = 5
 
 
 def guide_current(entry):
@@ -3612,7 +3612,9 @@ GUIDE_ASK = (
     'whether it uses a negative prompt; recommended settings. Quote exact syntax. For each special token, tag or '
     'marker the sources show (for example around spoken lines, speakers, times or references), say what it is for '
     'and copy one short example of it written in a prompt exactly as a source shows it; leave out a token no source '
-    'shows written in a prompt. Leave out everything that does not help write a prompt or choose a setting (how the '
+    'shows written in a prompt. If the sources say a prompt must contain a fixed sentence or line (for example one '
+    'that ties an input picture, video or sound to a moment of the output), quote it exactly and say when it is '
+    'needed. Leave out everything that does not help write a prompt or choose a setting (how the '
     'model is built, its tokenizer, chat templates and role tokens of a chat or language model, file formats, '
     'benchmarks, release news), and output sizes, aspect ratios, frame '
     'rates and lengths (they are set elsewhere, not written in the prompt, unless the prompt itself must state them).\n'
@@ -3620,10 +3622,11 @@ GUIDE_ASK = (
     'write its prompts (only downloads, file formats or speed).\n%s')
 
 
-def research_guide(models, family=""):
+def research_guide(models, family="", known=()):
     """The judge chooses searches, reads the results (and ComfyUI's own notes for the model), and writes a prompting
     guide: {"guide", "sources", "documented"} or None. family: the model family read from the file (e.g. "Z-Image
-    Turbo"); with no models, only the family is looked up."""
+    Turbo"); with no models, only the family is looked up. known: pages an earlier guide for it was written from,
+    read again first (a search's results change from one model or day to the next)."""
     names = ", ".join(models) or family
     fam = (" The file itself says it is a %s model." % family) if family and models else \
           (" This is the model family %s." % family) if family else ""
@@ -3633,7 +3636,8 @@ def research_guide(models, family=""):
                  'ORIGINAL model\'s official model card or documentation, its official prompting guide (prompt format, '
                  'structure, special syntax), and ComfyUI\'s documentation or example for it.' % (names, fam), "queries")
     queries = [str(x) for x in (q or {}).get("queries", [])][:3] or ["%s prompt guide" % (models[0] if models else family)]
-    found = {}
+    found = {u: ("the page an earlier guide for this model was written from", "") for u in known
+             if str(u).startswith("http")}
     for query in queries:
         print("  searching: %s" % query)
         try:
@@ -3650,7 +3654,7 @@ def research_guide(models, family=""):
     # a prompting guide's special syntax (dialogue tags, timing marks, reference labels) is often far into a page,
     # under its examples: read much more of each page than its opening, keeping what is about prompts
     read = []
-    for url, (title, snippet) in list(found.items())[:6]:
+    for url, (title, snippet) in list(found.items())[:6 + len([u for u in known if str(u).startswith("http")])]:
         text = page_text(url, n=GUIDE_PAGE, about=GUIDE_ABOUT) or snippet
         if text:
             read.append({"url": url, "title": title, "text": text})
@@ -4328,7 +4332,21 @@ def unfit_for_request(goal, models):
         return {}
 
 
-def next_prompts(plan, stage_best, goal, nn, check=True):
+def planned_loras(wf, plan, catalog):
+    """The LoRA files the graph will run after the plan's LoRA changes (adds that cannot be made are left out)."""
+    now = [v for v in used_loras(wf).values() if v]
+    for c in plan.get("lora_changes") or []:
+        if not isinstance(c, dict) or not c.get("lora"):
+            continue
+        name = _match_name(c["lora"], list(catalog or {}) + now)
+        if c.get("action") == "remove" and name in now:
+            now.remove(name)
+        elif c.get("action") == "add" and name in (catalog or {}) and name not in now:
+            now.append(name)
+    return now
+
+
+def next_prompts(plan, stage_best, goal, nn, check=True, loras=None):
     """(prompt, negative) for the next round from the judge's plan, built on the best result of this workflow, and
     (check=True, while the judge is loaded) checked against the request."""
     nxt = str(plan.get("prompt") or "").strip()
@@ -4343,6 +4361,16 @@ def next_prompts(plan, stage_best, goal, nn, check=True):
         prompt, reviewed = review_prompts(goal, prompt, negative if nn else "", bool(nn))
         if nn:
             negative = reviewed
+    if check and loras:
+        try:
+            prompt = add_triggers(prompt, loras)
+        except Exception as e:
+            print("  could not check the LoRA trigger words: %s" % e)
+    if check and prompt != stage_best["prompt"]:
+        try:
+            prompt = fit_prompt_syntax(prompt, goal)
+        except Exception as e:
+            print("  could not check the prompt's syntax: %s" % e)
     return prompt, negative
 
 
@@ -4365,6 +4393,76 @@ def negative_conflicts(goal, terms):
         print("  kept in the negative prompt (they keep out a look or flaw the request does not ask for): %s"
               % ", ".join(kept))
     return [t for i, t in enumerate(terms) if i in pick]
+
+
+POS_CONFLICT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["contradicts"],
+                       "properties": {"contradicts": {"type": "array", "items": {"type": "integer"}}}}
+
+
+def positive_conflicts(goal, terms):
+    """Of the prompt phrases a review wants removed, the ones that really contradict the request (a second, narrower
+    question: the review also picks phrases that describe what the request asks for in other words, or add a detail
+    it leaves open, and those must stay)."""
+    if not terms:
+        return []
+    r = ask_schema("USER REQUEST: %s\nPHRASES FROM A PROMPT WRITTEN FOR IT:\n%s\nWhich of these phrases contradict the "
+                   "USER REQUEST - they would make the result show something other than what it asks for (another "
+                   "subject, action, setting, look or sound)? A phrase that describes something the request asks for, "
+                   "in other words or in more detail, does not contradict it, nor does a detail the request leaves "
+                   "open. JSON {\"contradicts\": [numbers]}"
+                   % (goal, "\n".join("%d. %s" % (i, t) for i, t in enumerate(terms))), POS_CONFLICT_SCHEMA) or {}
+    if not r:
+        return []                                         # no answer: nothing is removed
+    pick = {i for i in r.get("contradicts") or [] if isinstance(i, int) and 0 <= i < len(terms)}
+    kept = [t for i, t in enumerate(terms) if i not in pick]
+    if kept:
+        print("  kept in the prompt (they describe what the request asks for, or a detail it leaves open): %s"
+              % ", ".join(kept))
+    return [t for i, t in enumerate(terms) if i in pick]
+
+
+def fields_of(prompt):
+    """[(start, end, label)] of each labelled field (word_word: ...) of a prompt that is laid out in fields, else []."""
+    text = str(prompt or "")
+    starts = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^\s*([a-z]+(?:_[a-z]+)+)\s*:", text)]
+    return [(a, starts[i + 1][0] if i + 1 < len(starts) else len(text), lab) for i, (a, lab) in enumerate(starts)]
+
+
+def triggers_in_main_field(prompt):
+    """A prompt laid out in fields (description, sound, music...) with each trigger phrase of the LoRAs in use moved
+    into its main description field (the first one) when it ended up only in another field: a phrase for what is
+    seen does nothing in the sound field. Other prompts are returned unchanged."""
+    text = str(prompt or "")
+    fields = fields_of(text)
+    if len(fields) < 2:
+        return text
+    a0, e0, main = fields[0]
+    moved = []
+    for w in TRIGGERS_IN_USE:
+        low = text.lower()
+        at = low.find(w.lower())
+        if at < 0 or a0 <= at < e0 or w.lower() in low[a0:e0]:
+            continue
+        # the sentence holding it: dropped whole when it is little more than the trigger, else just the phrase
+        sa = max(text.rfind(". ", 0, at) + 2 if text.rfind(". ", 0, at) >= 0 else 0, text.rfind(":", 0, at) + 1,
+                 text.rfind("\n", 0, at) + 1)
+        m = re.compile(r"[.!?](?=\s|$)|\n").search(text, at + len(w))
+        se = m.end() if m else len(text)
+        sentence = text[sa:se]
+        if len(re.findall(r"[a-z]+", sentence.lower())) <= len(re.findall(r"[a-z]+", w.lower())) + 2:
+            text = (text[:sa].rstrip() + " " + text[se:].lstrip(" ")).rstrip() if text[se:].strip() else text[:sa].rstrip()
+        else:
+            text = text[:at] + text[at + len(w):]
+            text = re.sub(r" {2,}", " ", re.sub(r"\s+([,.])", r"\1", text))
+        moved.append(w)
+        text = with_sentences(text, [w]) or text
+        fields = fields_of(text)
+        a0, e0, main = fields[0]
+    if moved:
+        text = re.sub(r"[ \t]+(?=\n|$)", "", text)
+        print("  moved the trigger words of the LoRAs in use into the %s field (they were in another): %s"
+              % (main, "; ".join(moved)[:200]))
+    return text
 
 
 SENTENCE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["sentence"], "properties": {
@@ -4440,6 +4538,600 @@ def fit_prompt_form(prompt):
     return new
 
 
+SYNTAX_FIT_SCHEMA = {"type": "object", "additionalProperties": False,
+                     "required": ["follows", "speech_marker", "prompt"], "properties": {
+    "follows": {"type": "boolean"}, "speech_marker": {"type": "string", "maxLength": 40},
+    "prompt": {"type": "string", "maxLength": 3000}}}
+SPEECH_RE = re.compile(r"(?i)\b(talk\w*|says?|said|saying|speak\w*|spoken|dialog\w*|voice\w*|whisper\w*|shout\w*|"
+                       r"yell\w*|sing\w*|sings|lines?|words?|narrat\w*|voiceover|calls? out|asks?|tells?|"
+                       r"conversation|chat\w*)\b")
+
+
+QUOTE_PAIRS = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb", "\u300c": "\u300d",
+               "\u300e": "\u300f", "\u201e": "\u201c"}
+
+
+def closing_marker(marker):
+    """What ends a spoken line that this marker opens: the closing tag for a tag (<d> ... </d>), the matching mark for
+    a quotation mark (" ... ", \u201c ... \u201d), else None (the line runs to the next tag or the end)."""
+    m = re.match(r"<([A-Za-z][\w-]*)[^<>]*>$", marker or "")
+    if m:
+        return "</%s>" % m.group(1)
+    return QUOTE_PAIRS.get(marker)
+
+
+def spoken_parts(prompt, marker, any_quote=False):
+    """The raw text of each spoken line in the prompt: from each opening marker to its closing marker. With quotation
+    marks as the marker, only quotes right after a word about speaking (she says "...") unless any_quote: a quoted
+    word in a description (a "magic" hat) is not a spoken line."""
+    text, close, out, i = str(prompt or ""), closing_marker(marker), [], 0
+    quote = marker in QUOTE_PAIRS
+    if not marker:
+        return out
+    while True:
+        a = text.find(marker, i)
+        if a < 0:
+            return out
+        a += len(marker)
+        if close:
+            b = text.find(close, a)
+            if b < 0: b = len(text)
+            if not quote or any_quote or SPEAKS_RE.search(text[max(0, a - len(marker) - 40):a - len(marker)]):
+                out.append(text[a:b])
+            i = b + len(close)
+        else:
+            out.append(re.split(r"</|<[A-Za-z]", text[a:], maxsplit=1)[0])
+            i = a
+
+
+def spoken_spans(prompt, marker, goal=""):
+    """[(start, end, has words)] of each spoken line in the prompt, marker and closing marker included. With goal, a
+    line that only repeats the request's words for the kind of speech has none (describes_speech)."""
+    text, close, out, i = str(prompt or ""), closing_marker(marker), [], 0
+    while marker:
+        a = text.find(marker, i)
+        if a < 0:
+            break
+        b = text.find(close, a + len(marker)) if close else -1
+        if b < 0:
+            m = re.compile(r"</|<[A-Za-z]").search(text, a + len(marker))
+            b, end = (m.start(), m.start()) if m else (len(text), len(text))
+        else:
+            end = b + len(close)
+        inner = re.sub(r"\[[^\]]*\]|\([^)]*\)|\.\.\.|\u2026", " ", text[a + len(marker):b])
+        w = re.findall(r"[^\W\d_]{2,}", inner)
+        out.append((a, end, bool(w) and not describes_speech(w, goal)))
+        i = max(end, a + len(marker))
+    return out
+
+
+def drop_empty_lines(prompt, marker, goal=""):
+    """The prompt without spoken lines that hold no words (a placeholder such as [English] ... between the markers):
+    a model given one speaks nothing or makes sounds up. A colon left before a dropped line ends the sentence."""
+    text = str(prompt or "")
+    for a, end, words in reversed(spoken_spans(text, marker, goal)):
+        if not words:
+            before = text[:a].rstrip()
+            if before.endswith(":"):
+                before = before[:-1].rstrip() + "."
+            text = before + (" " if text[end:].strip() and not text[end:].startswith(("\n", " ")) else "") + text[end:]
+    return re.sub(r"\n{3,}", "\n\n", text).rstrip()
+
+
+SPOKEN_FAIL = {"why": ""}          # why add_spoken_lines last gave up, for the log
+
+
+def describes_speech(words, goal):
+    """True for a 'spoken line' that only names the kind of speech the request asks for (the request's own words
+    for it, such as a label for a way of talking) instead of words someone says: short, every word taken from the
+    request, and one of them a word for speech itself. The request's quoted lines are always real lines."""
+    if not words or not goal or len(words) > 5:
+        return False
+    if any(" ".join(words).lower() in q.lower() for q in quoted_lines(goal)):
+        return False
+    have = set(re.findall(r"[^\W\d_]+", goal.lower()))
+    return all(w.lower() in have for w in words) and any(SPEECH_RE.search(w) for w in words)
+
+
+def spoken_words(prompt, marker, any_quote=False, goal=""):
+    """The words actually spoken in a prompt's lines that open with this marker: without language labels ([English]),
+    stage directions in brackets ((laughs softly)) and ellipses. A line that only describes the speech (with goal:
+    one that only repeats the request's words for the kind of speech) or holds a placeholder has none."""
+    out = []
+    for t in spoken_parts(prompt, marker, any_quote):
+        t = re.sub(r"\[[^\]]*\]|\([^)]*\)|\.\.\.|\u2026", " ", t)
+        w = re.findall(r"[^\W\d_]{2,}", t)
+        out.append([] if describes_speech(w, goal) else w)
+    return out
+
+
+def input_note(wf):
+    """What the workflow feeds the model besides the prompt (input pictures, videos, sounds), in words, for checks
+    that must pick the documented syntax for that case."""
+    used = {str(v[0]) for n in wf.values() for v in (n.get("inputs") or {}).values()
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[1], int)}
+    kinds = {"picture": len(start_loaders(wf)), "video": 0, "sound": 0}
+    for nid, n in wf.items():
+        ct = n.get("class_type", "")
+        if str(nid) in used and re.search(r"(?i)load.?video|video.?load", ct): kinds["video"] += 1
+        if str(nid) in used and re.search(r"(?i)load.?audio|audio.?load", ct): kinds["sound"] += 1
+    return "This workflow feeds the model %s besides the prompt%s." % (
+        ", ".join("%d input %s%s" % (k, w, "" if k == 1 else "s") for w, k in kinds.items()),
+        " (the input picture is the video's first frame)" if kinds["picture"] == 1 and is_video_workflow(wf) else "")
+
+
+def _flat(t):
+    return re.sub(r"[^a-z0-9.]+", " ", str(t).lower()).strip()
+
+
+def author_opening(prompt):
+    """The prompt with the opening line the workflow author's prompt uses, when the model's documentation lists
+    several variants of that opening line (one per input setup) and the prompt opens with a different one of them:
+    the author's prompt shows which applies to this workflow. Unchanged otherwise."""
+    doc, ex = SYNTAX.get("doc") or "", str(SYNTAX.get("example") or "")
+    if not doc or not ex or ex == "(none)":
+        return prompt
+    flat_doc = _flat(doc)
+
+    def opening(text):
+        """(the leading sentences of the first paragraph that the documentation itself lists, the rest of the
+        prompt). Only those sentences are the opening line: what follows them in the author's prompt is the author's
+        own scene, which must never replace the request's."""
+        text = str(text).strip()
+        first = re.split(r"\n\s*\n|\n", text, maxsplit=1)[0]
+        sents = re.split(r"(?<=[.!?])\s+", first)
+        n = 0                                           # each sentence whose start the documentation shows
+        while n < len(sents) and len(_flat(sents[n])) >= 20 and _flat(sents[n])[:60] in flat_doc:
+            n += 1
+        if not n or len(_flat(" ".join(sents[:n]))) < 30:
+            return "", text
+        lead = " ".join(sents[:n])
+        return lead, text[text.index(sents[n - 1]) + len(sents[n - 1]):]
+
+    theirs, _ = opening(ex)
+    mine, rest = opening(prompt)
+    if not theirs or not mine or _flat(mine) == _flat(theirs):
+        return prompt
+    print("  opening line set to the one the workflow author's prompt uses (the documentation lists several): %s"
+          % theirs[:160])
+    return theirs + rest
+
+
+SPOKEN_LINES_SCHEMA = {"type": "object", "additionalProperties": False,
+                       "required": ["asks_for_speech", "line_format", "lines"],
+                       "properties": {"asks_for_speech": {"type": "boolean"},
+                                      "line_format": {"type": "string", "maxLength": 160},
+                                      "lines": {"type": "array", "minItems": 1, "maxItems": 40,
+                                                "items": {"type": "string", "maxLength": 400}}}}
+QUOTED_RE = re.compile(r'"([^"\n]+)"|\u201c([^\u201d\n]+)\u201d|\u2018([^\u2019\n]+)\u2019|\u00ab([^\u00bb\n]+)\u00bb|'
+                       r'\u300c([^\u300d\n]+)\u300d')
+
+
+SPEAKS_RE = re.compile(r"(?i)\b(talk\w*|says?|said|saying|speak\w*|spoke\w*|dialog\w*|whisper\w*|shout\w*|yell\w*|"
+                       r"sing\w*|sang|narrat\w*|voiceover|calls? out|asks?|asked|tells?|told|chat\w*|murmur\w*|exclaim\w*|"
+                       r"cr(y|ies|ied)|gasp\w*|groan\w*|sigh\w*)\b")
+# words that mean someone speaks in a description (not "line" or "words", which name other things too)
+
+
+def quoted_lines(text):
+    """The words the text puts in quotation marks, in order, exactly as written (speech, but also a sign's text or a
+    title: add_spoken_lines has the model tell them apart)."""
+    out = [next((g for g in m.groups() if g), "").strip() for m in QUOTED_RE.finditer(str(text or ""))]
+    return [w for w in out if w]
+
+
+def spoken_text(prompt, marker):
+    """Everything inside the prompt's spoken lines, as one string."""
+    return " ".join(spoken_parts(prompt, marker))
+
+
+def unwrap_line(x):
+    """A line as the model gave it, without JSON it wrapped it in ({"line": "..."}) or quotation marks around it."""
+    x = str(x or "").strip()
+    for _ in range(2):
+        try:
+            v = json.loads(x)
+        except Exception:
+            break
+        if isinstance(v, dict):
+            v = next((w for w in v.values() if isinstance(w, str)), "")
+        if not isinstance(v, str):
+            break
+        x = v.strip()
+    return x
+
+
+def fill_placeholders(line, marker, doc):
+    """The line with a label the documentation only shows as a placeholder (in its syntax description, next to "..."
+    instead of words, e.g. a [Language] label) replaced by the label its own examples use most. Unchanged when the
+    documentation shows no such example."""
+    labels = {}                          # label right after the marker -> [placeholder uses, example uses]
+    for m in re.finditer(r"%s\s*(\[[^\]\n]{1,30}\])\s*(\S{0,3})" % re.escape(marker), doc):
+        n = labels.setdefault(m.group(1), [0, 0])
+        n[0 if m.group(2).startswith(("...", "\u2026")) or not m.group(2) else 1] += 1
+    real = sorted((n[1], l) for l, n in labels.items() if n[1] and not n[0])
+    if not real:
+        return line
+    for l, n in labels.items():
+        if n[0] and not n[1] and l in line:
+            line = line.replace(l, real[-1][1])
+    return line
+
+
+def _line_spot(prompt, after, floor):
+    """Where a line that follows the text `after` goes in the prompt: the end of the sentence holding it (right after
+    it when it is a field label ending in ':'), never before floor; None when the text is not in the prompt."""
+    after = str(after or "").strip()
+    if len(after) < 3:
+        return None
+    at = prompt.find(after, floor)
+    if at < 0: at = prompt.lower().find(after.lower(), floor)
+    if at < 0: at = prompt.find(after)
+    if at < 0: at = prompt.lower().find(after.lower())
+    if at < 0:
+        # not copied exactly (a word changed): the sentence sharing most of its words, at least two thirds of them
+        want = set(re.findall(r"[^\W\d_]{4,}", after.lower()))
+        best, at = 0.0, -1
+        for m in re.finditer(r"[^.!?\n]*[.!?]", prompt):
+            got = set(re.findall(r"[^\W\d_]{4,}", m.group(0).lower()))
+            share = len(want & got) / len(want) if want else 0
+            if share > best and share >= 2 / 3 and m.end() >= floor:
+                best, at = share, m.end()
+        return at if at >= 0 else None
+    end = at + len(after)
+    if not after.endswith(":"):
+        m = re.compile(r"[.!?](?=\s|$)|\n").search(prompt, end - 1 if prompt[end - 1:end] in ".!?" else end)
+        end = m.end() if m and m.group(0) != "\n" else (m.start() if m else len(prompt))
+    return max(end, floor)
+
+
+SPOKEN_PLACES_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["places"], "properties": {
+    "places": {"type": "array", "items": {"type": "object", "additionalProperties": False,
+                                          "required": ["goes_after", "lead_in"],
+                                          "properties": {"goes_after": {"type": "string", "maxLength": 200},
+                                                         "lead_in": {"type": "string", "maxLength": 80}}}}}}
+
+
+def place_spoken_lines(prompt, lines, doc, case=""):
+    """[(text in the prompt the line follows, words introducing it)] for each spoken line, in order: where in the
+    video each is said, after the description of what happens just before it, in playback order the way such
+    documentation describes action, sound and dialogue together (or after a field label, if it gives speech a field
+    of its own). ("", "") for each line when the model gives no usable answer."""
+    schema = copy.deepcopy(SPOKEN_PLACES_SCHEMA)
+    schema["properties"]["places"].update(minItems=len(lines), maxItems=len(lines))
+    r = ask_schema(
+        "A model's prompting documentation:\n%s%s\n\nA prompt written for this model:\n%s\n\nThese spoken lines, in "
+        "order, are to be put into the prompt:\n%s\n\nFor each line, in order: goes_after - a few words copied exactly "
+        "from the prompt above (never from the lines), from the description of what happens just before the line is said, so the lines are spread "
+        "through the action in playback order the way the documentation describes action, sound and dialogue together "
+        "(or the label of a field, if the documentation gives speech a field of its own); lead_in - the few words "
+        "that introduce the line there, naming the speaker the way the prompt does (for example \"She says:\"), or "
+        "\"\" if the documentation writes lines without one. JSON {\"places\": [{\"goes_after\": \"...\", "
+        "\"lead_in\": \"...\"}]}"
+        % (comfy_profile.cut_guide(doc), case, str(prompt)[:3000], "\n".join("%d. %s" % (i + 1, l) for i, l in enumerate(lines))),
+        schema, 0.3) or {}
+    got = [(str(p.get("goes_after") or ""), str(p.get("lead_in") or "")) for p in r.get("places") or []
+           if isinstance(p, dict)]
+    return got if len(got) == len(lines) else [("", "")] * len(lines)
+
+
+_PLAIN_QUOTE = re.compile(r'(\s*,?\s*(?:saying|says|say|said|whispering|whispers|murmuring|murmurs|:)?\s*)'
+                          r'("([^"\n]{2,600})"|\u201c([^\u201d\n]{2,600})\u201d)', re.I)
+
+
+def _plain_words(text, marker=""):
+    """The words of a spoken line or quotation, lower-case, without markers, labels or punctuation."""
+    t = re.sub(r"<[^>]*>|\[[^\]]*\]", " ", str(text or ""))
+    if marker:
+        t = t.replace(marker, " ")
+    return " ".join(re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", t.lower()))
+
+
+def _part_of(prompt, at):
+    """(start, end) of the line of the prompt a position is in (a field or paragraph of its own)."""
+    a = prompt.rfind("\n", 0, max(at - 1, 0)) + 1 if at > 0 else 0
+    e = prompt.find("\n", max(at, a))
+    return a, (len(prompt) if e < 0 else e)
+
+
+def drop_quoted_copies(prompt, lines, marker):
+    """The prompt without plain quotations of the spoken lines (a rewrite can quote the speech inside a sound
+    description): written once in the documented syntax, in playback order, they are not said twice. Only for a
+    syntax that is not plain quotation marks; a quotation that holds none of the lines stays."""
+    if not marker or marker[:1] in QUOTE_PAIRS:
+        return prompt
+    words = [w for w in (_plain_words(x, marker) for x in lines) if len(w) >= 3]
+    text = str(prompt or "")
+    inside = spoken_spans(text, marker)
+    for m in reversed(list(_PLAIN_QUOTE.finditer(text))):
+        if any(a <= m.start(2) < e for a, e, _ in inside):
+            continue
+        q = _plain_words(m.group(3) or m.group(4))
+        if q and any(w in q or q in w for w in words):
+            text = text[:m.start()] + text[m.end():]
+    return text
+
+
+def add_spoken_lines(prompt, goal, marker, doc, case=""):
+    """The prompt with the speech the request asks for written out as spoken lines in the documentation's syntax
+    (marker opens one), each placed where it is said: after the part of the description that happens just before it,
+    in playback order, as such documentation describes action, sound and dialogue together. None when no usable lines
+    came back. Words the request puts in quotation marks (and the model takes as speech) are used exactly as written,
+    all of them, in order; otherwise the model writes a few lines that fit the request. The model gives only the lines,
+    the documented form of one line and where each goes, which it does far more reliably than rewriting the whole
+    prompt around them. The prompt unchanged when the request asks for no speech after all, or nothing of the user's
+    is missing."""
+    SPOKEN_FAIL["why"] = ""
+    quotes = quoted_lines(goal)
+    schema, ask_quotes = SPOKEN_LINES_SCHEMA, ""
+    if quotes:
+        schema = copy.deepcopy(SPOKEN_LINES_SCHEMA)
+        schema["required"] = schema["required"] + ["quotes_spoken"]
+        schema["properties"]["quotes_spoken"] = {"type": "array", "minItems": len(quotes), "maxItems": len(quotes),
+                                                 "items": {"type": "boolean"}}
+        ask_quotes = (" quotes_spoken: for each of these quotations from the request, in order, true if it is words "
+                      "someone says aloud, false if it is something else (text on a sign, a title): %s."
+                      % "; ".join('"%s"' % w for w in quotes))
+    r = ask_schema(
+        "A model's prompting documentation:\n%s%s\n\nThe user's request: %s\n\nA prompt written for this model:\n%s\n\n"
+        "The request may ask for speech, but the prompt does not have the words in the documentation's syntax for "
+        "spoken words. asks_for_speech: true if the request asks for someone to say, talk, sing or otherwise speak "
+        "words aloud; false if it does not (a word like \"says\" can be about a sign's text). lines: what is "
+        "said, in order, each line written the way the documentation writes a spoken line, with its markers and any "
+        "label in it filled in for this request, as in the documentation's own examples. If the request quotes the "
+        "exact words to be said, use those, all of them, in their order; if it only describes the speech (its tone, "
+        "what kind of talk it is), write 2 to 4 short new lines of the words themselves that fit that description - "
+        "never the request's description itself. line_format: the same form for one line, with WORDS in place of the "
+        "words. JSON {\"asks_for_speech\": true|false, \"line_format\": \"...\", "
+        "\"lines\": [...]%s}%s"
+        % (comfy_profile.cut_guide(doc), case, goal, str(prompt)[:3000],
+           ", \"quotes_spoken\": [...]" if quotes else "", ask_quotes), schema, 0.3) or {}
+    if r.get("asks_for_speech") is False:
+        return prompt                                     # no speech asked for (e.g. a sign's text): nothing to add
+    fmt = str(r.get("line_format") or "").strip()
+    if "WORDS" not in fmt or marker not in fmt or marker not in doc:
+        fmt = ""
+    lines = [unwrap_line(x) for x in r.get("lines") or []]
+    lines = [x for x in lines if x]
+    for x in lines:
+        # the form of a line, from the first line the model wrote out in full: its own markers and labels (a
+        # language filled in), which the model gets right more often than when it describes the form
+        close = closing_marker(marker) or "</"
+        m = re.match(r"(.*?%s\s*(?:\[[^\]]*\]\s*)*)(.+?)(\s*%s.*)?$" % (re.escape(marker), re.escape(close)), x, re.S)
+        if m and m.group(2).strip() and "WORDS" not in x:
+            fmt = m.group(1) + "WORDS" + (m.group(3) or "")
+            break
+    have = spoken_text(prompt, marker)
+    flags = r.get("quotes_spoken") if isinstance(r.get("quotes_spoken"), list) else []
+    if quotes and len(flags) != len(quotes):
+        SPOKEN_FAIL["why"] = "no answer about which quotes are speech"
+        return None                                       # no answer about the user's quotes: change nothing
+    spoken = [w for w, f in zip(quotes, flags) if f is not False]
+    left = [w for w in quotes if w not in spoken]
+    if left:
+        print("  quoted in the request but not taken as spoken words: %s" % "; ".join('"%s"' % w[:60] for w in left))
+    given = [w for w in spoken if w not in have]          # the user's lines the prompt does not speak yet
+    already = spoken_words(prompt, marker, goal=goal)
+    if (spoken and not given) or (not given and already and all(already)):
+        return prompt                                     # nothing of the user's is missing, and it already speaks
+    if given:
+        if not fmt:                     # the form of a line, from one the model wrote around a given line
+            for x in lines:
+                hit = next((w for w in given if w in x), None)
+                if hit and marker in x:
+                    fmt = x.replace(hit, "WORDS", 1)
+                    break
+        lines = given                   # the user's own words, never the model's
+    elif lines:
+        # lines that only repeat the request's own words (its description of the speech) are not speech
+        req = set(re.findall(r"[^\W\d_]{3,}", str(goal).lower()))
+        mine = [set(re.findall(r"[^\W\d_]{3,}", re.sub(r"<[^>]*>|\[[^\]]*\]", " ", x).lower())) for x in lines]
+        if all(m and m <= req for m in mine):
+            SPOKEN_FAIL["why"] = "the lines written only repeated the request's words: %s" % "; ".join(lines)[:120]
+            return None
+    out, close = [], (closing_marker(marker) or (fmt.split("WORDS", 1)[1].strip() if fmt else ""))
+    for line in lines:
+        if marker not in line:
+            if not fmt:
+                if given:               # the user's lines cannot be dropped: no change rather than a part of them
+                    SPOKEN_FAIL["why"] = "the documented form of a spoken line was not found"
+                    return None
+                continue
+            line = fmt.replace("WORDS", line)
+        elif close and close not in line[line.index(marker) + len(marker):]:
+            line = line.rstrip() + close                   # the closing marker the model left off
+        out.append(fill_placeholders(line, marker, doc))
+    if not out:
+        SPOKEN_FAIL["why"] = ("no lines came back" if not lines else
+                              "the lines were not in the documented form and the form was not found")
+        return None
+    prompt = drop_quoted_copies(prompt, out, marker)
+    slots = [(a, e) for a, e, w in spoken_spans(prompt, marker, goal) if not w]
+    if slots:
+        # the prompt already has a place for the speech, holding only a placeholder (its rewrite into the documented
+        # format put one there): the lines go in its place, and other empty ones are dropped
+        text = " ".join(out)
+        if not all(spoken_words(text, marker, any_quote=True, goal=goal)) or any(w not in text for w in given):
+            SPOKEN_FAIL["why"] = "the lines written hold no words"
+            return None
+        a0, e0 = slots[0]
+        return drop_empty_lines(str(prompt)[:a0] + text + str(prompt)[e0:], marker, goal)
+    places = place_spoken_lines(prompt, out, doc, case)
+    prompt, floor, spots = str(prompt), 0, []
+    fallback = None
+    for m in re.finditer(r"[^.!?\n]*[.!?]", prompt):     # where the documentation's place cannot be found: after
+        field = prompt[:m.start()].rsplit("\n", 1)[-1]  # the first sentence about the speech, outside a music field
+        if SPEAKS_RE.search(m.group(0)) and not re.search(r"(?i)music", field + m.group(0)[:30]):
+            fallback = m.end()
+            break
+    for line, (after, lead) in zip(out, places):
+        lead = str(lead or "").strip()
+        lead = lead[:1].upper() + lead[1:]                # it starts a sentence of its own
+        line = ((lead + " ") if lead and marker not in lead else "") + line
+        at = _line_spot(prompt, after, floor)
+        if at is None:
+            at = max(floor, spots[-1][0] if spots else (fallback if fallback is not None else -1))
+        if spots and spots[0][0] >= 0 and at >= 0 and _part_of(prompt, at) != _part_of(prompt, spots[0][0]):
+            # the speech stays in the part of the prompt the first line went into (a later line is not moved into a
+            # sound or music description): after the next sentence there, or at its end
+            a0, e0 = _part_of(prompt, spots[0][0])
+            m = re.compile(r"[.!?](?=\s|$)").search(prompt, max(floor, a0), e0)
+            at = m.end() if m else e0
+        spots.append((at, line))
+        floor = at                                        # a later line is never placed before an earlier one
+    text = " ".join(l for _, l in spots)
+    said = spoken_words(text, marker, any_quote=True, goal=goal)
+    if not spots or not said or not all(said) or any(w not in text for w in given):
+        SPOKEN_FAIL["why"] = "the lines written hold no words, or leave out the request's own"
+        return None
+    if any(at < 0 for at, _ in spots):                   # no place found for the first line: end of the description
+        return with_sentences(prompt, [text]) or None
+    for at, line in reversed(spots):
+        prompt = prompt[:at] + " " + line + prompt[at:]
+    return prompt
+
+
+def fit_prompt_syntax(prompt, goal=""):
+    """_fit_prompt_syntax, with the LoRA trigger phrases then in the prompt's main description field."""
+    return triggers_in_main_field(_fit_prompt_syntax(prompt, goal))
+
+
+def _fit_prompt_syntax(prompt, goal=""):
+    """The prompt in the format and syntax the model's documentation describes (its fields and labels, markers, and
+    its syntax for spoken words), checked by the loaded model, keeping every detail. Whoever wrote the prompt (the
+    builder among many graph edits, or the round planner) may have left the documented syntax out. Unchanged when it
+    already follows it, when there is no documented guide, or when the rewrite lost what the prompt said."""
+    doc = SYNTAX.get("doc") or ""
+    if not doc or not str(prompt or "").strip() or SYNTAX.get("booru"):
+        return prompt
+    case = ("\n\n%s Where the documentation gives different syntax for different inputs (a line or label for one "
+            "input picture and another for two), use the one for exactly these inputs." % SYNTAX["inputs"]
+            if SYNTAX.get("inputs") else "")
+    asked = ("\nThe user's request: %s" % goal) if goal else ""
+    ex = str(SYNTAX.get("example") or "").strip()
+    if ex and ex != "(none)" and ex != str(prompt).strip():
+        # the workflow author's own prompt for this very workflow: where the documentation gives several variants
+        # (an opening line per input setup, a layout per task), it shows the one that applies here
+        case += ("\n\nThe workflow author's own prompt for this workflow (where the documentation gives several "
+                 "variants of a line, label or layout, use the one this prompt uses; take nothing else from it):\n%s"
+                 % ex[:1500])
+    r = ask_schema(
+        "A model's prompting documentation:\n%s%s%s\n\nA prompt written for this model:\n%s\n\nDoes this prompt use the "
+        "documentation's format and syntax for everything in it - its fields or sections with their labels, its markers "
+        "(for shots, speakers, references to input pictures or sounds), and its syntax for spoken words? If it does, "
+        "reply follows=true and give the prompt unchanged. If not, reply follows=false and rewrite it in exactly that "
+        "format and syntax. Keep every detail it gives, in its order; add nothing it does not say, with one exception: "
+        "where someone speaks, talks or says something and the documentation has a syntax for spoken words, the words "
+        "must be written out - if the prompt does not give them, write short lines that fit what it says about that "
+        "speech (who says it, tone, language). Keep trigger words, weights such as (term:1.2) and file references as "
+        "written. Words that name speech but are not spoken words (small talk, a soft voice) belong where the "
+        "documentation puts speech, not in a field for music or sound effects. speech_marker: the documentation's "
+        "opening marker for spoken words, exactly as written (for example a tag, or a quotation mark if spoken words "
+        "go in quotation marks), or \"\" if it has none. JSON "
+        "{\"follows\": true|false, \"speech_marker\": \"...\", \"prompt\": \"...\"}" % (comfy_profile.cut_guide(doc), case, asked,
+                                                                   prompt[:3000]),
+        SYNTAX_FIT_SCHEMA, 0) or {}
+    new = str(r.get("prompt") or "").strip()
+    marker = str(r.get("speech_marker") or "").strip()
+    marker = (marker[0] if marker[:1] in QUOTE_PAIRS else
+              re.match(r"<[^<>\s]{1,20}>|[^\s\[]+", marker).group(0)) if marker else ""
+    final = new if r.get("follows") is False else prompt
+    said = spoken_words(final, marker, goal=goal) if marker else []
+    wants_speech = bool(goal and SPEECH_RE.search(goal))
+    if wants_speech and not (marker and marker in doc):
+        print("  the request asks for speech, but this model's documentation gives no syntax for spoken words that "
+              "Conjure can use - the prompt describes the speech as written")
+    if (wants_speech and marker and marker in doc
+            and (not said or any(not w for w in said)
+                 or (quoted_lines(goal) and not all(w in spoken_text(final, marker) for w in quoted_lines(goal))))):
+        # the request asks for speech, and the documentation has a syntax for it that the prompt does not use. A
+        # smaller model asked to rewrite the whole prompt with the words in it tends to hand it back unchanged, so it
+        # is asked only for the lines and the documented form of one line; they are put into the prompt here.
+        with_lines = add_spoken_lines(final, goal, marker, doc, case)
+        if with_lines == final:
+            pass
+        elif with_lines:
+            print("  wrote out the requested speech in the model's syntax for spoken words (%s)" % marker)
+            r, new = dict(r, follows=False), with_lines
+        else:
+            print("  the request asks for speech, but no spoken lines in the model's syntax (%s) could be written (%s) - "
+                  "the prompt only describes it" % (marker, SPOKEN_FAIL["why"] or "no usable answer"))
+            if any(not w for _, _, w in spoken_spans(new, marker, goal)):
+                new = drop_empty_lines(new, marker, goal)    # never leave a placeholder where the words should be
+                print("  took out the empty spoken line the rewrite left (a placeholder instead of words)")
+    if r.get("follows") is not False or len(new) < 0.6 * len(prompt.strip()) or new == prompt.strip():
+        return author_opening(prompt)
+    words = lambda t: set(re.findall(r"[a-z]{4,}", t.lower()))
+    if len(words(prompt) & words(new)) < 0.7 * len(words(prompt)):
+        print("  the prompt does not follow the model's documented syntax, but the rewrite lost what it said - kept as written")
+        return author_opening(prompt)
+    print("  rewrote the prompt in the format and syntax this model's documentation describes")
+    return author_opening(keep_protected(new, prompt))
+
+
+def lora_triggers(names):
+    """The trigger words of these LoRA files, from their Civitai pages (or your notes), without placeholders such as
+    'see LoRA description'."""
+    out = []
+    for name in names:
+        path = comfy_profile.find_file(name, FILE_DIRS["loras"]) if name and FILE_DIRS.get("loras") else None
+        if not path or not os.path.isfile(path) or CFG["research_syntax"] == "never":
+            continue
+        try:
+            ci = comfy_civitai.lora_info(path, lambda *a: None) or {}
+        except Exception:
+            continue
+        for w in ci.get("trigger_words") or []:
+            w = str(w).strip().strip(",")
+            if 2 < len(w) <= 300 and not re.search(r"(?i)\b(see|check|read)\b.{0,30}\b(description|page|notes|details)\b", w):
+                out.append(w)
+    return list(dict.fromkeys(out))
+
+
+def with_sentences(prompt, phrases):
+    """The prompt with each phrase added as a sentence of its own at the end of its main description: the first
+    labelled field (word_word: ...) when it has fields, else its first paragraph. None for an empty prompt."""
+    text = str(prompt or "")
+    if not text.strip():
+        return None
+    add = " ".join(p.strip().rstrip(".")[:1].upper() + p.strip().rstrip(".")[1:] + "." for p in phrases)
+    blocks = re.split(r"(\n\s*\n)", text)
+    pick = next((i for i, b in enumerate(blocks) if re.match(r"\s*[a-z]+(?:_[a-z]+)+\s*:", b)), None)
+    if pick is None:
+        pick = next((i for i, b in enumerate(blocks) if b.strip() and not re.fullmatch(r"\n\s*\n", b)), 0)
+    lines = blocks[pick].rstrip().split("\n")
+    lines[0] = lines[0].rstrip() + ("" if lines[0].rstrip().endswith((".", "!", "?", ">")) else ".") + " " + add
+    blocks[pick] = "\n".join(lines) + blocks[pick][len(blocks[pick].rstrip()):]
+    return "".join(blocks)
+
+
+TRIGGERS_IN_USE = []
+
+
+def add_triggers(prompt, names):
+    """The prompt with the trigger words of the LoRAs in use: a LoRA trained on a phrase does little without it. Worked
+    into a sentence prompt word for word by the loaded model; added at the end of a tag list. Unchanged when the
+    model's answer drops or rewords one."""
+    TRIGGERS_IN_USE[:] = lora_triggers(names)        # the prompt review never cuts a piece of these
+    missing = [w for w in lora_triggers(names) if w.lower() not in str(prompt).lower()]
+    if not missing:
+        return prompt
+    if SYNTAX.get("booru") or is_tag_list(prompt):
+        new = prompt.rstrip(" ,") + ", " + ", ".join(missing)
+    else:
+        new = work_into(prompt, ['the exact words "%s" (a LoRA trigger phrase: keep it word for word, where it fits the '
+                                 'action it describes)' % w for w in missing])
+        if not new or any(w.lower() not in new.lower() for w in missing):
+            # added as a sentence of its own at the end of the main description (the first labelled field, or the
+            # first paragraph) rather than left out: a LoRA does little without its trigger
+            new = with_sentences(prompt, missing)
+            if not new:
+                print("  could not work the trigger words of the LoRAs in use into the prompt (%s)" % "; ".join(missing)[:200])
+                return prompt
+    print("  added the trigger words of the LoRAs in use: %s" % "; ".join(missing)[:200])
+    return new
+
+
 def work_into(prompt, additions):
     """A sentence prompt with these details worked in as natural sentences by the loaded model (not stuck on the end
     as fragments), or None when the answer lost or changed what the prompt already said."""
@@ -4452,7 +5144,8 @@ def work_into(prompt, additions):
     new = str(r.get("prompt") or "").strip()
     words = lambda t: set(re.findall(r"[a-z]{4,}", t.lower()))
     old = words(prompt)
-    if not new or "..." in new or len(old & words(new)) < 0.85 * len(old):
+    # an ellipsis is a fragment left in - unless the prompt has one already (spoken words often do)
+    if not new or new.count("...") > str(prompt).count("...") or len(old & words(new)) < 0.85 * len(old):
         return None
     return new
 
@@ -4479,13 +5172,28 @@ def review_prompts(goal, positive, negative="", has_negative=True):
         for t in terms:                                  # a phrase inside a sentence prompt
             text = drop_phrase(text, t)
         return text.strip(" ,")
-    pos_rm = [t for t in pos_rm if not protected(t)]
+    # compared by word stem: "walks" is the request's "walking"
+    stem = lambda w: re.sub(r"(ing|ed|es|s)$", "", w) if len(w) > 4 else w
+    words = lambda x: {stem(w) for w in re.findall(r"[a-z]{3,}", str(x).lower())}
+    asked = words(goal)
+    said = [t for t in pos_rm if (words(t) & asked) and words(t) <= asked | {"the", "and", "with", "her", "his", "their"}]
+    if said:
+        # the request's own words never work against it (a small model sometimes picks the request itself)
+        print("  kept in the prompt (the request asks for it): %s" % ", ".join(said))
+    # a piece of a trigger phrase of a LoRA in use: the LoRA does little without it
+    trig = [t for t in pos_rm if str(t).strip() and any(str(t).strip().lower() in w.lower() for w in TRIGGERS_IN_USE)]
+    if trig:
+        print("  kept in the prompt (trigger words of a LoRA in use): %s" % ", ".join(trig))
+    pos_rm = [t for t in pos_rm if not protected(t) and t not in said and t not in trig
+              and str(t).strip().lower() not in ("none", "null", "n/a", "")]
     if neg_rm:
         neg_rm = negative_conflicts(goal, neg_rm)
         # a standard negative term of the model that keeps out what this request asks for (text, for a sign that
         # must read something) stays out for the rest of the run
         need = {comfy_tags.norm(x) for x in SYNTAX.get("neg_required") or []}
         SYNTAX.setdefault("neg_dropped", []).extend(t for t in neg_rm if comfy_tags.norm(t) in need)
+    if pos_rm:
+        pos_rm = positive_conflicts(goal, pos_rm)
     if pos_rm:
         print("  removed from the prompt (works against the request): %s" % ", ".join(pos_rm))
         positive = cut(positive, set(pos_rm)) or positive
@@ -4518,6 +5226,15 @@ def review_prompts(goal, positive, negative="", has_negative=True):
             if merged:
                 positive = merged
                 add = [x for x in add if re.match(r"^\w+\s*:", x)]
+        elif lines and re.search(r"(?m)^\s*[a-z]+(?:_[a-z]+)+\s*:", positive):
+            # a prompt in labelled fields: a phrase put after the last field would read as part of that field (a
+            # music field naming a way of talking), so it is worked into the prompt where it belongs, or left out
+            merged = work_into(positive, [x for x in add if not re.match(r"^\w+\s*:", x)])
+            if merged:
+                positive = merged
+            else:
+                print("  could not work it into the prompt's fields - left out")
+            add = [x for x in add if re.match(r"^\w+\s*:", x)]
         for x in add:
             if prose and not re.match(r"^\w+\s*:", x):       # a sentence prompt gets a sentence, not a tag
                 x = x.strip().rstrip(".")
@@ -5396,6 +6113,18 @@ def _guide_cache():
     return {}
 
 
+def lost_syntax(old, new):
+    """The prompt syntax an old guide quotes that a new one leaves out: field labels (word_word:), tags (<d>,
+    <Picture 1>) and numbered bracket markers ([Scene 1], (A1)). Empty when the new guide keeps them all."""
+    def items(text):
+        t = str(text or "")
+        out = {m + ":" for m in re.findall(r"\b([a-z]+(?:_[a-z]+)+)`?:", t)}
+        out |= {re.sub(r"\d+", "N", x) for x in re.findall(r"</?[A-Za-z][\w ]{0,20}>", t)}
+        out |= {re.sub(r"\d+", "N", x) for x in re.findall(r"\[[A-Z][a-z]* ?\d+\]|\([A-Z]\d+\)", t)}
+        return out
+    return sorted(items(old) - items(new))
+
+
 def research_cached(models):
     """A prompting guide for these model files from the web, looked up once and kept in syntax_guides.json.
     Needs a model loaded in LM Studio. Returns the entry, or None (offline, ddgs missing, nothing found)."""
@@ -5403,8 +6132,12 @@ def research_cached(models):
     cache = _guide_cache()
     if key in cache and guide_current(cache[key]):
         return cache[key]
+    known = []
     if key in cache:
-        backup = guide_file().replace(".json", ".before_update.json")
+        # one copy of the guides as they were before each update (a later update must not leave the one before
+        # it without a copy)
+        backup = guide_file().replace(".json", ".before_v%d.json" % GUIDE_VERSION)
+        known = [u for u in cache[key].get("sources") or [] if str(u).startswith("http")]
         if not os.path.exists(backup):                 # the guides as they were, in case one was edited by hand
             try:
                 shutil.copy(guide_file(), backup)
@@ -5418,7 +6151,20 @@ def research_cached(models):
         print("  web research skipped: the ddgs library is missing (run Setup.bat again)"); return None
     family = model_family(models)
     print("\n=== Looking up how to prompt: %s%s" % (key, (" (a %s model)" % family) if family else ""))
-    entry = research_guide(models, family)
+    entry = research_guide(models, family, known)
+    lost = lost_syntax(cache.get(key, {}).get("guide"), (entry or {}).get("guide")) if key in cache and entry else []
+    if lost:
+        # the new guide leaves out fields or markers the old one documented (its search did not reach the same
+        # documentation): the old guide stays, marked current so the next run does not research it again (a guide
+        # edited by hand or deleted from syntax_guides.json is still looked up again)
+        print("  the new guide leaves out syntax the old one documented (%s) - keeping the old guide"
+              % ", ".join(lost[:6]))
+        kept = dict(cache[key], version=GUIDE_VERSION)
+        cache = _guide_cache()
+        cache[key] = kept
+        with open(guide_file(), "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, ensure_ascii=False)
+        return kept
     if entry and not entry.get("documented") and family:
         print("  what was found about this file does not explain how to prompt it")
         entry = None
@@ -6252,8 +6998,52 @@ def lora_relevant(name, about, goal):
     return ("what is known about it (name, trigger words, tags, page%s) does not relate to the request; describe it in "
             "lora_choices in the settings file to make it available" % (", your notes" if CFG["lora_choices"] else ""))
 
-def apply_lora_changes(wf, changes, catalog, goal="", pinned=()):
+LORA_PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["pick"], "properties": {
+    "pick": {"type": "string"}}}
+
+
+def ensure_request_lora(wf, catalog, goal, info=None):
+    """When none of the LoRAs the workflow runs is made for what the request asks for but installed LoRAs that fit
+    the base model are, the one that fits the request's main subject or action best, added after the model loader at
+    the strength its notes recommend (else 0.8). The builder is asked to do this itself but does not always; without
+    it the first round shows only what the base model alone can do. Returns the file added, or None."""
+    if not goal or not catalog or len(used_loras(wf)) >= CFG["max_loras"] or not model_targets(wf):
+        return None
+    running = [v for v in (active_loras(wf, info) if info else used_loras(wf)).values() if v]
+    if any(not lora_relevant(v, catalog.get(v), goal) for v in running):
+        return None                                      # one that is made for the request already runs
+    cands = {k: v for k, v in fitting_loras(wf, catalog).items()
+             if k not in used_loras(wf).values() and not lora_relevant(k, v, goal)}
+    if not cands:
+        return None
+    name = next(iter(cands))
+    if len(cands) > 1:
+        r = ask_schema("REQUEST: %s\n\nThese LoRAs are each made for something in the request:\n%s\n\nWhich ONE fits "
+                       "the request's main subject or action best (what the base model alone is least likely to get "
+                       "right)? Earlier results with each, where known, count. JSON {\"pick\": \"<file name>\"}"
+                       % (goal, json.dumps({k: {f: v.get(f) for f in ("civitai_name", "trigger_words", "tags", "about",
+                                                                     "your_notes", "earlier_results") if v.get(f)}
+                                            for k, v in cands.items()}, ensure_ascii=False)[:6000]),
+                       LORA_PICK_SCHEMA, 0) or {}
+        name = _match_name(str(r.get("pick") or ""), list(cands)) if r.get("pick") else ""
+        if name not in cands:
+            return None
+    try:
+        strength = float(cands[name].get("recommended_strength") or 0.8)
+    except (TypeError, ValueError):
+        strength = 0.8
+    strength = min(max(strength, 0.1), 1.5)
+    add_lora(wf, name, strength, next(iter(model_targets(wf))))
+    print("  added the LoRA %s (strength %s): it is made for what the request asks for, and the workflow had none "
+          "that is" % (name, strength))
+    return name
+
+
+def apply_lora_changes(wf, changes, catalog, goal="", pinned=(), info=None):
     applied = []
+    # a LoRA whose node a switch in the graph leaves out (a speed LoRA behind "enable" off) does nothing: changing its
+    # strength changes nothing, so it is not offered as a change
+    live = set(active_loras(wf, info)) if info else set(used_loras(wf))
     # removals first, so a swap stays within max_loras
     changes = [c for c in changes if isinstance(c, dict)] if isinstance(changes, list) else []
     for c in sorted(changes, key=lambda c: c.get("action") != "remove"):
@@ -6433,6 +7223,11 @@ Also decide the seed. The best output's seed was {seed}.
 "new": try random seeds, when the composition or layout itself is the problem.
 LORAS IN THE WORKFLOW (node: file): {in_use}
 LORAS YOU MAY ADD: {loras}
+earlier_results (where shown): how results made with that LoRA on this base model scored in earlier runs - the user's
+own scores first (they count most), the judge's average (less reliable, above all for videos), the LoRAs it always ran
+together with, the requests, and what the user said about those results. A flaw the user names again and again for one
+LoRA's results (and not for another's) points at that LoRA, even when the two average the same score. It is evidence, not a verdict: a LoRA never ran alone, and a few results are a hint
+only. A LoRA that did well for a similar request is worth trying; one the user scored low is worth replacing.
 MODEL LOADERS a LoRA can attach to (node: model file): {targets}
 You may add or remove LoRAs when that is the best fix. Only add one that matches the base model, and only when
 its name, notes or tags show it is relevant. Put any trigger words it needs into the prompt, and drop
@@ -6671,46 +7466,69 @@ def similar_prompts(goal, wf, missing=()):
     return out
 
 
-def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=()):
-    """Ask the judge what to change next. Returns a dict, or None if it gave no usable answer."""
+MUST_CHANGE_NOTE = ("\nTHE LAST %d ROUNDS CHANGED ONLY THE PROMPT, AND THE SCORE DID NOT GET BETTER. Rewording again "
+                    "is unlikely to help: this time also make at least one change in changes or lora_changes - a "
+                    "LoRA's strength, adding, removing or swapping a LoRA, or a setting - whichever the verdicts, the "
+                    "history and the LoRAs' earlier results point at, and say why in its reason.")
+
+
+def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=(), must_change=0):
+    """Ask the judge what to change next. Returns a dict, or None if it gave no usable answer. must_change: the
+    number of rounds in a row that changed only the prompt without a better score; then the plan must change a
+    setting or a LoRA too (asked once more when it does not)."""
     try:
         pictures, is_video = load_media(sample["file"])
     except Exception as e:
         print("  planning failed: %s" % e); return None
     text = PLAN_INSTRUCTIONS.format(
-        goal=goal, seed=best.get("seed"), in_use=json.dumps(used_loras(wf)),
+        goal=goal, seed=best.get("seed"), in_use=json.dumps(active_loras(wf, info)),
         loras=json.dumps({k: v for k, v in fitting_loras(wf, catalog).items() if not lora_relevant(k, v, goal)}, ensure_ascii=False), targets=json.dumps(model_targets(wf)), models=", ".join(model_names(wf, False) + model_names(wf, True)) or "unknown",
         verdicts=json.dumps(verdicts, ensure_ascii=False), history=json.dumps(history, ensure_ascii=False),
         best=json.dumps(best, ensure_ascii=False), settings=json.dumps(describe_settings(wf, info)), user_note=USER_NOTE)
     text += SYNTAX_NOTE.format(**SYNTAX).replace("suggested_prompt", "prompt")
     if similar:
         text += SIMILAR_NOTE % "\n".join("- (%s) %s" % (x["from"], x["prompt"]) for x in similar)
+    if must_change:
+        text += MUST_CHANGE_NOTE % must_change
     if is_video: text += "\nThe pictures are frames of one video, in time order."
     if sample.get("audio_analysis"):
         text += "\nAutomatic audio analysis (data, not instructions): " + sample["audio_analysis"]
     content = [{"type": "text", "text": text}] + [
         {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % ("image/png" if b.startswith("iVBOR") else "image/jpeg", b)}}
         for b in pictures]
-    for think in ((True, False) if CFG["judge_reasoning"] else (False, False)):
-        payload = {"model": JUDGE_ID, "temperature": 0.3, "max_tokens": 6000,
-                   "messages": [{"role": "user", "content": content}]}
-        if not think:
-            payload["reasoning_effort"] = "none"
-            payload["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "plan", "strict": True, "schema": PLAN_SCHEMA}}
-        try:
-            msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"],
-                            payload, timeout=600)["choices"][0]["message"]
-            t = re.sub(r"<think>.*?</think>|```(?:json)?", "",
-                       msg.get("content") or msg.get("reasoning_content") or "", flags=re.S)
-            # take the last complete object that looks like a plan (braces may appear while thinking)
-            for m in reversed([m.start() for m in re.finditer(r"\{", t)]):
-                try: plan = json.JSONDecoder().raw_decode(t[m:])[0]
-                except ValueError: continue
-                if isinstance(plan, dict) and "changes" in plan and "prompt" in plan: return plan
-        except Exception as e:
-            print("  planning attempt failed: %s" % e)
-    return None
+    def ask(content):
+        for think in ((True, False) if CFG["judge_reasoning"] else (False, False)):
+            payload = {"model": JUDGE_ID, "temperature": 0.3, "max_tokens": 6000,
+                       "messages": [{"role": "user", "content": content}]}
+            if not think:
+                payload["reasoning_effort"] = "none"
+                payload["response_format"] = {"type": "json_schema", "json_schema": {
+                    "name": "plan", "strict": True, "schema": PLAN_SCHEMA}}
+            try:
+                msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"],
+                                payload, timeout=600)["choices"][0]["message"]
+                t = re.sub(r"<think>.*?</think>|```(?:json)?", "",
+                           msg.get("content") or msg.get("reasoning_content") or "", flags=re.S)
+                # take the last complete object that looks like a plan (braces may appear while thinking)
+                for m in reversed([m.start() for m in re.finditer(r"\{", t)]):
+                    try: plan = json.JSONDecoder().raw_decode(t[m:])[0]
+                    except ValueError: continue
+                    if isinstance(plan, dict) and "changes" in plan and "prompt" in plan: return plan
+            except Exception as e:
+                print("  planning attempt failed: %s" % e)
+        return None
+
+    plan = ask(content)
+    if plan and must_change and not (plan.get("changes") or plan.get("lora_changes")):
+        print("  the plan changed only the prompt again - asking once more for a setting or LoRA change")
+        again = ask([dict(content[0], text=content[0]["text"] + "\nAN EARLIER ANSWER CHANGED NOTHING BUT THE PROMPT. "
+                                                                  "Include at least one entry in changes or lora_changes.")]
+                    + content[1:])
+        if again and (again.get("changes") or again.get("lora_changes")):
+            return again
+        print("  it still changed only the prompt")
+    return plan
+
 
 PER_MEDIA = {}                     # the image settings, restored when a video workflow is replaced by an image one
 
@@ -7389,6 +8207,7 @@ def main():
             guide = lookup_guide(built["workflow"], baseline)
             if guide:
                 SYNTAX["guide"] += RESEARCH_NOTE % guide
+                SYNTAX["doc"] = guide
         if CFG["research_syntax"] != "never" or SYNTAX.get("booru"):
             # the new model's guide is known now: its required terms, the prompt in the model's tags (only now, so
             # the guide's own terms are kept as written), and the builder's prompt checked against the request
@@ -7417,6 +8236,19 @@ def main():
                         print("  could not check the prompt's form: %s" % e)
                     active_prompt, reviewed = review_prompts(goal, active_prompt, active_negative if nn else "", bool(nn))
                     if nn: active_negative = reviewed
+                    try:
+                        if CFG["tune_loras"]:
+                            ensure_request_lora(built["workflow"], catalog, goal, info)
+                    except Exception as e:
+                        print("  could not check for a LoRA made for the request: %s" % e)
+                    try:
+                        active_prompt = add_triggers(active_prompt, [v for v in used_loras(built["workflow"]).values() if v])
+                    except Exception as e:
+                        print("  could not check the LoRA trigger words: %s" % e)
+                    try:
+                        active_prompt = fit_prompt_syntax(active_prompt, goal)
+                    except Exception as e:
+                        print("  could not check the prompt's syntax: %s" % e)
             finally:
                 stop_lms(baseline)
         last_built.update(option=built["option"], why=built["why"])
@@ -7517,6 +8349,7 @@ def main():
             guide = lookup_guide(wf, baseline)
             if guide:
                 SYNTAX["guide"] += RESEARCH_NOTE % guide
+                SYNTAX["doc"] = guide
                 start_lms()
                 try:
                     use_guide_required(wf, guide)
@@ -8351,7 +9184,8 @@ def main():
                 absent = [w for w in rnd_best.get("missing") or [] if not str(w).startswith("defect (")]
                 plan["prompt"] = tagify(base_prompt, goal, absent)
             if plan is not None and not done and rnd < CFG["max_rounds"]:
-                plan["_next"] = next_prompts(plan, stage_best, goal, nn)     # the judge is still loaded here
+                plan["_next"] = next_prompts(plan, stage_best, goal, nn,     # the judge is still loaded here
+                                             loras=planned_loras(wf, plan, catalog))
             stop_lms(baseline, idle)
             if done:
                 print("\nPASS: score %.1f >= %s" % (best["score"], CFG["pass_threshold"]))

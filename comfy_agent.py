@@ -2070,6 +2070,27 @@ class Agent:
             return "finished"
         return "unknown action"
 
+    def author_prompt(self, g):
+        """The longest prompt an author wrote in a working example with the same base model(s) and the same kind of
+        job (takes / edits the user's picture or not) as graph g, or ''."""
+        mains, kind = set(main_models(g)), (takes_picture(g), edits_picture(g))
+        if not mains:
+            return ""
+        best = ""
+        for prefix in ("template: ", "yours: "):
+            for n, eg in self.examples.items():
+                if not n.startswith(prefix) or set(main_models(eg)) != mains or (takes_picture(eg), edits_picture(eg)) != kind:
+                    continue
+                pos, _neg = comfy_profile.prompt_nodes(eg)
+                for nid, f in pos:
+                    t = str(eg[nid]["inputs"][f])
+                    if len(t) > max(80, len(best)):
+                        best = t
+            if best:
+                return best
+        return ""
+
+
     def pick_start(self, names):
         """Which working example to start from, when several use the chosen model: the builder reads their names and
         descriptions and picks the one made for this kind of request (a general edit, not background removal).
@@ -2189,6 +2210,11 @@ class Agent:
         texts = [str(self.g.nodes[nid]["inputs"][f]) for nid, f in pos]
         if act == "load_example" and not name.startswith("starter") and texts and len(max(texts, key=len)) > 80:
             self.example_prompt = max(texts, key=len)
+        elif act == "load_example" and not self.example_prompt:
+            # a learned graph keeps no prompt: the format comes from an author's prompt for the same model and the same
+            # job (ComfyUI's own example first, then your saved workflows). Their first lines may matter to the model
+            # (a line tying the start picture to the first frame, for one)
+            self.example_prompt = self.author_prompt(self.g.nodes)
         self.stale = set() if name.startswith("starter") else {
             str(self.g.nodes[nid]["inputs"][f]) for nid, f in pos + neg if len(str(self.g.nodes[nid]["inputs"][f])) > 25}
         self.stale |= {v for n in self.g.nodes.values() for k, v in n["inputs"].items()
@@ -2536,6 +2562,11 @@ class Agent:
         if not pos:
             return False
         neg_now = str(self.g.nodes[neg[0][0]]["inputs"][neg[0][1]]) if neg else ""
+        if not self.example_prompt:
+            # an author's own prompt for this kind of job with this model (a template or your saved workflows): passed
+            # on to the format checks after the build only - as the builder's example its subject leaks into the
+            # prompt (another act, another room)
+            self.author_example = self.author_prompt(self.g.nodes)
         styles = "\n".join("  %s: %s" % (k, v) for k, v in self.guides.items())
         # the format to copy: real prompts made with this exact model file (Civitai) beat the working graph's own
         # prompt, which may be one an earlier run wrote in the wrong format
@@ -2687,4 +2718,4 @@ class Agent:
                     raise AgentError("ran out of steps with problems left: " + "; ".join(p[:4]))
         models = main_models(self.g.nodes)
         return {"workflow": self.g.nodes, "models": models, "option": " + ".join(models) or "custom",
-                "why": self.final_thought, "steps": len(self.history), "example_prompt": self.example_prompt}
+                "why": self.final_thought, "steps": len(self.history), "example_prompt": self.example_prompt or getattr(self, "author_example", "")}
