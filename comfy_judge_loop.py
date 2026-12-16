@@ -618,14 +618,15 @@ WATCH_NODES = ("TextGenerateV2", "LoadVideo", "GetVideoComponents", "CLIPLoader"
 WATCH_ASK = ("Watch this video from start to end. Report only what you actually see, in short plain sentences, under "
              "these headings:\nACTION: what the people do, in plain direct words (name body parts and acts as they "
              "are), and how much it actually moves: a large repeated motion, a small motion, or almost none.\nHANDS: "
-             "where each person's hands are and what they do over time.\nDEFORMATION: every body part that stretches, "
-             "twists, melts, or changes shape or size unnaturally, and when; or none.\nPASSING THROUGH: anything that passes "
-             "through something solid instead of going around it, into it through an opening, or moving it aside (a "
-             "body part, an object or clothing going through another), and when; or none.\nAPPEARS OR VANISHES: anything "
-             "that suddenly appears or disappears instead of being brought in, uncovered, taken out or put away (it pops "
-             "into view, or comes in from the edge of the picture when it should come from somewhere in view), and "
-             "when; or none.\nMOTION QUALITY: natural, stiff, or jittery, and why.\nDo not guess what is meant to "
-             "happen; describe only what moves. Write only the six headings and their answers, nothing else.")
+             "where each person's hands are and what they do over time.\nDEFORMATION: YES or NO first: does any body part "
+             "stretch, twist, melt, or change shape or size unnaturally? If YES, which and when.\nPASSING THROUGH: YES "
+             "or NO first: does anything pass through something solid instead of going around it, into it through an "
+             "opening, or moving it aside (a body part, an object or clothing going through another)? If YES, what and "
+             "when.\nAPPEARS OR VANISHES: YES or NO first: does anything suddenly appear or disappear instead of being "
+             "brought in, uncovered, taken out or put away (it pops into view, or comes in from the edge of the picture "
+             "when it should come from somewhere in view)? If YES, what and when.\nMOTION QUALITY: natural, stiff, or "
+             "jittery, and why.\nDo not guess what is meant to happen; describe only what moves. Write only the six "
+             "headings and their answers, nothing else.")
 
 
 def _combo(spec):
@@ -793,7 +794,9 @@ def watch_findings(v, report, goal=""):
         found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": 7.0})
     for head in ("DEFORMATION", "PASSING THROUGH", "APPEARS OR VANISHES"):
         bad = got.get(head, "")
-        if bad and not re.match(r"(?i)\s*(no|none|nothing)\b", bad):
+        # only a YES: a description of the requested thing happening properly ("it comes out of the opening") is not one
+        if bad and re.match(r"(?i)\s*\**\s*yes\b", bad):
+            bad = re.sub(r"(?i)^\s*\**\s*yes\b[\s*.,:;-]*", "", bad).strip() or bad
             # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there
             found.append({"what": bad, "where": "", "cap": 8.0})
     if found and goal:
