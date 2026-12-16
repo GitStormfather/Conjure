@@ -2507,6 +2507,14 @@ class Agent:
             known += ("\nMEASURED ON THIS PC (seconds per output for this kind of job): "
                       + ", ".join("%s: about %d s" % (m, s) for m, s in sorted(measured.items(), key=lambda t: t[1]))
                       + ". When two models can both do the request well, pick the clearly faster one.")
+        try:
+            records = comfy_recipes.track_records(task, choices)
+        except Exception:
+            records = {}
+        if records:
+            known += ("\nHOW EACH MODEL HAS DONE HERE AT THIS KIND OF JOB (Conjure's own runs; a model not listed was "
+                      "never tried): " + "; ".join("%s: %s" % kv for kv in records.items())
+                      + ". A model that already passed a request like this one is the safer pick.")
         told = ["%s: %s" % (b, makes[b]) for b in choices if makes.get(b)]
         if told:
             known += ("\nWHAT EACH MODEL'S PICTURES LOOK LIKE (from its most-liked pictures, or the web): "

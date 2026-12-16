@@ -186,6 +186,29 @@ def describe(rec):
     return line
 
 
+def track_records(task, models, book=None):
+    """{model: how its recipe for this job has done on this PC, with the requests it passed}, for the models that
+    have one: the builder weighs a model that already passed a similar request above one never tried."""
+    book = book or load()
+    out = {}
+    for m in models:
+        rec = (book["recipes"].get("%s | %s" % (task, m)) or {})
+        if not rec.get("wins") and not rec.get("losses"):
+            continue
+        passed = []
+        for r in rec.get("runs") or []:
+            try:
+                with open(os.path.join(HERE, "runs", r["run"], "results.json"), encoding="utf-8") as fh:
+                    asked = str(json.load(fh).get("prompt") or "")
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if r.get("passed") and asked and asked not in passed:
+                passed.append(asked)
+        out[m] = "%d pass(es), %d miss(es)%s" % (rec.get("wins", 0), rec.get("losses", 0), (
+            "; passed: " + " | ".join('"%s"' % p[:140] for p in passed[-3:])) if passed else "")
+    return out
+
+
 def examples(book=None):
     """{name: graph} of the recipes, healthy ones first, for the builder to start from."""
     book = book or load()

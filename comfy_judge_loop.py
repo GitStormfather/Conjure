@@ -4753,6 +4753,18 @@ def unwrap_line(x):
     return x
 
 
+def doc_line_format(doc, marker):
+    """The form of one spoken line from the documentation's own example of one (its markers and labels, such as a
+    language, with WORDS in place of the words), or "" when it shows none with a closing marker."""
+    close = closing_marker(marker)
+    if not close:
+        return ""
+    for m in re.finditer(r"%s\s*((?:\[[^\]]*\]\s*)*)([^<>`]+?)%s" % (re.escape(marker), re.escape(close)), str(doc or "")):
+        if re.search(r"[^\W\d_]{2,}", m.group(2)) and not re.fullmatch(r"\W*(?:\.\.\.|\u2026|words?)\W*", m.group(2), re.I):
+            return marker + m.group(1) + "WORDS" + close
+    return ""
+
+
 def fill_placeholders(line, marker, doc):
     """The line with a label the documentation only shows as a placeholder (in its syntax description, next to "..."
     instead of words, e.g. a [Language] label) replaced by the label its own examples use most. Unchanged when the
@@ -4913,6 +4925,8 @@ def add_spoken_lines(prompt, goal, marker, doc, case="", _again=""):
         if m and m.group(2).strip() and "WORDS" not in x:
             fmt = m.group(1) + "WORDS" + (m.group(3) or "")
             break
+    if not fmt:
+        fmt = doc_line_format(doc, marker)      # the documentation's own example of a line
     have = spoken_text(prompt, marker)
     flags = r.get("quotes_spoken") if isinstance(r.get("quotes_spoken"), list) else []
     if quotes and len(flags) != len(quotes):
