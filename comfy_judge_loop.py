@@ -4281,8 +4281,20 @@ FAMILY_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["
 SEARCH_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["queries"],
                  "properties": {"queries": {"type": "array", "items": {"type": "string"}}}}
 PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["picks"], "properties": {"picks": {
-    "type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["number", "why"],
-                               "properties": {"number": {"type": "integer"}, "why": {"type": "string"}}}}}}
+    "type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["number", "fixes", "why"],
+                               "properties": {"number": {"type": "integer"}, "fixes": {"type": "string"},
+                                              "why": {"type": "string"}}}}}}
+PICK_RULE = ("For each pick, fixes: the failure it fixes, copied from what keeps failing. A pick counts only when its "
+             "own name, tags or description say it is made for that very thing: one named after the thing but made for "
+             "something else (a look, texture or style named after an object, a face tool for a missing object) does "
+             "not fix it.")
+
+
+def pick_fits(pick, failing, own):
+    """Whether a pick's "fixes" is one of the failures and is what the candidate's own description (own) is made for:
+    a reason that ties a face tool to a missing bow tie is a guess."""
+    fixes = _stems(pick.get("fixes") or "")
+    return bool(fixes & _stems(failing)) and bool(fixes & _stems(own))
 
 
 def base_files(info):
@@ -5673,13 +5685,20 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3, notes=()):
                    "cartoon, photo-realistic, painterly...) must suit the request: a model made for a style the request "
                    "does not ask for is no help, and when the request names no style, a general model is better than "
                    "one made for a single style. Judge each by its own description, not by its family. Give up to %d "
-                   "numbers, best first, each with a short reason; an empty list when none fits.\n%s\nJSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
-                   % (goal, wrong[:700], most, listing), PICK_SCHEMA)
+                   "numbers, best first, each with a short reason; an empty list when none fits. %s\n%s\nJSON {\"picks\": "
+                   "[{\"number\": n, \"fixes\": \"...\", \"why\": \"...\"}]}"
+                   % (goal, wrong[:700], most, PICK_RULE, listing), PICK_SCHEMA)
     out = []
     for pick in (p or {}).get("picks", [])[:most]:
         n = pick.get("number")
         if isinstance(n, int) and 0 <= n < min(20, len(cands)) and cands[n] not in out:
-            out.append(dict(cands[n], why=str(pick.get("why") or "")[:300]))
+            c = cands[n]
+            # another model family replaces the model in use as a whole: it is not made for one failing thing
+            if not c.get("other_family") and not pick_fits(pick, wrong, " ".join(
+                    [c["name"], " ".join(c["tags"]), c.get("about") or "", " ".join(c["trigger_words"])])):
+                print("  not offering %s: nothing it says it is made for is what fails (%s)" % (c["name"], pick.get("fixes")))
+                continue
+            out.append(dict(c, why=str(pick.get("why") or "")[:300]))
     return out
 
 
@@ -5729,14 +5748,17 @@ def node_suggestions(goal, complaints, base, most=1):
                    "would fix what fails, in a picture-making workflow on this computer? Never pick a pack whose nodes "
                    "send the work to an online service (an API that needs an account, a key or credits). Prefer "
                    "well-known, much-used packs. Give up to %d "
-                   "numbers with a short reason; an empty list when none clearly fits.\n%s\n"
-                   "JSON {\"picks\": [{\"number\": n, \"why\": \"...\"}]}"
-                   % (goal, "; ".join(complaints)[:600], most, listing), PICK_SCHEMA)
+                   "numbers with a short reason; an empty list when none clearly fits. %s\n%s\n"
+                   "JSON {\"picks\": [{\"number\": n, \"fixes\": \"...\", \"why\": \"...\"}]}"
+                   % (goal, "; ".join(complaints)[:600], most, PICK_RULE, listing), PICK_SCHEMA)
     out = []
     for pick in (p or {}).get("picks", [])[:most]:
         n = pick.get("number")
         if isinstance(n, int) and 0 <= n < min(15, len(cands)) and cands[n] not in out:
             c = cands[n]
+            if not pick_fits(pick, "; ".join(complaints), " ".join([c["name"], c["about"], " ".join(c["nodes"])])):
+                print("  not offering %s: nothing it says it is made for is what fails (%s)" % (c["name"], pick.get("fixes")))
+                continue
             if is_online_pack(c):
                 print("  left out %s: its nodes run on an online service, not on this computer" % c["name"])
                 continue
