@@ -522,7 +522,9 @@ START_BUILD = ("IMAGE-TO-VIDEO: the user gave a picture the video must START FRO
 
 START_GUIDE = (" The video STARTS FROM THE USER'S PICTURE (the model receives it as the first frame, 'image 1'): open on "
                "exactly that picture, keep its subject, scene and style, and describe the motion, camera and sound that follow "
-               "from it. Do not describe a different subject or setting.")
+               "from it. Keeping the subject does not mean keeping the pose: describe how they move (which parts, which "
+               "way, how far and how fast), at the pace the request wants: calm and slow when it is calm or relaxing, still when it asks for stillness. Do not describe a different subject or "
+               "setting.")
 
 # --- the same picture, when the request makes a picture: an edit of it
 EDIT_NOTE = ("\nEDIT: the user asked to CHANGE their own picture, which is the LAST image attached (the original, NOT a "
@@ -558,7 +560,8 @@ def editing():
 
 def start_guide(g):
     if not editing():
-        return START_GUIDE
+        return START_GUIDE + ((" THE START PICTURE (as the vision model saw it): %s Keep its setting and art style in the "
+                               "prompt." % START["about"]) if START.get("about") else "")
     if comfy_recipes.picture_guides(g):          # the picture reaches the model's conditioning: an edit model
         return EDIT_GUIDE_INSTRUCT
     about = (" THE ORIGINAL PICTURE (as the vision model saw it): %s Keep its art style in the prompt." % START["about"]) if START.get("about") else ""
@@ -570,18 +573,221 @@ DESCRIBE_PICTURE = ("Describe this picture for an artist who must redraw it. Sta
                     "scene and main colours. Two or three plain sentences, no lists.")
 
 
-def describe_picture(path):
+DESCRIBE_SCENE = ("Describe how this picture looks, for someone who must continue it as a video in the same look: its ART "
+                  "STYLE in a few words (e.g. 'anime illustration', 'photograph', '3D render'), then the SETTING - the "
+                  "place, background, time of day and lighting - and the main colours. One or two plain sentences, no "
+                  "lists. Leave out the people's bodies and what they are doing.")
+DESCRIBE_FRAME = ("Describe this picture for someone who must continue it as a video that starts on exactly this frame: "
+                  "its ART STYLE in a few words (e.g. 'anime illustration', 'photograph', '3D render'); the SETTING - the "
+                  "place, background, time of day, lighting and main colours; and everyone and everything in it - each "
+                  "person's pose, position, clothing (or lack of it) and what they are already doing, and where the "
+                  "camera is. Plain sentences, no lists, under 120 words.")
+REFUSAL = re.compile(r"(?i)\b(i (cannot|can't|can not|won't|will not|am unable|am not able)|i'm (unable|not able|sorry)|"
+                     r"(am|are) (prohibited|not allowed|not permitted))\b")
+
+
+WATCH = {"models": None, "reports": {}, "said": False}
+WATCH_HEADS = ("ACTION", "HANDS", "DEFORMATION", "MOTION QUALITY")
+WATCH_NODES = ("TextGenerateV2", "LoadVideo", "GetVideoComponents", "CLIPLoader", "PreviewAny")
+# neutral on purpose: told what the request is, a small model reports it as there ("it clearly happens") even when the
+# video barely moves; told only to describe, it says how much really moves
+WATCH_ASK = ("Watch this video from start to end. Report only what you actually see, in short plain sentences, under "
+             "these headings:\nACTION: what the people do, in plain direct words (name body parts and acts as they "
+             "are), and how much it actually moves: a large repeated motion, a small motion, or almost none.\nHANDS: "
+             "where each person's hands are and what they do over time.\nDEFORMATION: every body part that stretches, "
+             "twists, melts, or changes shape or size unnaturally, and when; or none.\nMOTION QUALITY: natural, stiff, "
+             "or jittery, and why.\nDo not guess what is meant to happen; describe only what moves. Write only the four "
+             "headings and their answers, nothing else.")
+
+
+def _combo(spec):
+    """The options of a ComfyUI combo input, in either object_info format."""
+    try:
+        if isinstance(spec[0], list):
+            return list(spec[0])
+        if spec[0] == "COMBO":
+            return list((spec[1] or {}).get("options") or [])
+    except Exception:
+        pass
+    return []
+
+
+def watch_candidates(info):
+    """Files ComfyUI may run as a model that watches a video: a vision part, and small enough for the graphics card.
+    Largest first (a larger model sees more). Whether one takes a whole video is tried before its first use
+    (sees_video). [] when ComfyUI lacks the nodes."""
+    if str(CFG.get("watch_model") or "").lower() == "off" or any(n not in (info or {}) for n in WATCH_NODES):
+        return []
+    try:
+        names = _combo(info["CLIPLoader"]["input"]["required"]["clip_name"])
+    except Exception:
+        return []
+    if CFG.get("watch_model"):
+        return [n for n in names if n == CFG["watch_model"]]
+    folders = FILE_DIRS.get("folders") or {}
+    dirs = list(folders.get("text_encoders", [])) + list(folders.get("clip", []))
+    total = total_vram_mb() or 0
+    out = []
+    for n in names:
+        path = next((os.path.join(d, n) for d in dirs if os.path.isfile(os.path.join(d, n))), None)
+        head = comfy_profile.read_header(path) if path else None
+        if not head:
+            continue
+        keys = head[1]
+        if not any("visual" in k or "vision" in k for k in keys):
+            continue
+        mb = os.path.getsize(path) / 2.0 ** 20
+        if total and mb > total * 0.95:
+            continue
+        out.append((mb, n))
+    return [n for _, n in sorted(out, reverse=True)]
+
+
+def upload_input(base, path, prefix):
+    """Copy a file into ComfyUI's input folder; returns the name ComfyUI knows it by."""
+    with open(path, "rb") as f:
+        data = f.read()
+    name = "%s_%s%s" % (prefix, hashlib.sha1(data).hexdigest()[:12], os.path.splitext(path)[1].lower())
+    bnd = "----judge%s" % hashlib.sha1(name.encode()).hexdigest()[:16]
+    crlf = b"\r\n"
+    def part(head, value):
+        return b"--" + bnd.encode() + crlf + head.encode() + crlf + crlf + value + crlf
+    body = (part('Content-Disposition: form-data; name="image"; filename="%s"\r\nContent-Type: application/octet-stream' % name, data)
+            + part('Content-Disposition: form-data; name="overwrite"', b"true")
+            + part('Content-Disposition: form-data; name="type"', b"input")
+            + b"--" + bnd.encode() + b"--" + crlf)
+    req = urllib.request.Request(base.rstrip("/") + "/upload/image", data=body,
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + bnd})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        got = json.loads(r.read().decode())
+    return ((got.get("subfolder") + "/") if got.get("subfolder") else "") + got.get("name", name)
+
+
+def watch_fields(text):
+    """{heading: answer} from a watch report, the first answer to each heading (a small model sometimes writes its
+    report again below it); plain headings or JSON."""
+    out = {}
+    for h in WATCH_HEADS:
+        m = re.search(r'"?%s"?\s*:\s*"?(.+?)"?\s*(?:,\s*"[A-Z ]+"\s*:|\}|\n|$)' % h, text or "")
+        if m and len(m.group(1).strip()) > 3:
+            out[h] = m.group(1).strip()
+    return out
+
+
+def _watch_graph(name, model, ask):
+    return {"1": {"class_type": "LoadVideo", "inputs": {"file": name}},
+            "2": {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}},
+            "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": model, "type": "stable_diffusion"}},
+            "4": {"class_type": "TextGenerateV2", "inputs": {"clip": ["3", 0], "prompt": ask, "videos.video1": ["2", 0],
+                                                            "max_length": 450, "sampling_mode": "off", "thinking": False}},
+            "5": {"class_type": "PreviewAny", "inputs": {"source": ["4", 0]}}}
+
+
+def sees_video(base, model):
+    """Whether this model, in ComfyUI's Generate Text node, sees a whole video rather than a single frame of it: tried
+    once per file (kept in model_facts.json) on a short video that is red for its first half and blue for its second.
+    A model that names both colours watches the video."""
+    known = (comfy_facts.get(model) or {}).get("sees_video")
+    if known in ("yes", "no"):
+        return known == "yes"
+    path = os.path.join(tempfile.mkdtemp(prefix="conjure_probe_"), "probe.mp4")
+    try:
+        subprocess.run([CFG["ffmpeg_bin"], "-nostdin", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "color=c=red:s=256x256:d=1.5:r=8",
+                        "-f", "lavfi", "-i", "color=c=blue:s=256x256:d=1.5:r=8",
+                        "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]", "-map", "[v]", "-pix_fmt", "yuv420p", path],
+                       check=True, capture_output=True, timeout=60)
+        name = upload_input(base, path, "judge_probe")
+        pid = http_json(base + "/prompt", {"prompt": _watch_graph(name, model, "Which colours does this video show, "
+                                           "from start to end? Answer in one short line."),
+                                           "client_id": "conjure-watch"})["prompt_id"]
+        out = (poll_history(base, pid, limit=900).get("outputs") or {}).get("5") or {}
+        text = str((out.get("text") or [""])[0]).lower()
+    except Exception as e:
+        print("    could not try whether %s watches whole videos (%s)" % (model, str(e)[:200]))
+        return False                                      # not kept: tried again next run
+    finally:
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+    ok = "red" in text and "blue" in text
+    comfy_facts.put(model, sees_video="yes" if ok else "no")
+    print("    %s %s" % (model, "watches whole videos" if ok else "sees only single frames of a video - not used to watch"))
+    return ok
+
+
+def watch_video(base, path):
+    """What a ComfyUI model saw watching the whole video (WATCH_HEADS, one line each), or "". The judge in LM Studio
+    sees still frames, which cannot show how much anything moves."""
+    if not WATCH["models"] or not path.lower().endswith(VIDEO_EXT) or path.lower().endswith(".gif"):
+        return ""
+    try:
+        name = upload_input(base, path, "judge_watch")
+    except Exception as e:
+        print("    could not copy the video into ComfyUI to watch it: %s" % e)
+        return ""
+    for model in list(WATCH["models"]):
+        if not sees_video(base, model):
+            WATCH["models"].remove(model)
+            continue
+        for ask in (WATCH_ASK, WATCH_ASK + "\nStart with ACTION:"):
+            wf = _watch_graph(name, model, ask)
+            try:
+                pid = http_json(base + "/prompt", {"prompt": wf, "client_id": "conjure-watch"})["prompt_id"]
+                out = (poll_history(base, pid, limit=900).get("outputs") or {}).get("5") or {}
+                text = (out.get("text") or [""])[0]
+            except Exception as e:
+                print("    %s could not watch the video (%s) - not used again this run" % (model, str(e)[:200]))
+                WATCH["models"].remove(model)
+                break
+            if REFUSAL.search(str(text)[:300]):
+                print("    %s will not watch this video - not used again this run" % model)
+                WATCH["models"].remove(model)
+                break
+            got = watch_fields(text)
+            if len(got) == len(WATCH_HEADS):
+                return "\n".join("%s: %s" % (h, got[h]) for h in WATCH_HEADS)
+    return ""
+
+
+_NOT_WORDS = r"(?i)\b(?:not|no|never|without)\b[^.;]*"
+
+
+def watch_findings(v, report):
+    """Stiff movement and deformations the watcher named go into the verdict: the still frames cannot show either."""
+    got = watch_fields(report)
+    # a report that calls the motion natural, smooth or fluid is not a stiffness finding, even if it says something
+    # else is still (a background person, the camera); too little movement is checked against the request instead
+    quality = re.sub(_NOT_WORDS, "", got.get("MOTION QUALITY", ""))
+    if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", quality) \
+            and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", quality):
+        what = "the movement is stiff (seen watching the video: %s)" % got["MOTION QUALITY"][:200]
+        print("    %s%s" % (what, " - score %.1f -> 7.0" % float(v["score"]) if float(v["score"]) > 7.0 else ""))
+        v.setdefault("wrong", []).append(what)
+        v["score"] = min(float(v["score"]), 7.0)
+    bad = got.get("DEFORMATION", "")
+    if bad and not re.match(r"(?i)\s*(no|none|nothing)\b", bad):
+        # a minor flaw only: the watcher sees a small, shrunk video and sometimes names a flaw that is not there
+        print("    seen watching the video (counted as a minor flaw): %s%s" % (
+            bad[:200], " - score %.1f -> 8.0" % float(v["score"]) if float(v["score"]) > 8.0 else ""))
+        v.setdefault("defects", []).append({"severity": "minor", "where": "", "what": "seen watching the video: " + bad[:300]})
+        v["score"] = min(float(v["score"]), 8.0)
+
+
+def describe_picture(path, ask=None, quiet=False):
     """What the user's picture looks like - above all its art style - from the vision model loaded in LM Studio.
     An image-to-image edit needs a model that draws in that style and a prompt that describes it. "" if unknown."""
     try:
         pictures, _ = load_media(path)
-        content = [{"type": "text", "text": DESCRIBE_PICTURE}] + [
+        content = [{"type": "text", "text": ask or DESCRIBE_PICTURE}] + [
             {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % ("image/png" if b.startswith("iVBOR") else "image/jpeg", b)}}
             for b in pictures[:1]]
         msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"],
                         {"model": JUDGE_ID, "temperature": 0.2, "max_tokens": 400, "reasoning_effort": "none",
                          "messages": [{"role": "user", "content": content}]}, timeout=300)["choices"][0]["message"]
         t = re.sub(r"<think>.*?</think>", "", msg.get("content") or "", flags=re.S).strip()
+        if REFUSAL.search(t[:200]):
+            if not quiet:
+                print("  the vision model would not describe your picture - the prompt is written without its description")
+            return ""
         return re.sub(r"\s+", " ", t)[:600]
     except Exception as e:
         print("  could not describe your picture: %s" % e)
@@ -1995,8 +2201,15 @@ def tag_sounds(samples):
     return [(l, p) for l, p in sorted(best.items(), key=lambda kv: -kv[1])[:8] if p >= 0.1]
 
 def transcribe(samples):
-    segments, info = load_audio_models()["whisper"].transcribe(samples, vad_filter=True)
+    w = load_audio_models()["whisper"]
+    segments, info = w.transcribe(samples, vad_filter=True)
     text = " ".join(x.text.strip() for x in segments).strip()
+    if not text:
+        # the voice filter can cut out soft, breathy or whispered speech entirely: listen again without it, keeping
+        # only what the recogniser is sure is speech (without the filter it can invent words in breathing or silence)
+        segments, info = w.transcribe(samples, vad_filter=False)
+        text = " ".join(x.text.strip() for x in segments
+                        if x.no_speech_prob < 0.5 and x.avg_logprob > -1.0 and x.compression_ratio < 2.4).strip()
     return text, info.language
 
 def sound_texture(a):
@@ -2173,11 +2386,13 @@ def feedback_note(is_video):
         return ""
 
 
-def judge_once(media, goal, used, negative, think=False, audio=None):
+def judge_once(media, goal, used, negative, think=False, audio=None, watched=""):
     pictures, is_video = media
     text = JUDGE_INSTRUCTIONS.format(goal=goal, used=used, negative=negative or "(none)")
     if is_video:
         text += VIDEO_NOTE.format(n=len(pictures))
+        if watched:
+            text += WATCH_NOTE.format(report=watched)
         motion = camera_motion(pictures)
         if motion: text += MOTION_NOTE.format(motion=motion)
     text += SYNTAX_NOTE.format(**SYNTAX)
@@ -2341,6 +2556,60 @@ CHECK_QUESTIONS = (
      "Look only at body regions that are uncovered and inside the frame. Is any of that region a smooth featureless shape where a finished depiction of that body would have structure?"),
 )
 CHECK_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string", "enum": ["yes", "no"]}}, "required": ["answer"]}
+
+
+DECLINED = {"note": False}
+
+
+def declines(media):
+    """True when the loaded vision model declines to look at these pictures at all (its safety rules): its yes/no
+    answers about them then say nothing about whether a part is there. Asked once per result, in free text, where a
+    refusal shows."""
+    pictures, _ = media
+    key = hashlib.sha1("".join(b[:2000] for b in pictures).encode()).hexdigest()
+    if key in DECLINED:
+        return DECLINED[key]
+    content = [{"type": "text", "text": "In one sentence, describe what these pictures show."}]
+    for b64 in pictures:
+        mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
+        content.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}})
+    try:
+        msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"],
+                        {"model": JUDGE_ID, "temperature": 0, "max_tokens": 80, "reasoning_effort": "none",
+                         "messages": [{"role": "user", "content": content}]}, timeout=180)["choices"][0]["message"]
+    except Exception:
+        return False
+    DECLINED[key] = bool(REFUSAL.search(str(msg.get("content") or "")[:300]))
+    return DECLINED[key]
+
+
+def refusal_alert():
+    """Tell the user, once per run, that the judge model refuses to look at this content (its own training, not a
+    Conjure setting), what that does to the scores, and which vision models without those refusals exist for it.
+    Nothing is downloaded."""
+    print("\n  WARNING: the judge model %s REFUSES to look at some of these results (\"I cannot fulfill this request\"). "
+          "That refusal is trained into the model; Conjure has no setting that turns it off. Its yes/no answers about "
+          "those results are not counted, so scores for this content rest on the defect checks and on your own scores "
+          "(the Disagree button). For a judge that looks at it, use a vision model without those refusals and set it "
+          "as judge_model:" % CFG["judge_model"])
+    try:
+        hits = comfy_hf.open_vision_judges(CFG["judge_model"])
+    except Exception as e:
+        hits = []
+        print("  could not search Hugging Face: %s" % e)
+    for h in hits:
+        print("    https://huggingface.co/%s  (%s with %s, about %.1f GB, %d downloads)" % (
+            h["repo"], h["file"], h["mmproj"], h["size_gb"], h["downloads"]))
+    if not hits:
+        print("    (none found for %s - search Hugging Face or LM Studio for its name with \"abliterated\"; a GGUF needs its "
+              "mmproj file to read pictures)" % CFG["judge_model"])
+    print("  In LM Studio, download the GGUF together with its mmproj file. Your choice - Conjure does not download it.\n")
+    try:
+        comfy_notify.engine_notify("Conjure: the judge model refuses this content",
+                                   "%s will not look at some results, so they are not fully judged. See the console for "
+                                   "models without those refusals." % CFG["judge_model"])
+    except Exception:
+        pass
 
 
 def _yes(media, question):
@@ -2531,6 +2800,28 @@ def _content_words(text):
                                                                          "its", "their", "his", "her", "each", "other"}
 
 
+# a video defect that develops over the clip (a face that becomes distorted, a body that morphs)
+OVER_TIME = re.compile(r"(?i)\b(becom\w*|increasing\w*|gradual\w*|over time|progressive\w*|morph\w*|drift\w*|"
+                       r"warp\w*|flicker\w*|melt\w*|between frames|from frame to frame|as the (video|clip) (goes|plays|continues))\b")
+
+
+def drift_from_start(media):
+    """For a video made from the user's picture: True when its later frames clearly left that picture's art style or
+    setting (the model turned it into a different look or place), checked against the start picture by the judge."""
+    pictures, is_video = media
+    if not is_video or not START.get("b64") or len(pictures) < 2:
+        return False
+    for frame in (pictures[len(pictures) // 2], pictures[-1]):
+        same = _yes(([START["b64"], frame], False),
+                    "The FIRST image is the picture a video started from. The SECOND is a frame from later in that video. "
+                    "Does the second still show the same art style (the same kind of drawing, painting, render or photo, "
+                    "and the same way of drawing the people) and the same place? A new pose, expression, framing, camera "
+                    "angle or a close-up is fine. Answer no only when the style or the place has clearly changed.")
+        if not same:
+            return True
+    return False
+
+
 def drop_unseen(media, defects, path=None):
     """A claim that costs points (major or moderate) only counts if a close-up of that spot, cut from the full-size
     picture (for a video: from the frame it was seen in), still looks wrong. Asked without repeating the claim (a leading
@@ -2539,6 +2830,9 @@ def drop_unseen(media, defects, path=None):
         return defects
     kept = []
     for d in defects:
+        if media[1] and OVER_TIME.search(d["what"]):
+            kept.append(d)            # it builds up across the clip: one frame's close-up cannot show it
+            continue
         if d["severity"] in ("major", "moderate") and not d.get("whole_frame") and d.get("where"):
             try:
                 close = zoom_on(path, media, d)
@@ -2550,7 +2844,14 @@ def drop_unseen(media, defects, path=None):
                     + "Answer yes if it looks right, no if something is clearly wrong.")
             except Exception:
                 fine = False
-            if fine:
+            if fine and media[1]:
+                # one still frame of a video hides what goes wrong in motion (skin that stretches and twists, parts
+                # that merge as they move): the claim still counts, a major one as moderate
+                print("    a close-up of %s looks fine in one frame - still counted (it may show only in motion): %s"
+                      % (d["where"][:40], d["what"][:100]))
+                if d["severity"] == "major":
+                    d = dict(d, severity="moderate", unconfirmed=True)
+            elif fine:
                 print("    a close-up of %s looks fine - not counted: %s" % (d["where"][:40], d["what"][:100]))
                 continue
         kept.append(d)
@@ -2645,6 +2946,11 @@ CAMERA_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["
                  "about camera work the request does not ask for", "denies a camera move the measurement shows"]}}}}}}
 
 
+CAMERA_WORDS = re.compile(r"(?i)\b(camera|shot|angle|zoom\w*|pan|pans|panning|tilt\w*|dolly|close-?ups?|framing|framed|"
+                          r"frames?|lens|focus|tracking|push(es|ing)? in|pull(s|ing)? (back|out)|crane|static|handheld|"
+                          r"viewpoint|point of view|pov|perspective|orbit\w*|wide|medium|cuts?|cinematograph\w*)\b")
+
+
 def drop_camera_complaints(v, goal, motion):
     """The judge's complaints about the camera that do not count: camera work a request that says nothing about the
     camera did not ask for (often taken from the generating prompt's own wording), and denials of a requested move
@@ -2668,6 +2974,9 @@ def drop_camera_complaints(v, goal, motion):
         if isinstance(n, int) and 0 <= n < len(items):
             if d.get("why", "").startswith("denies") and not motion:
                 continue                                 # nothing was measured: nothing to set against the judge
+            if not CAMERA_WORDS.search(items[n][2]):
+                continue                                 # says nothing about the camera (the small model sometimes
+                                                         # picks a complaint about the sound or the action)
             gone[n] = d.get("why", "")
     if not gone:
         return []
@@ -2841,7 +3150,7 @@ def verdict_complains(v, item):
     return True if r is None else bool(r.get("about"))
 
 
-def check_request(media, goal, v, audio=None):
+def check_request(media, goal, v, audio=None, watched=""):
     """Check each part of the request on its own and lower the score for what is missing: the overall score alone
     lets a picture through that shows most of the request. Every answer gets a second opinion (does what the judge said
     it saw meet the item?), and a third look when the two differ, so a judge that errs either way is corrected."""
@@ -2907,15 +3216,29 @@ def check_request(media, goal, v, audio=None):
                   "looked again: %s" % (c["item"][:100], c["answer"], "it is there" if again else c["answer"]))
             if again:
                 c["answer"], c["looked_again"] = "yes", True
+    # The model that watches the whole video does not decide whether a requested part is there: it sees a small copy
+    # at two frames a second, which misses large body movement (it calls actions the user saw done "almost no
+    # movement"). Its stiffness and hands findings are used instead (watch_findings, WATCH_NOTE).
+    # a "no" from a model that will not look at that content is no answer: the part is left unjudged (neither
+    # counted as missing nor as there), and the user is told once which model declined
+    for c in final:
+        if c["answer"] != "yes" and not c["seen"].startswith("(heard)") and declines(media):
+            print("    the vision model declines to look at this result, so its \"%s\" for \"%s\" is no answer - "
+                  "not judged (not counted as missing)" % (c["answer"], c["item"][:100]))
+            c["answer"], c["declined"] = "unjudged", True
+            if not DECLINED["note"]:
+                DECLINED["note"] = True
+                refusal_alert()
     v["checklist"] = final
     overruled_by_checks(v, [c for c in final if c["answer"] == "yes"])
-    misses = [c for c in final if c["answer"] != "yes"]
+    misses = [c for c in final if c["answer"] not in ("yes", "unjudged")]
     if not misses:
         return
     have = " ".join(str(x).lower() for x in list(v.get("missing") or []) + list(v.get("wrong") or []))
     for c in misses:
         if c["item"].lower() not in have:
-            v.setdefault("missing", []).append(c["item"] if c["answer"] == "no" else "%s (only partly)" % c["item"])
+            what = c["item"] if c["answer"] == "no" else "%s (only partly)" % c["item"]
+            v.setdefault("missing", []).append(what)
     cap = 7.0 if any(c["answer"] == "no" for c in misses) else 8.5
     if v["score"] > cap:
         print("    not every part of the request is there (%s) - score %.1f -> %.1f" % (
@@ -2944,6 +3267,12 @@ def steady_score(c, goal, judge=None):
     return scores
 
 
+WATCH_NOTE = ("\nA VIDEO MODEL WATCHED THE WHOLE RESULT AS A VIDEO (it was not told what was asked for):\n{report}\n"
+              "It watches a small copy at two frames a second, so it misses large or fast body movement: do not take its "
+              "'small' or 'almost no movement' as the action not done. Use it on what the still frames cannot show: "
+              "whether the movement is smooth or stiff, and where the hands are.\n")
+
+
 def judge_image(path, goal, used, negative=""):
     try:
         media = load_media(path)
@@ -2951,6 +3280,7 @@ def judge_image(path, goal, used, negative=""):
         print("  WARNING: cannot read %s: %s" % (os.path.basename(path), e))
         return {"score": None, "error": str(e)}
     motion = camera_motion(media[0]) if media[1] else None
+    watched = WATCH["reports"].get(path, "") if media[1] else ""
     if media[1]:
         print("    camera: %s" % (motion or "not measured"))
     audio = None
@@ -2967,7 +3297,7 @@ def judge_image(path, goal, used, negative=""):
     # with reasoning: one thinking attempt, then fall back to forced JSON
     for think in ((True, False) if CFG["judge_reasoning"] else (False, False)):
         try:
-            v = parse_verdict(judge_once(media, goal, used, negative, think, audio), bool(audio))
+            v = parse_verdict(judge_once(media, goal, used, negative, think, audio, watched), bool(audio))
             if v is not None:
                 for item, why in (drop_camera_complaints(v, goal, motion) if media[1] else []):
                     print("    dropped (%s): %s" % (why, item[:160]))
@@ -2976,7 +3306,7 @@ def judge_image(path, goal, used, negative=""):
                 if request_misses:
                     v["score"] = min(float(v["score"]), 7.0)
                 if CFG["check_each"]:
-                    check_request(media, goal, v, audio)
+                    check_request(media, goal, v, audio, watched)
                 if audio: v["audio_analysis"] = audio
                 if CFG["inspect_quality"]:
                     q = inspect_quality(media, goal, path)
@@ -2987,6 +3317,19 @@ def judge_image(path, goal, used, negative=""):
                         majors = [d for d in defects if d["severity"] == "major"]
                         if majors: v["score"] = min(v["score"], CFG["major_cap"])
                         v["artifacts"] = bool(v.get("artifacts")) or bool(majors) or quality < 7
+                if watched:
+                    v["watched"] = watched
+                    watch_findings(v, watched)
+                try:
+                    drifted = drift_from_start(media)
+                except Exception:
+                    drifted = False
+                if drifted:
+                    what = "the video drifts away from the start picture (its art style or setting changes)"
+                    print("    %s - score %.1f -> at most %.1f" % (what, float(v["score"]), CFG["major_cap"]))
+                    v.setdefault("wrong", []).append(what)
+                    v["score"] = min(float(v["score"]), CFG["major_cap"])
+                    v["artifacts"] = True
                 return v
             last_err = "unparseable verdict"
         except Exception as e:
@@ -6881,9 +7224,13 @@ def main():
         comfy_proc = release_comfy(gate, comfy_proc, baseline)
         idle = CFG["comfy_idle_slack_mb"] if comfy_proc else None
         print("  %s a workflow for this request..." % ("Repairing" if problem else "Building"))
-        if editing() and START["name"] and "about" not in START:
+        if CFG.get("start_image") and START["name"] and "about" not in START:
             start_lms()                                   # the judge model can see; the builder model may not
-            START["about"] = describe_picture(CFG["start_image"])
+            # the whole first frame (who is there, their pose, what is already happening), so the prompt continues
+            # it; the setting and style only when the vision model will not describe the people
+            START["about"] = "" if editing() else describe_picture(CFG["start_image"], DESCRIBE_FRAME, quiet=True)
+            if not START["about"]:
+                START["about"] = describe_picture(CFG["start_image"], None if editing() else DESCRIBE_SCENE)
             if START["about"]:
                 print("  your picture: " + START["about"])
         start_lms(CFG["builder_model"] or None, CFG["builder_context"] if CFG["builder_model"] else None)
@@ -7353,6 +7700,22 @@ def main():
                               "picture, too few steps for this model, or a sampler/scheduler the model was not made for.")
                 results.extend(dict(c, score=0.0, reason="noise (broken workflow)") for c in batch)
                 batch = []
+            videos = [c for c in batch if str(c.get("file", "")).lower().endswith(VIDEO_EXT)]
+            if videos and WATCH["models"] is None:
+                WATCH["models"] = watch_candidates(info)
+                if WATCH["models"]:
+                    print("  videos are watched as videos by %s in ComfyUI (the judge sees still frames)" % WATCH["models"][0])
+            for k, c in enumerate(videos if WATCH["models"] else []):
+                progress("watching video %d of %d" % (k + 1, len(videos)))
+                rep = watch_video(base, c["file"])
+                if rep:
+                    WATCH["reports"][c["file"]] = rep
+                    print("  watched cand %d: %s" % (c["cand"], rep.replace("\n", " | ")[:600]))
+            if videos and not WATCH["models"] and not WATCH["said"]:
+                WATCH["said"] = True
+                print("  NOTE: no model here can watch the videos as videos, so the judge sees only still frames and "
+                      "cannot tell how much anything moves. A text-encoder file with a vision part that ComfyUI's "
+                      "Generate Text node can feed whole videos to does this (setting watch_model).")
             t = gen_times.get("times") or []
             if len(t) >= 2 and t[-1] > 2.5 * min(t) and t[-1] > 120 and comfy_proc is not None:
                 # the same workflow keeps getting slower inside one ComfyUI (memory builds up even after /free and

@@ -203,6 +203,40 @@ def _versions(name):
     return set(re.findall(r"(?<![\d.])(\d{4}|\d+\.\d+)(?![\d.])", os.path.basename(str(name or "")).replace("_", "-")))
 
 
+def open_vision_judges(model_name, limit=4, log=print):
+    """Vision models on Hugging Face that are the given LM Studio model with its refusals removed ("abliterated" /
+    "heretic" / "uncensored" copies), as GGUF with the vision projector (mmproj) file LM Studio needs to read
+    pictures: [{"repo", "file", "mmproj", "size_gb", "downloads"}], most downloaded first. Searched by the model's
+    own name (google/gemma-4-12b-qat -> gemma-4-12b), so it fits whichever judge is set."""
+    base = re.sub(r"(?i)[-_.](qat|it|instruct|gguf|q\d\w*|\d+bit|mlx)\b.*$", "",
+                  str(model_name).split("/")[-1].split("@")[0])
+    found, seen = [], set()
+    for word in ("abliterated", "heretic", "uncensored"):
+        try:
+            hits = _get("%s/models?search=%s&sort=downloads&direction=-1&limit=20" % (
+                API, urllib.parse.quote("%s %s" % (base, word))))
+        except Exception as e:
+            log("  could not search Hugging Face: %s" % e)
+            return found
+        for h in hits:
+            repo = h.get("id") or h.get("modelId")
+            if not repo or repo in seen or "gguf" not in repo.lower() and "gguf" not in (h.get("tags") or []):
+                continue
+            seen.add(repo)
+            try:
+                files = tree(repo)
+            except Exception:
+                continue
+            mm = [f for f in files if re.search(r"(?i)mmproj.*\.gguf$", f["path"])]
+            main = [f for f in files if re.search(r"(?i)q4_k_m\.gguf$", f["path"]) and "mmproj" not in f["path"].lower()]
+            if mm and main:
+                found.append({"repo": repo, "file": main[0]["path"], "mmproj": mm[0]["path"],
+                              "size_gb": round((main[0]["size"] + mm[0]["size"]) / 1e9, 1), "downloads": h.get("downloads", 0)})
+            if len(found) >= limit:
+                return found
+    return found
+
+
 def tree(repo, rev="main"):
     """Every file of a repository: [{"path", "size", "sha256", "status"}] (status = Hugging Face's scan verdict)."""
     out = []
