@@ -462,6 +462,36 @@ def unrunnable(g, info):
     return ""
 
 
+def swap_variants(g, info):
+    """In one of your own saved workflows, a model file that is not installed under that name is swapped for the
+    installed file in the same loader's list that is the same model apart from precision or one more word in its name
+    (a variant you picked in the dropdown when you ran it, e.g. an abliterated copy), when exactly one file matches.
+    LoRAs are never swapped (another LoRA is another add-on). Returns ["wanted -> used"]."""
+    out = []
+    for n in g.values():
+        cls = str(n.get("class_type") or "")
+        if re.search(r"(?i)lora", cls):
+            continue
+        for f, v in list((n.get("inputs") or {}).items()):
+            if file_installed(info, cls, f, v):
+                continue
+            want = comfy_profile.family_tokens(v)
+            ext = os.path.splitext(v)[1].lower()
+            hits = []
+            for o in comfy_builder.options_of(info, cls, f) or []:
+                if not isinstance(o, str) or os.path.splitext(o)[1].lower() != ext:
+                    continue
+                have = comfy_profile.family_tokens(o)
+                extra = [t for t in have if t not in want]
+                if len(want) >= 3 and all(t in have for t in want) and len(extra) <= 1 \
+                        and not any(re.fullmatch(r"\d+(\.\d+)?", t) for t in extra):
+                    hits.append(o)
+            if len(hits) == 1:
+                n["inputs"][f] = hits[0]
+                out.append("%s -> %s" % (v, hits[0]))
+    return out
+
+
 def file_installed(info, cls, field, v):
     """False when v is a model file the node lists its choices for and it is not one of them (not installed)."""
     if not (isinstance(v, str) and FILE_RE.search(v)):
@@ -511,7 +541,11 @@ def load_examples(dirs, info, library=None, start_image=None):
                     continue
             if isinstance(g, dict) and g and "nodes" not in g and all(
                     isinstance(v, dict) and "class_type" in v and isinstance(v.get("inputs"), dict) for v in g.values()):
+                swapped = swap_variants(g, info)
                 why = unrunnable(g, info)
+                if swapped and not why:
+                    skipped.append("%s: uses %s (the file it names is not installed under that name)"
+                                   % (os.path.splitext(fn)[0], "; ".join(swapped)))
                 if why:
                     skipped.append("%s (%s)" % (os.path.splitext(fn)[0], why))
                     continue
@@ -1109,7 +1143,7 @@ class Agent:
         self.start_image = start_image      # name of the user's first-frame picture in ComfyUI's input folder, or None
         self.examples = load_examples(example_dirs, info, library, start_image)
         for why in getattr(load_examples, "skipped", [])[:8]:
-            log("  [agent] left out your saved workflow %s" % _short(why, 200))
+            log("  [agent] %s your saved workflow %s" % ("using" if ": uses " in why else "left out", _short(why, 200)))
         self.compat = compat or (lambda g: [])
         self.avoid = [a for a in avoid_models if a]
         self.extra = notes

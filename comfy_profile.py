@@ -156,7 +156,7 @@ def mine_examples(examples, base, info=None):
 
 
 # ----------------------------- ComfyUI's bundled example workflows ----------
-_NOISE = re.compile(r"(fp|bf)(8|16|32)|int[48]|nvfp4|e\d+m\d+(fn)?|convrot|scaled|pruned|(^|[-_ ])q\d+(_[a-z0-9]+)*$|\.(safetensors|gguf|ckpt|sft|pt)$", re.I)
+_NOISE = re.compile(r"(fp|bf)(8|16|32)|int[48]|nvfp4|mxfp4|nf4|awq|gptq|exl2|e\d+m\d+(fn)?|convrot|scaled|pruned|(^|[-_ ])q\d+(_[a-z0-9]+)*$|\.(safetensors|gguf|ckpt|sft|pt)$", re.I)
 _TEMPLATES = {}
 EXTRA_TEMPLATES = []          # converted templates (comfy_templates.Library) when the template files are not on disk
 
