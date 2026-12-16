@@ -7236,6 +7236,9 @@ def lora_relevant(name, about, goal):
         lora_side = _stems(" ".join([str(r.get("made_for") or ""), os.path.basename(str(name)).replace("_", " "),
                                      json.dumps(known, ensure_ascii=False)]))
         _RELEVANT[key] = bool(r.get("relates")) and bool(words & _stems(goal)) and bool(words & lora_side)
+        if _RELEVANT[key]:
+            print("  %s counts as made for the request: made for %r, the request's words %r"
+                  % (os.path.basename(str(name)), str(r.get("made_for") or ""), str(r.get("request_words") or "")))
     if _RELEVANT[key]:
         return ""
     return ("what is known about it (name, trigger words, tags, page%s) does not relate to the request; describe it in "

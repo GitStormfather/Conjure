@@ -14,8 +14,10 @@ DESCRIBE_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
     "edits": {"type": "boolean"},
     "not_picture": {"type": "array", "items": {"type": "integer"}, "maxItems": 40}}}
 
-UNFIT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["request_look", "cannot"], "properties": {
+UNFIT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["request_look", "cannot", "one_style"],
+                "properties": {
     "request_look": {"type": "string", "maxLength": 160},
+    "one_style": {"type": "array", "maxItems": 40, "items": {"type": "string", "maxLength": 200}},
     "cannot": {"type": "array", "maxItems": 40, "items": {
         "type": "object", "additionalProperties": False, "required": ["model", "why"],
         "properties": {"model": {"type": "string", "maxLength": 200}, "why": {"type": "string", "maxLength": 160}}}}}}
@@ -74,7 +76,10 @@ def describe_model(ask, name, prompts=(), found=()):
 
 def unfit_models(ask, goal, makes):
     """{model: why} for the models (of makes = {model: what it makes}) whose main look is not the look the request
-    asks for. Models with no description, and every model when the request names no look, are never named."""
+    asks for. When the request names no look, the models made mostly for one drawn style (mostly anime pictures, say):
+    such a model turns every subject into that style's usual subjects (cats into people with cat ears), while a model
+    of photos or of many looks draws what is asked. Models with no description are never named, and nothing is named when no
+    described model would be left."""
     known = {m: d for m, d in makes.items() if d}
     if not known:
         return {}
@@ -82,14 +87,22 @@ def unfit_models(ask, goal, makes):
             "request_look = " + LOOK_DEF + ";\n"
             "cannot = the models whose pictures rarely or never have request_look (judge from its description: a model "
             "whose description includes that look among the looks it makes CAN make it), each {model: exactly as "
-            "listed, why: one short reason}. [] when request_look is \"not stated\".")
+            "listed, why: one short reason}. [] when request_look is \"not stated\";\n"
+            "one_style = the models, exactly as listed, whose description says their pictures are MOSTLY one drawn or "
+            "painted style (\"mostly anime\", \"mostly cartoons\", one painter's style); not a model of photos or "
+            "photo-real pictures, and not one whose pictures mix many looks.")
             % (goal, "\n".join("- %s: %s" % (m, d) for m, d in known.items())), UNFIT_SCHEMA)
-    if not r or str(r.get("request_look", "")).strip().lower().startswith("not stated"):
+    if not r:
         return {}
     out = {}
-    for x in r.get("cannot") or []:
-        if isinstance(x, dict) and x.get("model") in known:
-            out[x["model"]] = str(x.get("why") or "")
+    if str(r.get("request_look", "")).strip().lower().startswith("not stated"):
+        for m in r.get("one_style") or []:
+            if m in known:
+                out[m] = "made mostly for one style, and the request names none"
+    else:
+        for x in r.get("cannot") or []:
+            if isinstance(x, dict) and x.get("model") in known:
+                out[x["model"]] = str(x.get("why") or "")
     if len(out) >= len(known):
         return {}            # no described model fits: the answer cannot be used to choose between them
     return out
