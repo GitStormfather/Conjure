@@ -2924,9 +2924,10 @@ def _scene_of(b64):
     mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
     content = [{"type": "text", "text": (
         "Describe this picture in plain words. style = the kind of picture (a photo, an anime drawing, a 3D render, a "
-        "painting...). place = where it is: the room or outdoor place and what is in the background. people = each "
-        "person or creature in it: hair colour and length, skin tone, build, and anything else that tells them apart "
-        "(not their pose, expression or clothes, which can change). Return JSON: style, place, people.")},
+        "painting...). place = where it is: the room or outdoor place and what is in the background. people = how many "
+        "people or creatures are in it, and for each: hair colour, hair length and skin tone (or fur colour). Nothing "
+        "else about them: pose, expression, clothes and how the body looks change as a video goes on. Return JSON: "
+        "style, place, people.")},
         {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}}]
     payload = {"model": JUDGE_ID, "temperature": 0, "max_tokens": 300, "reasoning_effort": "none",
                "response_format": {"type": "json_schema", "json_schema": {"name": "scene", "strict": True, "schema": SCENE_SCHEMA}},
@@ -2955,8 +2956,8 @@ def drift_from_start(media):
             "Two descriptions: A is the picture a video started from, B a frame from later in that video.\n"
             "A: style: %s; place: %s; people: %s\nB: style: %s; place: %s; people: %s\n"
             "For each of style, place and people, are A and B the same, or different? The same place seen from "
-            "another angle or closer, or the same people in another pose, with another expression or with fewer "
-            "clothes, is the same. Different hair colour, another room or a person who was not there is different. "
+            "another angle or closer is the same place; another kind of room is a different place. People are "
+            "different only when the number of people, a hair colour, a hair length or a skin tone differs. "
             "JSON {\"style\": ..., \"place\": ..., \"people\": ...}" % (
                 start.get("style"), start.get("place"), start.get("people"),
                 later.get("style"), later.get("place"), later.get("people")), SAME_SCENE_SCHEMA, 0)
