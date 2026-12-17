@@ -5720,10 +5720,21 @@ def lora_triggers(names):
             ci = comfy_civitai.lora_info(path, lambda *a: None) or {}
         except Exception:
             continue
+        keys = []
         for w in ci.get("trigger_words") or []:
             w = str(w).strip().strip(",")
-            if 2 < len(w) <= 300 and not re.search(r"(?i)\b(see|check|read)\b.{0,30}\b(description|page|notes|details)\b", w):
-                out.append(w)
+            if not 2 < len(w) <= 300 or re.search(r"(?i)\b(see|check|read)\b.{0,30}\b(description|page|notes|details)\b", w):
+                continue
+            if len(w.split()) > 4:
+                # a whole example prompt in the trigger field is not a trigger; one that starts with a short key
+                # ("key words, a woman is ...") keeps that key
+                first = w.split(",")[0].strip()
+                if "," not in w or len(first.split()) > 4:
+                    continue
+                w = first
+            if w not in keys:
+                keys.append(w)
+        out += sorted(keys, key=len)[:2]           # the shortest one or two
     return list(dict.fromkeys(out))
 
 
