@@ -143,7 +143,7 @@
 <div id="logsheet">
   <div class="top row spread"><button class="pill" id="logback">&larr; Back</button><b>Activity</b>
     <label><input type="checkbox" id="logdetails">Builder steps</label></div>
-  <div id="logbody"><pre id="logtext"></pre></div>
+  <div id="logbody"><div id="logerr" class="small" style="color:var(--bad)"></div><pre id="logtext"></pre></div>
 </div>
 
 <script>
@@ -431,9 +431,12 @@ async function pollLog(reset) {
       const s = document.createElement("span"); s.className = tag || ""; s.textContent = line; frag.appendChild(s);
     }
     $("logtext").appendChild(frag);
-    logFrom = r.next;
+    logFrom = r.next; $("logerr").textContent = "";
     if (atEnd || reset) body.scrollTop = body.scrollHeight;
-  } catch (e) { $("logtext").appendChild(document.createTextNode("\n(" + e.message + ")\n")); }
+  } catch (e) {                            // said once, not added to the log on every try
+    $("logerr").textContent = "Cannot get the log: " + e.message +
+      (e.message === "not found" ? " (restart Conjure on the computer: it is older than this page)" : "");
+  }
   finally { logBusy = false; }
 }
 $("tolog").onclick = () => {
