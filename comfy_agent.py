@@ -2743,14 +2743,19 @@ class Agent:
         if doc:
             fmt_from += (" - an example only: where it differs from HOW TO PROMPT THIS MODEL above, follow the "
                          "documentation's format and syntax, not this example's")
+        # the user's picture, as the vision model saw it: right under the request, not lost among the notes
+        pic = re.search(r"THE USER'S PICTURE[^:\n]*\(as the vision model saw it\): [^\n]*", str(self.extra or ""))
         text = ("Write the prompt text for this request. The workflow is already built and works; only its prompt text "
-                "changes.\nUSER REQUEST: %s\nMODEL: %s\n%sPROMPT STYLES (use the one for this model):\n%s\n"
+                "changes.\nUSER REQUEST: %s\n%sMODEL: %s\n%sPROMPT STYLES (use the one for this model):\n%s\n"
                 "%s (copy its FORMAT - layout, length, tags or sentences, sections - never its subject; "
                 "tags for who or how many are in the picture, such as 1girl, 1boy, solo or 2girls, are subject, not "
                 "format: write the ones THIS request's subjects need):\n%s\n"
                 "%s%s%s\n"
                 "Reply with JSON: positive = the prompt for THIS request in that format; negative = %s." % (
-                    self.goal, ", ".join(main_models(self.g.nodes)),
+                    self.goal,
+                    ("%s\nDescribe THIS picture's subject and place in the prompt (the same person, the same room), "
+                     "never another one.\n" % pic.group(0).strip()) if pic else "",
+                    ", ".join(main_models(self.g.nodes)),
                     ("HOW TO PROMPT THIS MODEL (its documentation) - write the prompt in exactly this format, using "
                      "its fields and markers for everything the request asks for (for example spoken words in its "
                      "dialogue syntax):\n%s\n" % comfy_profile.cut_guide(doc)) if doc else "",
