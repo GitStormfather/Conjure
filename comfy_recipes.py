@@ -239,26 +239,80 @@ def passed_request(task, models, goal, book=None, ask=None):
     return out
 
 
+PASS_MARK = None          # the run's pass score (set by the run): a score of yours below it is a fail
+
+
+def _task_of_run(d):
+    """The job a run's results.json says it did (see task_of)."""
+    picture = bool(d.get("start_image"))
+    if str(d.get("media") or "").lower() == "video":
+        return "video from a picture" if picture else "video"
+    if picture:
+        return "edit a picture" if d.get("edit") else "image from a picture"
+    return "image"
+
+
+def your_verdicts(task, goal, ask=None, runs_dir=None):
+    """{model: {run: passed}} from the scores you gave results of this same request and job, in every run - one
+    you stopped too, which never updates a recipe. A run passed for a model when you scored one of its results at
+    or above the pass mark, and failed when you scored some and none reached it."""
+    out = {}
+    if PASS_MARK is None:
+        return out
+    runs_dir = runs_dir or os.path.join(HERE, "runs")
+    try:
+        names = sorted(os.listdir(runs_dir))
+    except OSError:
+        return out
+    for run in names:
+        try:
+            with open(os.path.join(runs_dir, run, "results.json"), encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        scored = []
+        for c in d.get("candidates") or []:
+            try:
+                scored.append((c, float(c["user_score"])))
+            except (KeyError, TypeError, ValueError):
+                pass
+        if not scored or _task_of_run(d) != task or not same_request(str(d.get("prompt") or ""), goal, ask):
+            continue
+        for c, ys in scored:
+            try:
+                with open(os.path.join(runs_dir, run, str(c.get("graph") or "")), encoding="utf-8") as fh:
+                    m = os.path.basename(str(main_model(json.load(fh)) or "").replace("\\", "/"))
+            except (OSError, ValueError, AttributeError):
+                continue
+            if m:
+                got = out.setdefault(m, {})
+                got[run] = got.get(run, False) or ys >= PASS_MARK
+    return out
+
+
 def failed_request(task, models, goal, book=None, ask=None):
-    """{model: how many earlier runs of this same request it failed}, for the models whose recipe for this job never
-    passed it (a pass you scored below the mark is a fail): another model should get its turn first."""
+    """{model: how many earlier runs of this same request it failed}, for the models that never passed it: another
+    model should get its turn first. A pass you scored below the mark is a fail, and so is a run you stopped where
+    you scored its results below the mark (your_verdicts); a result you scored at the mark is a pass."""
     book = book or load()
+    try:
+        yours = your_verdicts(task, goal, ask)
+    except Exception:
+        yours = {}
     out = {}
     for m in models:
-        fails, passes = set(), 0
+        verdict = {}                                   # run: passed
         for r in ((book["recipes"].get("%s | %s" % (task, m)) or {}).get("runs") or []):
             try:
                 with open(os.path.join(HERE, "runs", r["run"], "results.json"), encoding="utf-8") as fh:
                     asked = str(json.load(fh).get("prompt") or "")
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            if not same_request(asked, goal, ask):
-                continue
-            if r.get("passed") and not r.get("disagreed"):
-                passes += 1
-            else:
-                fails.add(r["run"])
-        if fails and not passes:
+            if same_request(asked, goal, ask):
+                verdict[r["run"]] = verdict.get(r["run"], False) or bool(r.get("passed") and not r.get("disagreed"))
+        verdict.update(yours.get(os.path.basename(m.replace("\\", "/")), {}))   # your own scores decide a run
+        fails = [run for run, ok in verdict.items() if not ok]
+        if fails and not any(verdict.values()):
             out[m] = len(fails)
     return out
 

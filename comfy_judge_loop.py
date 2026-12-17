@@ -8459,6 +8459,7 @@ def main():
     goal = (a.prompt or "").strip()
     if not goal and not a.check and sys.stdin.isatty():
         goal = input("What should it make? ").strip()
+    comfy_recipes.PASS_MARK = CFG["pass_threshold"]     # your scores below it count as fails (failed_request)
     look = " ".join(str(CFG.get("art_style") or "").split()) if CFG.get("media") != "video" else ""
     if goal and look and look.lower() not in goal.lower():         # (pictures only: videos have no Style choice)
         # the style you chose is part of the request: the model choice, the prompt and the judge all go by it
