@@ -8024,8 +8024,6 @@ def lora_relevant(name, about, goal):
 FAILING = []                       # what the last two results both got wrong (set before each plan)
 LAST_FAILING = []
 FIXES = {}                         # LoRA -> the failing problem it is made to fix, this run
-FAILED_WITH = set()                # LoRAs (base names) in use in both results that got FAILING wrong: not a fix for it
-LAST_USED = set()
 _FIX_ASKED = {}                    # (LoRA, problems) -> problem or "", asked once per run
 FIX_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["made_for", "fixes", "problem"],
               "properties": {"made_for": {"type": "string", "maxLength": 160}, "fixes": {"type": "boolean"},
@@ -8047,8 +8045,6 @@ def lora_fixes(name, about):
     movement when the requested movement is too weak - or "": a LoRA need not be named by the request to be what the
     result lacks. Asked of the loaded LM Studio model from what is known about the LoRA; the problem must be quoted
     from the list, and a second question checks that what the LoRA is for does answer it."""
-    if comfy_models.base(name).lower() in FAILED_WITH:
-        return ""                        # in use while it kept failing: it did not fix it
     key = (name, tuple(FAILING))
     if key in _FIX_ASKED:
         return _FIX_ASKED[key]
@@ -8764,14 +8760,6 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
             now.append(w)
     FAILING[:] = [w for w in now if w in LAST_FAILING]
     LAST_FAILING[:] = now
-    # a LoRA that was in use while the problem kept coming back did not fix it: it is not offered as made to fix it
-    used = {comfy_models.base(v).lower() for v in active_loras(wf, info).values() if v}
-    if FAILING:
-        FAILED_WITH.update(used & LAST_USED)
-        for k in [k for k in FIXES if comfy_models.base(k).lower() in FAILED_WITH]:
-            print("  %s was in use while it kept failing - no longer offered as made to fix it" % os.path.basename(k))
-            del FIXES[k]
-    LAST_USED.clear(); LAST_USED.update(used)
     text = PLAN_INSTRUCTIONS.format(
         goal=goal, seed=best.get("seed"), in_use=json.dumps(active_loras(wf, info)),
         loras=json.dumps(tried_marked({k: v for k, v in fitting_loras(wf, catalog).items()
