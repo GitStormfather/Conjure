@@ -1169,6 +1169,7 @@ class Agent:
         self.denied = {}            # missing-model asks the user already answered with other instructions
         self.upgrade_asked = False  # offered a different model after every installed one was tried
         self.intent, self.intent_step, self.step, self.last_thought = "", 0, 0, ""
+        self.lost = set()           # (node, input) a deleted node fed, left without a link
         self.added = set()          # nodes the builder itself created (auto-fixes only ever touch these, never your own graph)
         self.added_at = {}          # node id -> step it was added (a fresh node gets a few steps to be wired up)
         self.added_edit, self.edits = {}, 0   # node id -> graph changes made before it was added; graph changes so far
@@ -1236,9 +1237,37 @@ class Agent:
             probs.append("base model %s was already tried and scored badly - build with a different base model" % ", ".join(bad))
         return probs
 
+    def pass_through(self, nid):
+        """{output slot: the link into this node of the same type}, for the outputs that hand on what one input takes
+        (a LoRA loader's MODEL and CLIP); an output with no such input, or with two, is left out."""
+        n = self.g.nodes.get(nid) or {}
+        meta = self.info.get(n.get("class_type")) or {}
+        types = {f: str(spec_type(sp)) for f, (sp, _r) in node_inputs(meta).items()}
+        out = {}
+        for slot, t in enumerate(meta.get("output") or []):
+            src = [v for f, v in (n.get("inputs") or {}).items() if is_link(v) and types.get(f) == str(t)]
+            if len(src) == 1:
+                out[slot] = src[0]
+        return out
+
     def sanity(self):
         """Generic 'valid but nonsense' checks. No model-family knowledge: only how the graph is wired."""
         g, probs = self.g.nodes, []
+        # inputs a deleted node fed that are still empty: a switch's inputs are optional, so ComfyUI's own check passes
+        # a switch left with nothing to pass on, and the run fails
+        empty = sorted((o, k) for o, k in self.lost if o in g and not is_link(g[o]["inputs"].get(k)))
+        if empty:
+            probs.append("these inputs lost their link when a node was deleted and are still empty: %s. Connect each to "
+                         "the node that should feed it" % ", ".join("%s.%s" % u for u in empty))
+        # a stage the builder added that hands on what it takes (a LoRA loader) while nothing takes its main output:
+        # the stage is skipped (a LoRA whose MODEL goes nowhere changes nothing in the picture)
+        for nid in sorted(self.added & set(g)):
+            for slot, src in self.pass_through(nid).items():
+                if slot == 0 and not any(is_link(v) and v[0] == nid and v[1] == slot for n in g.values() for v in n["inputs"].values()):
+                    t = (self.info.get(g[nid]["class_type"]) or {}).get("output", [])[slot]
+                    probs.append("node %s (%s) takes the %s from node %s but nothing uses the %s it gives, so it changes "
+                                 "nothing there: connect what node %s's %s fed to node %s instead" % (
+                                     nid, g[nid]["class_type"], t, src[0], t, src[0], t, nid))
         outs = [nid for nid, n in g.items() if (self.info.get(n["class_type"]) or {}).get("output_node")
                 and not re.search("preview", n["class_type"], re.I)]
         reach, stack = set(), list(outs)
@@ -2022,9 +2051,24 @@ class Agent:
                 return "Node %s (%s) belongs to the chosen base model and its matching parts: keep it. Add your stage with insert_node/add_node." % (
                     nid, self.g.nodes[nid]["class_type"])
             users = [(o, k) for o, n in self.g.nodes.items() for k, v in n["inputs"].items() if is_link(v) and v[0] == nid]
-            del self.g.nodes[nid]
-            for o, k in users: del self.g.nodes[o]["inputs"][k]
-            return "deleted node %s.%s" % (nid, (" These inputs lost their link and need a new one: " + ", ".join("%s.%s" % u for u in users)) if users else "")
+            through = self.pass_through(nid)
+            gone = self.g.nodes.pop(nid)
+            joined, lost = [], []
+            for o, k in users:
+                src = through.get(self.g.nodes[o]["inputs"][k][1])
+                if src:
+                    # a stage that takes a thing and gives the same kind back (a LoRA loader's MODEL and CLIP):
+                    # what it fed now takes what fed it, so taking the stage out does not break the chain
+                    self.g.nodes[o]["inputs"][k] = list(src)
+                    joined.append("%s.%s <- node %s" % (o, k, src[0]))
+                else:
+                    del self.g.nodes[o]["inputs"][k]
+                    lost.append((o, k))
+            self.lost |= set(lost)
+            return "deleted node %s (%s).%s%s" % (
+                nid, gone["class_type"],
+                (" Reconnected to what fed it: " + ", ".join(joined) + ".") if joined else "",
+                (" These inputs lost their link and need a new one: " + ", ".join("%s.%s" % u for u in lost)) if lost else "")
         if act == "show_graph":
             return self.g.text(self.cat)
         if act == "request_download":
