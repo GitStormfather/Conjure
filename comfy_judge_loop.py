@@ -5720,8 +5720,21 @@ def lora_triggers(names):
             ci = comfy_civitai.lora_info(path, lambda *a: None) or {}
         except Exception:
             continue
+        words = ci.get("trigger_words") or []
+        if isinstance(words, str):           # kept as text in an older cache entry: "['a', 'b']"
+            try:
+                words = ast.literal_eval(words)
+            except Exception:
+                words = [words]
+        if not words:
+            # no trigger words listed: a page that names one in its description ("Trigger word: moawxx")
+            # the word, and up to three more in small letters (a description often runs on: "moawxx This LoRA ...")
+            m = re.search(r"(?i:\btrigger(?:\s+words?|\s+phrase)?(?:\s+(?:is|are)\s*[:=]?|\s*[:=]))\s*[\"'`]?"
+                          r"([^\s\"'`,.;:]+(?:[ \t]+[a-z0-9_][^\s\"'`,.;:]*){0,3})",
+                          str(ci.get("about") or ci.get("page") or ""))
+            words = [m.group(1).strip()] if m else []
         keys = []
-        for w in ci.get("trigger_words") or []:
+        for w in words if isinstance(words, (list, tuple)) else []:
             w = str(w).strip().strip(",")
             if not 2 < len(w) <= 300 or re.search(r"(?i)\b(see|check|read)\b.{0,30}\b(description|page|notes|details)\b", w):
                 continue
@@ -5734,7 +5747,7 @@ def lora_triggers(names):
                 w = first
             if w not in keys:
                 keys.append(w)
-        out += pick_triggers(name, keys)
+        out += pick_triggers(name, keys, str(ci.get("about") or "")[:600])
     return list(dict.fromkeys(out))
 
 
@@ -5743,7 +5756,7 @@ TRIGGER_PICK_SCHEMA = {"type": "object", "additionalProperties": False, "require
 _TRIGGER_PICKS = {}
 
 
-def pick_triggers(name, keys):
+def pick_triggers(name, keys, about=""):
     """The trigger words to use of a LoRA's keys: its one key; of several, the one or two that fit the request (a LoRA
     for several acts has one key for each, and a key for an act the request does not ask for would add that act),
     chosen by the loaded LM Studio model from the list itself. None of several when none fits or nothing can choose."""
@@ -5752,10 +5765,13 @@ def pick_triggers(name, keys):
     goal = THIS_RUN.get("goal") or ""
     key = (name, tuple(keys), goal)
     if key not in _TRIGGER_PICKS:
-        r = ask_schema("A LoRA file: %s\nIts trigger words (each one calls up something it was trained on): %s\n"
-                       "REQUEST: %s\n\nfit: the trigger words for what this request asks for, copied exactly from "
-                       "the list - at most two; none when none of them is for something the request asks for. JSON "
-                       "{\"fit\": [...]}" % (os.path.basename(str(name)), json.dumps(keys, ensure_ascii=False), goal),
+        r = ask_schema("A LoRA file: %s\nWhat its page says: %s\nIts trigger words: %s\nREQUEST: %s\n\nA LoRA "
+                       "for several things has one trigger word for each; a made-up word (a code name) may also stand "
+                       "for all the LoRA does. fit: the trigger words that call up what this request asks for, copied "
+                       "exactly from the list - at most two; a word that stands for the whole LoRA fits when the LoRA "
+                       "is made for what the request asks for. Empty only when every word is for something the request "
+                       "does not ask for. JSON {\"fit\": [...]}" % (
+                           os.path.basename(str(name)), about or "nothing", json.dumps(keys, ensure_ascii=False), goal),
                        TRIGGER_PICK_SCHEMA, 0) if goal and LMS_LOADED else None
         if r is None:
             return []                    # nothing could choose now: asked again later, when the judge is loaded
