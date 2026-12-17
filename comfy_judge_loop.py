@@ -8333,6 +8333,7 @@ MUST_CHANGE_NOTE = ("\nTHE LAST %d ROUNDS CHANGED ONLY THE PROMPT, AND THE SCORE
 
 
 LORA_FALLBACK = set()          # LoRAs Conjure added itself in this run after plans that changed nothing
+NO_TEST = set()                # LoRAs whose test without them could not be set up in this run (not tried again)
 LORA_ADDED = set()             # (LoRA, strength) added to the workflow in this run
 
 
@@ -9823,7 +9824,7 @@ def main():
                     st = 1.0
                 return (not comfy_facts.is_speed_lora(n, ask=False), -st)
             untested = sorted([(nid, n) for nid, n in live.items() if n and not comfy_recipes.lora_tested(cur_model, n)
-                               and n not in pinned], key=suspicion)
+                               and n not in pinned and n not in NO_TEST], key=suspicion)
             if not collapsed:
                 # a speed LoRA is tested once per model even when the pictures look fine: it often costs quality
                 untested = [x for x in untested if comfy_facts.is_speed_lora(x[1], ask=False)]
@@ -9850,7 +9851,8 @@ def main():
                                    title="TAKE THE SPEED LORA OUT OF THE GRAPH BELOW (a test of what it costs):"):
                         removed = structural_change(old_wf, wf) and name not in active_loras(wf, info).values()
                     if not removed:
-                        print("  the builder did not take the speed LoRA out")
+                        print("  the builder did not take the speed LoRA out - not tried again in this run")
+                        NO_TEST.add(name)
                         wf = old_wf
                         adopt(wf)
                 else:
