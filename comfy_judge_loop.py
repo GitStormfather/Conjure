@@ -8836,6 +8836,19 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
         if again and (again.get("changes") or again.get("lora_changes")):
             return again
         print("  it still changed only the prompt")
+        pick = untried_lora(wf, info, goal, catalog)
+        if pick:
+            # rewording alone has not helped for rounds: Conjure adds one installed LoRA found made for this request
+            # or for what keeps failing, not used yet in this run (the prompt rewrite is kept)
+            name, strength = pick
+            LORA_FALLBACK.add(name)
+            print("  so Conjure adds an installed LoRA %s, not tried yet in this run: %s (%s)"
+                  % ("made to fix what keeps failing" if name in FIXES else "made for this request", name, strength))
+            plan = dict(plan, lora_changes=[{"action": "add", "lora": name, "strength": strength,
+                                             "target": next(iter(model_targets(wf)), ""),
+                                             "reason": "rewording alone did not help for rounds; "
+                                                       + ("made to fix: " + FIXES[name][:80] if name in FIXES
+                                                          else "made for this request")}])
     return plan
 
 
