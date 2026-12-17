@@ -5734,8 +5734,37 @@ def lora_triggers(names):
                 w = first
             if w not in keys:
                 keys.append(w)
-        out += sorted(keys, key=len)[:2]           # the shortest one or two
+        out += pick_triggers(name, keys)
     return list(dict.fromkeys(out))
+
+
+TRIGGER_PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["fit"], "properties": {
+    "fit": {"type": "array", "items": {"type": "string"}, "maxItems": 2}}}
+_TRIGGER_PICKS = {}
+
+
+def pick_triggers(name, keys):
+    """The trigger words to use of a LoRA's keys: its one key; of several, the one or two that fit the request (a LoRA
+    for several acts has one key for each, and a key for an act the request does not ask for would add that act),
+    chosen by the loaded LM Studio model from the list itself. None of several when none fits or nothing can choose."""
+    if len(keys) <= 1:
+        return list(keys)
+    goal = THIS_RUN.get("goal") or ""
+    key = (name, tuple(keys), goal)
+    if key not in _TRIGGER_PICKS:
+        r = ask_schema("A LoRA file: %s\nIts trigger words (each one calls up something it was trained on): %s\n"
+                       "REQUEST: %s\n\nfit: the trigger words for what this request asks for, copied exactly from "
+                       "the list - at most two; none when none of them is for something the request asks for. JSON "
+                       "{\"fit\": [...]}" % (os.path.basename(str(name)), json.dumps(keys, ensure_ascii=False), goal),
+                       TRIGGER_PICK_SCHEMA, 0) if goal and LMS_LOADED else None
+        if r is None:
+            return []                    # nothing could choose now: asked again later, when the judge is loaded
+        picked = [k for k in keys if k in [str(x).strip() for x in (r.get("fit") or [])]][:2]
+        _TRIGGER_PICKS[key] = picked
+        if not picked:
+            print("  none of the trigger words of %s fits the request (%s) - none used"
+                  % (os.path.basename(str(name)), ", ".join(keys)))
+    return _TRIGGER_PICKS[key]
 
 
 def with_sentences(prompt, phrases):
