@@ -2584,6 +2584,19 @@ class Agent:
             known += ("\nALREADY PASSED THIS SAME REQUEST HERE: %s. Pick it unless the request needs something it "
                       "cannot do." % ", ".join(passed))
             self.log("  [agent] already passed this same request here: %s" % ", ".join(passed))
+        good = []
+        if not passed:
+            try:
+                good = [b for b in comfy_recipes.never_missed(task, choices) if b not in failed]
+            except Exception:
+                good = []
+            if good and len(good) < len(choices) and not self.asked_for(choices):
+                # a model that has passed this kind of job here and never missed goes first, ahead of untried ones;
+                # the others stay choices, and the run moves on to them if it keeps failing
+                choices = good + [b for b in choices if b not in good]
+                known += ("\nPASSED THIS KIND OF JOB HERE WITH NO MISSES: %s. Pick it unless the request needs "
+                          "something it cannot do (a model never tried here has no such record)." % ", ".join(good))
+                self.log("  [agent] passed this kind of job here with no misses, so it goes first: %s" % ", ".join(good))
         schema["properties"]["base_model"]["enum"] = choices or [""]
         try:
             measured = {m: s for m, s in comfy_recipes.timings(task).items() if m in choices}
@@ -2601,8 +2614,9 @@ class Agent:
             known += ("\nHOW EACH MODEL HAS DONE HERE AT THIS KIND OF JOB (Conjure's own runs; a model not listed was "
                       "never tried): " + "; ".join("%s: %s" % kv for kv in records.items())
                       + ". These count every request of this kind of job, whatever it showed: judge from the requests "
-                      "listed whether a model passed pictures like THIS one (the same subject, look and style). A "
-                      "model that passed only other subjects or another style has no record for this request.")
+                      "listed whether a model passed pictures like THIS one (the same subject, look and style)."
+                      + ("" if good else " A model that passed only other subjects or another style has no record "
+                                         "for this request."))
             self.log("  [agent] how each model has done here (told to the builder): "
                      + "; ".join("%s: %s" % kv for kv in records.items()))
         self.log("  [agent] base models to choose from: %s" % ", ".join(choices))

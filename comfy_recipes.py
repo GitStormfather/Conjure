@@ -317,6 +317,20 @@ def failed_request(task, models, goal, book=None, ask=None):
     return out
 
 
+def never_missed(task, models, book=None):
+    """The models whose recipe for this job passed here and never missed (a pass you scored below the mark, or
+    disagreed with, is a miss), most passes first: the builder is pointed at one of them before an untried model."""
+    book = book or load()
+    out = []
+    for m in models:
+        rec = book["recipes"].get("%s | %s" % (task, m)) or {}
+        runs = rec.get("runs") or []
+        passes = sum(1 for r in runs if r.get("passed") and not r.get("disagreed"))
+        if passes and passes == len(runs) and not rec.get("losses"):
+            out.append((passes, m))
+    return [m for _n, m in sorted(out, key=lambda t: -t[0])]
+
+
 def track_records(task, models, book=None):
     """{model: how its recipe for this job has done on this PC, with the requests it passed}, for the models that
     have one: the builder weighs a model that already passed a similar request above one never tried."""
