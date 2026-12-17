@@ -1461,7 +1461,34 @@ def grow_context(err, data):
     return True
 
 
+LMS_WAITS = (5, 10, 15, 20, 25, 30)   # seconds between tries when the connection to LM Studio drops (~2 min in all)
+
+
+def dropped(e):
+    """Whether an error is the connection to LM Studio failing (a VPN or firewall switching on or off, the server
+    restarting), not an answer from the model: the request never got through, or was cut off on its way."""
+    if isinstance(e, urllib.error.URLError) and not isinstance(e, urllib.error.HTTPError):
+        return not isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout))
+    if isinstance(e, (ConnectionError, BrokenPipeError)):
+        return True
+    return bool(re.search(r'"error"\s*:\s*"terminated"', str(e)))
+
+
 def http_json(url, data=None, timeout=60):
+    """http() as JSON. A request to LM Studio whose connection drops is tried again for about two minutes."""
+    lms = ":%d/" % CFG["lms_port"] in url
+    for i, wait in enumerate(LMS_WAITS + (None,)):
+        try:
+            return _http_json(url, data, timeout)
+        except Exception as e:
+            if not (lms and wait and dropped(e)):
+                raise
+            print("  the connection to LM Studio failed (%s) - trying again in %d s (%d/%d)" % (
+                str(e)[:120], wait, i + 1, len(LMS_WAITS)))
+            time.sleep(wait)
+
+
+def _http_json(url, data=None, timeout=60):
     try:
         return json.loads(http(url, data, timeout).decode())
     except Exception as e:
