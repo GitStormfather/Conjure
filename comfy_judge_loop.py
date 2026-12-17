@@ -5677,6 +5677,14 @@ def keep_picture(goal, prompt):
         says, new = str(c.get("prompt_says") or "").strip(), str(c.get("use_instead") or "").strip()
         if not says or not new or says == new or says not in prompt:
             continue                       # only the prompt's own words are replaced
+        lost = (_stems(says) - _stems(new)) & _stems(goal)
+        if lost:                           # the request's own words are what it asks for, never a conflict
+            print("  kept %r: the picture check would take out the request's own words (%s)" % (says, ", ".join(sorted(lost))))
+            continue
+        at = prompt.index(says)
+        art = re.search(r"\b(a|an|the)\s+$", prompt[:at], re.I)
+        if art and re.match(r"(a|an|the)\s", new, re.I):
+            prompt = prompt[:art.start()] + prompt[at:]      # "a " + "a red coat" is one article
         prompt = prompt.replace(says, new)
         print("  the prompt said %r, but your picture shows %s - now %r" % (says, c.get("picture_shows"), new))
     return prompt
@@ -7568,6 +7576,25 @@ RELEVANT_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
                    "properties": {"made_for": {"type": "string"}, "relates": {"type": "boolean"},
                                   "request_words": {"type": "string"}}}
 _RELEVANT = {}                     # (LoRA, request) -> True / False, asked once per run
+ASKS_FOR_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["asks", "request_words"],
+                   "properties": {"asks": {"type": "boolean"}, "request_words": {"type": "string"}}}
+
+
+def request_asks_for(goal, thing):
+    """Whether the request itself asks for this thing (what a LoRA is made for), asked on its own with nothing about
+    the LoRA in view: one that only shares a body part, object, person or place with the request is made for
+    something else. True / False, or None when it could not be asked. Counts only with the request's own words
+    for it, most of them copied from the request."""
+    r = ask_schema("REQUEST: %s\nTHING: %s\n\nDoes the request ask for this thing itself - would a result that does "
+                   "exactly what the request says, and nothing more, show it? Sharing a body part, object, person, "
+                   "creature or setting with the thing is not enough: the request must ask for that same act, pose, "
+                   "subject, sound or style, in its own words or in other words for the same thing. request_words: "
+                   "the request's words that ask for it, copied from the request (\"\" when it does not). JSON "
+                   "{\"asks\": true or false, \"request_words\": \"...\"}" % (goal, thing), ASKS_FOR_SCHEMA, 0)
+    if r is None:
+        return None
+    words = _stems(str(r.get("request_words") or ""))
+    return bool(r.get("asks")) and bool(words) and len(words & _stems(goal)) >= 0.8 * len(words)
 
 
 def lora_relevant(name, about, goal):
@@ -7602,9 +7629,13 @@ def lora_relevant(name, about, goal):
         lora_side = _stems(" ".join([str(r.get("made_for") or ""), os.path.basename(str(name)).replace("_", " ")]
                                     + [str(x) for k in ("civitai_name", "trigger_words", "tags")
                                        for x in ((known.get(k) or []) if isinstance(known.get(k), list) else [known.get(k) or ""])]))
-        # every one of the quoted words must be the request's: "a cat chasing a dog" for a request naming only the
-        # cat quotes the LoRA's act, not the request's
-        _RELEVANT[key] = bool(r.get("relates")) and bool(words) and words <= _stems(goal) and bool(words & lora_side)
+        # the quoted words must be the request's (most of them: a judge may change a word's form or add a small one),
+        # and they must be what the LoRA is for; then the request is asked on its own whether it asks for what the
+        # LoRA is made for - a request and a LoRA can share a word ("a cat chasing a dog" and a LoRA for dogs
+        # sleeping) and still be about different things
+        made = str(r.get("made_for") or "").strip()
+        _RELEVANT[key] = (bool(r.get("relates")) and bool(words) and len(words & _stems(goal)) >= 0.8 * len(words)
+                          and bool(words & lora_side) and bool(made) and request_asks_for(goal, made) is True)
         if _RELEVANT[key]:
             print("  %s counts as made for the request: made for %r, the request's words %r"
                   % (os.path.basename(str(name)), str(r.get("made_for") or ""), str(r.get("request_words") or "")))
