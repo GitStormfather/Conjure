@@ -2483,6 +2483,15 @@ class Agent:
                 return False
         return bool(set(self.media_bases()) - before)
 
+    def asked_for(self, models):
+        """The models this run asks the builder to use by name ("Build the workflow around the ... base model X"),
+        not every model the notes mention: your notes on earlier results name the model each was made with, and a
+        model you found wrong there is no model the run asks for."""
+        text = str(self.extra or "")
+        asks = [text[m.end():m.end() + 300].split(":")[0]
+                for m in re.finditer(r"Build the workflow around the (?:installed )?base model ", text)]
+        return {b for b in models if any(os.path.basename(b.replace("\\", "/")) in a for a in asks)}
+
     def make_plan(self):
         ex = "\n".join("- " + example_summary(n, g)[:200] for n, g in self.ordered_examples()[:14])
         bases = self.media_bases()
@@ -2539,7 +2548,7 @@ class Agent:
                 unfit = {}
             # a model the run asks for by name (an installed model of another family it is trying) is kept: left
             # out, the builder is told to use a model it cannot choose, and goes round in circles
-            named = {b for b in choices if os.path.basename(b.replace("\\", "/")) in str(self.extra or "")}
+            named = self.asked_for(choices)
             for b in named & set(unfit):
                 self.log("  [agent] kept %s though %s: this run asks for it" % (b, unfit.pop(b)))
             keep = [b for b in choices if b not in unfit]
@@ -2556,7 +2565,7 @@ class Agent:
             failed = comfy_recipes.failed_request(task, choices, self.goal, ask=self.ask)
         except Exception:
             failed = {}
-        named = {b for b in choices if os.path.basename(b.replace("\\", "/")) in str(self.extra or "")}
+        named = self.asked_for(choices)
         rest = [b for b in choices if b not in failed or b in named]
         if failed and rest and len(rest) < len(choices):
             # a model that only ever failed this very request waits while another can do the job: the choice is
