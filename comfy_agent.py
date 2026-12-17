@@ -2590,7 +2590,9 @@ class Agent:
                 good = [b for b in comfy_recipes.never_missed(task, choices) if b not in failed]
             except Exception:
                 good = []
-            if good and len(good) < len(choices) and not self.asked_for(choices):
+            if len(good) >= len(choices) or self.asked_for(choices):
+                good = []                   # nothing to put ahead, or the run asks for a model by name
+            if good:
                 # a model that has passed this kind of job here and never missed goes first, ahead of untried ones;
                 # the others stay choices, and the run moves on to them if it keeps failing
                 choices = good + [b for b in choices if b not in good]
