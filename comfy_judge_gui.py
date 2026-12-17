@@ -61,6 +61,8 @@ def log_tag(line, header, details):
         header = True
     elif line[:1] in (" ", "\t") or not header:
         header = False
+    if line.startswith("  #"):             # the models block (print_models): its own colour, always shown
+        return "models", False
     important = not re.match(r"\s*(\[agent\]|\[gate\]|searching:|search failed|Loading weights|warnings\.warn|.*UserWarning)", line)
     if not important and not details:
         return None, header
@@ -2111,6 +2113,8 @@ class App:
         self.log.pack(fill="both", expand=True, padx=(10, 0), pady=(0, 10))
         for tag, col in (("round", "#7cb7ff"), ("score", GOOD), ("warn", WARN), ("err", BAD), ("dim", FAINT)):
             self.log.tag_configure(tag, foreground=col)
+        # the models in use: bold on its own background, so it stands out when scrolling
+        self.log.tag_configure("models", foreground="#ffd27a", background="#2a2416", font=("Consolas", 9, "bold"))
         self._redraw_log()
 
     def _redraw_log(self):

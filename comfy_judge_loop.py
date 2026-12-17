@@ -6971,12 +6971,18 @@ def models_in_use(wf):
     return [(k, v) for k, v in out.items() if v]
 
 
+MODELS_RULE = "  " + "#" * 78           # the models block's frame: easy to find when scrolling the log
+
+
 def print_models(wf, title="MODELS IN USE"):
-    """The models block of the log (models_in_use)."""
+    """The models block of the log (models_in_use), in a frame of # lines; each line starts "  #", which the
+    window's Activity log and the phone page show in their own colour."""
     rows = models_in_use(wf)
-    print("  %s:" % title)
+    print(MODELS_RULE)
+    print("  #  %s" % title)
     for kind, items in rows or [("(none found)", [])]:
-        print("    %-18s %s" % (kind + ":", ", ".join(items)))
+        print("  #    %-18s %s" % (kind + ":", ", ".join(items)))
+    print(MODELS_RULE)
 
 
 def strength_of(wf, nid):
@@ -9030,9 +9036,10 @@ def main():
                       "Close ComfyUI and let Conjure start it to use several (Conjure then fixes this in memory)"
                       % ", ".join(comfy_models.base(x) for x in left_out if x))
             shown = models_in_use(wf)
-            if shown != last_models:            # at the first round, and whenever a plan changes the models
-                print_models(wf, "MODELS IN USE" if last_models is None else "MODELS IN USE (changed)")
-                last_models = shown
+            # every round, so each round's part of the log shows what made it; "CHANGED" when a plan changed them
+            print_models(wf, "MODELS IN USE - ROUND %d%s" % (
+                rnd, " - CHANGED since the last round" if last_models is not None and shown != last_models else ""))
+            last_models = shown
             batch = []
             # a kept seed is the first output: it shows the change on the same composition, and the rest of the batch
             # gets new seeds, so a composition that cannot reach the request is not the only thing tried
