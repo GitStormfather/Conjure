@@ -7374,20 +7374,33 @@ def better_model(goal, current, tried, info, history, best, want):
     for h in history:
         if h.get("model") and isinstance(h.get("best_score"), (int, float)):
             per[h["model"]] = max(per.get(h["model"], 0), h["best_score"])
+    # how each did at this kind of job on this PC (its learned recipe): a record beats a guess about a model
+    try:
+        task = ("video from a picture" if want == "video" else "edit a picture") if CFG.get("start_image") else (want or "image")
+        records = comfy_recipes.track_records(task, list(current) + cands)
+    except Exception:
+        records = {}
+    rec = lambda m: ("; record at this kind of job here: %s" % str(records[m])[:300]) if records.get(m) else \
+        "; no record at this kind of job here"
     lines = []
     for m in cands:
         makes = model_makes(m, search=False) or ""
-        lines.append("- %s%s%s" % (m, (": " + makes) if makes else "", (" (best in this run %.1f)" % per[m]) if m in per else ""))
+        lines.append("- %s%s%s%s" % (m, (": " + makes) if makes else "", (" (best in this run %.1f)" % per[m]) if m in per else "",
+                                     rec(m)))
     start = ("It must start from the user's picture (the picture is the first frame / the subject to animate). "
              if CFG.get("start_image") else "")
-    r = ask_schema("REQUEST: %s\nJOB: make %s. %s\nCURRENT MODEL: %s - best score in this run %.1f/10; still wrong: %s\n"
+    cur = ", ".join(current) or "unknown"
+    cur_rec = "".join(rec(m) for m in current)
+    r = ask_schema("REQUEST: %s\nJOB: make %s. %s\nCURRENT MODEL: %s%s - best score in this run %.1f/10; still wrong: %s\n"
                    "OTHER INSTALLED MODELS:\n%s\n\nIs one of the other models clearly likely to do THIS job better than "
                    "the current one - made for this kind of job (what it takes as input and what it makes), and able to "
-                   "do what is still wrong? Use what you know about each model. Different editions of one model made "
-                   "for other input modes are not better for this job. When unsure, better = false (the current model "
-                   "keeps improving with other wording, LoRAs and settings). JSON {better, model (exactly as listed, "
-                   "or \"\"), why (one sentence)}" % (
-                       goal, want or "the requested output", start, ", ".join(current) or "unknown",
+                   "do what is still wrong? Go only by what is written above, not by what you think a model is good at "
+                   "(you may not know these models): a model whose record at this kind of job is worse than the current "
+                   "one's is not better, and a description that does not say it does what is still wrong is no reason. "
+                   "Different editions of one model made for other input modes are not better for this job. When "
+                   "unsure, better = false (the current model keeps improving with other wording, LoRAs and settings). "
+                   "JSON {better, model (exactly as listed, or \"\"), why (one sentence)}" % (
+                       goal, want or "the requested output", start, cur, cur_rec,
                        (best or {}).get("score", 0), "; ".join(str(x) for x in list((best or {}).get("missing") or [])
                                                              + list((best or {}).get("wrong") or []))[:300] or "nothing listed",
                        "\n".join(lines)), BETTER_SCHEMA)
@@ -9702,8 +9715,9 @@ def main():
                     if stage_best else []
                 searched_notes.update(n.lower() for n in notes)
                 why_search = "made for what you noted" if new_notes else "the scores are stuck below the pass score"
-                # base models already installed that the builder could have chosen for this request, and this run has
-                # not used: tried first, in the builder's order, before anything is searched for or downloaded
+                # a base model already installed that the builder could have chosen for this request, that this run has
+                # not used, and that seems better suited to this job than the one in use: tried before anything is
+                # searched for or downloaded
                 now = set(comfy_agent.main_models(wf)) if wf else set()
                 picks = [{"file": m, "installed": True, "url": "installed:" + m,
                           "why": "the base model in use keeps failing, and this one can do the same job"}
@@ -9731,6 +9745,19 @@ def main():
                                 print("  not switching to %s: %s has passed this kind of job here with no misses - "
                                       "other wording, LoRAs and settings come first" % (p["file"], ", ".join(now & set(good))))
                         picks = [p for p in picks if p["file"] in good]
+                if picks:
+                    # asked of the loaded model with what each makes and how it did in this run; none clearly better:
+                    # the model in use stays, and the search for downloads comes next
+                    keep = {p["file"] for p in picks}
+                    try:
+                        alt = better_model(goal, sorted(now), [m for m in base_files(info) if m not in keep], info,
+                                           history, stage_best, "video" if is_video_workflow(wf) else "image")
+                    except Exception:
+                        alt = None
+                    if not alt:
+                        print("  not switching to %s: none seems better suited to this job than %s"
+                              % (", ".join(sorted(keep)), ", ".join(sorted(now)) or "the model in use"))
+                    picks = [dict(p, why=alt["why"]) for p in picks if alt and p["file"] == alt["model"]]
                 if picks:
                     print("  installed base models this run has not used yet, tried before looking for downloads: %s"
                           % ", ".join(p["file"] for p in picks))
