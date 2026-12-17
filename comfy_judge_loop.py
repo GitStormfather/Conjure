@@ -60,6 +60,8 @@ CFG = {
     "hf_bases": {},             # extra {"Civitai base model name": ["owner/repo", ...]} for the Hugging Face search
     "suggest_models": True,     # scores stuck below the pass score: look on Civitai (and Hugging Face) for a LoRA or checkpoint made for what keeps failing and offer it (sends only a few search words and the base model name)
     "suggest_after":  2,        # rounds in a row without a better score before models are suggested
+    "max_model_offers": 3,      # model searches per run: after one, another (a different model) only when still stuck
+                                # two rounds later
     "family_try_rounds": 2,     # rounds an installed model of another family gets to beat the best result so far
     "suggest_wait_s": 900,      # how long a run waits for your answer to a suggested model before carrying on without it
     "next_plan":      True,     # a run that ends below the pass score proposes a new plan you can start with one click
@@ -7969,6 +7971,21 @@ def request_asks_for(goal, thing):
     return bool(r.get("asks")) and bool(words) and len(words & _stems(goal)) >= 0.8 * len(words)
 
 
+_RELEVANT_WORDS = {}                # (LoRA, request) -> the request's words for what it is made for
+
+
+def lora_serves_failing(name, goal, failing_text):
+    """True when an installed LoRA made for the request is made for a part of it that keeps failing (its request
+    words are in what fails), or was found to fix what keeps failing; True too when nothing tells which part it is
+    for (your notes)."""
+    if name in FIXES:
+        return True
+    words = _stems(_RELEVANT_WORDS.get((name, goal)) or "")
+    if not words:
+        return True
+    return len(words & _stems(failing_text)) >= 0.8 * len(words)
+
+
 def lora_relevant(name, about, goal):
     """'' when the LoRA is made for something the request asks for (your notes, or the loaded model's reading of its
     name, trigger words, tags and page); otherwise why not. A LoRA nothing is known about is a guess, and a wrong
@@ -8006,6 +8023,7 @@ def lora_relevant(name, about, goal):
         # LoRA is made for - a request and a LoRA can share a word ("a cat chasing a dog" and a LoRA for dogs
         # sleeping) and still be about different things
         made = str(r.get("made_for") or "").strip()
+        _RELEVANT_WORDS[key] = quoted
         _RELEVANT[key] = (bool(r.get("relates")) and bool(words) and len(words & _stems(goal)) >= 0.8 * len(words)
                           and bool(words & lora_side) and bool(made) and request_asks_for(goal, made) is True)
         note_lora_check(name, "made for the request", ("yes: " if _RELEVANT[key] else "no: ")
@@ -9241,7 +9259,8 @@ def main():
     lora_tests = 0                                        # same-seed tests of a LoRA this run (taken out for a round)
     speed_tries = 0                                       # times this run asked the builder to make a slow workflow faster
     suggested = []                                        # models this run already offered (Civitai pages)
-    offered = []                                          # suggestion searches done this run (one per run)
+    offered = []                                          # suggestion searches done this run
+    offer_rounds = []                                     # the rounds they were done in
     searched_notes = set()                                # your notes the model search has looked for already
     family_trial = None          # installed models of another family being tried in turn: {"queue", "from", "score", "back"}
 
@@ -10282,16 +10301,25 @@ def main():
                     continue
             notes = user_notes(goal, results, "video" if is_video_workflow(wf) else "image") if CFG["suggest_models"] else []
             new_notes = [n for n in notes if n.lower() not in searched_notes]
+            # one search a run is not enough when a declined or tried model did not fix it: another, for a different
+            # model, once the run has stayed stuck for two more rounds
+            again_ok = (bool(offer_rounds) and len(offer_rounds) < CFG["max_model_offers"]
+                        and rnd - offer_rounds[-1] >= 2 and since_improve >= 2)
             untried = []
             if (not done and build_mode and CFG["suggest_models"] and rnd < CFG["max_rounds"]
-                    and rnd >= CFG["suggest_after"] and since_improve >= 1 and (not offered or new_notes)):
+                    and rnd >= CFG["suggest_after"] and since_improve >= 1 and (not offered or new_notes or again_ok)):
                 # installed LoRAs made for this request that no result of this run used yet are tried first: the
                 # planner sees them, and nothing is downloaded while one may still do it
                 used_here = {x for c in results if graphs.get(c.get("file"))
                              for x in applied_loras(graphs[c["file"]], True).values()}
+                # only one made for a part that keeps failing (or found to fix it) is worth waiting for: a LoRA for
+                # the face does not help movement that keeps failing
+                failing_text = " ".join(str(x) for x in list((stage_best or {}).get("missing") or [])
+                                        + list((stage_best or {}).get("wrong") or []))
                 try:
                     untried = [k for k, v in fitting_loras(wf, catalog or {}).items()
-                               if k not in used_here and not lora_relevant(k, v, goal)]
+                               if k not in used_here and not lora_relevant(k, v, goal)
+                               and lora_serves_failing(k, goal, failing_text)]
                 except Exception:
                     untried = []
                 # a round in which none of them got tried (the planner passed them over, or a graph change ran
@@ -10306,7 +10334,7 @@ def main():
                     print("  " + note)
                     history.append({"round": rnd, "note": note})
             if (not done and build_mode and CFG["suggest_models"] and rnd < CFG["max_rounds"] and not untried
-                    and rnd >= CFG["suggest_after"] and since_improve >= 1 and (not offered or new_notes)):
+                    and rnd >= CFG["suggest_after"] and since_improve >= 1 and (not offered or new_notes or again_ok)):
                 # several rounds below the pass score and the last one did not improve: maybe the model cannot draw
                 # what fails without help - look for a LoRA or checkpoint made for it, and offer it. What you wrote
                 # down about the results (now or in an earlier run of this request) is searched for first, and a new
@@ -10348,6 +10376,7 @@ def main():
                     picks = []
                     print("  could not look for models that may help: %s" % e)
                 offered.extend(picks or [{"url": "-"}])
+                offer_rounds.append(rnd)
                 for pick in picks[:1]:
                     suggested.append(pick["url"])
                     if pick.get("installed"):
