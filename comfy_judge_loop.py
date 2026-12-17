@@ -622,6 +622,7 @@ REFUSAL = re.compile(r"(?i)\b(i (cannot|can't|can not|won't|will not|am unable|a
 
 
 WATCH = {"models": None, "reports": {}, "said": False}
+BUILDER_CHOICES = {"models": []}     # the base models the builder could choose from for this request, last build
 WATCH_HEADS = ("ACTION", "HANDS", "DEFORMATION", "PASSING THROUGH", "APPEARS OR VANISHES", "MOTION QUALITY")
 WATCH_NODES = ("TextGenerateV2", "LoadVideo", "GetVideoComponents", "CLIPLoader", "PreviewAny")
 # neutral on purpose: told what the request is, a small model reports it as there ("it clearly happens") even when the
@@ -8475,14 +8476,16 @@ def main():
         """Build a workflow for an installed model of another family; the trial check after each round keeps it only
         if it beats the best result from before the switch."""
         nonlocal wf, stage_best, stage_wf, since_improve, kept_seed, new_model_note, made
-        note = "trying your installed %s (%s family) - building a new workflow for it" % (pick["file"], pick["other_family"])
+        note = "trying your installed %s (%s) - building a new workflow for it" % (
+            pick["file"], "%s family" % pick["other_family"] if pick.get("other_family") else
+            "it can do this job too, and this run has not used it")
         print("  " + note + ("\n    why: %s" % pick["why"] if pick.get("why") else ""))
         cur = comfy_recipes.main_model(wf) if wf else None
         if cur and cur not in tried:
             tried.append(cur)
-        new_model_note = ("Build the workflow around the installed base model %s (the %s family): it should do better at "
-                          "what keeps failing. Use the loader, text encoder and VAE that belong to it." % (
-                              pick["file"], pick["other_family"]))
+        new_model_note = ("Build the workflow around the installed base model %s%s: it should do better at what keeps "
+                          "failing. Use the loader, text encoder and VAE that belong to it." % (
+                              pick["file"], " (the %s family)" % pick["other_family"] if pick.get("other_family") else ""))
         stop_lms(baseline, CFG["comfy_idle_slack_mb"] if comfy_proc else None)
         wf, stage_best, stage_wf, since_improve, kept_seed = None, None, None, 0, None
         made = {"note": note}
@@ -8714,7 +8717,10 @@ def main():
                                    % START["about"]) if not editing() and START.get("about") else "")) if START["name"] else notes,
                         **({"problem_title": title} if title else {}))
                     holder["agent"] = agent
-                    built = agent.run()
+                    try:
+                        built = agent.run()
+                    finally:
+                        BUILDER_CHOICES["models"] = list(getattr(agent, "choices", None) or BUILDER_CHOICES["models"])
                     RECIPES.update({k: v for k, v in agent.recipes.items() if v.get("n")})
                 except comfy_agent.AgentError as e:
                     print("  builder agent failed: %s" % e)
@@ -9511,10 +9517,20 @@ def main():
                     if stage_best else []
                 searched_notes.update(n.lower() for n in notes)
                 why_search = "made for what you noted" if new_notes else "the scores are stuck below the pass score"
-                if new_notes:
+                # base models already installed that the builder could have chosen for this request, and this run has
+                # not used: tried first, in the builder's order, before anything is searched for or downloaded
+                now = set(comfy_agent.main_models(wf)) if wf else set()
+                picks = [{"file": m, "installed": True, "url": "installed:" + m,
+                          "why": "the base model in use keeps failing, and this one can do the same job"}
+                         for m in BUILDER_CHOICES["models"]
+                         if m not in now and m not in tried and "installed:" + m not in suggested]
+                if picks:
+                    print("  installed base models this run has not used yet, tried before looking for downloads: %s"
+                          % ", ".join(p["file"] for p in picks))
+                elif new_notes:
                     print("  looking for models made for what you noted: %s" % "; ".join(n for n in new_notes))
                 try:
-                    picks = model_suggestions(goal, complaints, wf, info, skip=suggested, notes=notes)
+                    picks = picks or model_suggestions(goal, complaints, wf, info, skip=suggested, notes=notes)
                 except Exception as e:
                     picks = []
                     print("  could not look for models that may help: %s" % e)

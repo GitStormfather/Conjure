@@ -2536,6 +2536,7 @@ class Agent:
             self.log("  [agent] how each model has done here (told to the builder): "
                      + "; ".join("%s: %s" % kv for kv in records.items()))
         self.log("  [agent] base models to choose from: %s" % ", ".join(choices))
+        self.choices = list(choices)         # the run tries the others when this one keeps failing
         told = ["%s: %s" % (b, makes[b]) for b in choices if makes.get(b)]
         if told:
             known += ("\nWHAT EACH MODEL'S PICTURES LOOK LIKE (from its most-liked pictures, or the web): "
