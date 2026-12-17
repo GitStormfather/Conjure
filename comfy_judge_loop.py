@@ -2900,21 +2900,64 @@ OVER_TIME = re.compile(r"(?i)\b(becom\w*|increasing\w*|gradual\w*|over time|prog
                        r"warp\w*|flicker\w*|melt\w*|between frames|from frame to frame|as the (video|clip) (goes|plays|continues))\b")
 
 
+SCENE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "place", "people"],
+                "properties": {"style": {"type": "string", "maxLength": 120}, "place": {"type": "string", "maxLength": 200},
+                               "people": {"type": "string", "maxLength": 300}}}
+SAME_SCENE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "place", "people"],
+                     "properties": {k: {"type": "string", "enum": ["same", "different", "can't tell"]}
+                                    for k in ("style", "place", "people")}}
+
+
+def _scene_of(b64):
+    """What one picture shows, described on its own (never next to another picture, so nothing is taken over from
+    it): its art style, the place, and each person or creature in it."""
+    mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
+    content = [{"type": "text", "text": (
+        "Describe this picture in plain words. style = the kind of picture (a photo, an anime drawing, a 3D render, a "
+        "painting...). place = where it is: the room or outdoor place and what is in the background. people = each "
+        "person or creature in it: hair colour and length, skin tone, build, and anything else that tells them apart "
+        "(not their pose, expression or clothes, which can change). Return JSON: style, place, people.")},
+        {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}}]
+    payload = {"model": JUDGE_ID, "temperature": 0, "max_tokens": 300, "reasoning_effort": "none",
+               "response_format": {"type": "json_schema", "json_schema": {"name": "scene", "strict": True, "schema": SCENE_SCHEMA}},
+               "messages": [{"role": "user", "content": content}]}
+    msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"], payload, timeout=180)["choices"][0]["message"]
+    return json.loads(msg.get("content") or "{}")
+
+
 def drift_from_start(media):
-    """For a video made from the user's picture: True when its later frames clearly left that picture's art style or
-    setting (the model turned it into a different look or place), checked against the start picture by the judge."""
+    """For a video made from the user's picture: what its later frames left of that picture - "the art style",
+    "the place", "the people" (the model cut to another look, place or person) - or [] when it kept them. The start
+    picture and each frame are described apart, then the descriptions compared: asked side by side, the judge tends
+    to call any two pictures the same."""
     pictures, is_video = media
     if not is_video or not START.get("b64") or len(pictures) < 2:
-        return False
+        return []
+    if not START.get("scene"):
+        START["scene"] = _scene_of(START["b64"])
+    start = START["scene"]
+    gone, seen = None, []
+    # the middle and the last frame: one description can be off (a map called a calendar), so only what BOTH
+    # frames changed counts
     for frame in (pictures[len(pictures) // 2], pictures[-1]):
-        same = _yes(([START["b64"], frame], False),
-                    "The FIRST image is the picture a video started from. The SECOND is a frame from later in that video. "
-                    "Does the second still show the same art style (the same kind of drawing, painting, render or photo, "
-                    "and the same way of drawing the people) and the same place? A new pose, expression, framing, camera "
-                    "angle or a close-up is fine. Answer no only when the style or the place has clearly changed.")
-        if not same:
-            return True
-    return False
+        later = _scene_of(frame)
+        r = ask_schema(
+            "Two descriptions: A is the picture a video started from, B a frame from later in that video.\n"
+            "A: style: %s; place: %s; people: %s\nB: style: %s; place: %s; people: %s\n"
+            "For each of style, place and people, are A and B the same, or different? The same place seen from "
+            "another angle or closer, or the same people in another pose, with another expression or with fewer "
+            "clothes, is the same. Different hair colour, another room or a person who was not there is different. "
+            "JSON {\"style\": ..., \"place\": ..., \"people\": ...}" % (
+                start.get("style"), start.get("place"), start.get("people"),
+                later.get("style"), later.get("place"), later.get("people")), SAME_SCENE_SCHEMA, 0)
+        now = {k for k in ("style", "place", "people") if isinstance(r, dict) and r.get(k) == "different"}
+        gone = now if gone is None else gone & now
+        seen.append("%s; %s; %s" % (later.get("style"), later.get("place"), later.get("people")))
+        if not gone:
+            return []
+    print("    later frames: %s" % " | ".join(seen))
+    return [{"style": "the art style", "place": "the place", "people": "the people"}[k]
+            for k in ("style", "place", "people") if k in gone]
 
 
 def drop_unseen(media, defects, path=None):
@@ -3472,9 +3515,9 @@ def judge_image(path, goal, used, negative=""):
                 try:
                     drifted = drift_from_start(media)
                 except Exception:
-                    drifted = False
+                    drifted = []
                 if drifted:
-                    what = "the video drifts away from the start picture (its art style or setting changes)"
+                    what = "the video leaves the start picture: %s change(s) partway through" % " and ".join(drifted)
                     print("    %s - score %.1f -> at most %.1f" % (what, float(v["score"]), CFG["major_cap"]))
                     v.setdefault("wrong", []).append(what)
                     v["score"] = min(float(v["score"]), CFG["major_cap"])
