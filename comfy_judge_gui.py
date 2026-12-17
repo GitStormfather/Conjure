@@ -2791,7 +2791,7 @@ class App:
                 except Exception:
                     continue
                 try:
-                    out.append(self._history_entry(name, d, r))
+                    out.extend(self._history_entries(name, d, r, self._thr()))
                 except Exception:
                     continue                      # one damaged results file never keeps the window from opening
         self.history = out
@@ -2799,8 +2799,22 @@ class App:
             self.render()
 
     @staticmethod
-    def _history_entry(name, d, r):
+    def _history_entries(name, d, r, thr):
+        """A run's results for the Library: every one that passed (your score, where you gave one, else the judge's),
+        best first; a run where none passed shows its best."""
+        def mark(c):
+            s = c.get("user_score", c.get("score"))
+            return float(s) if isinstance(s, (int, float)) else None
         best = r.get("best") or {}
+        name_of = lambda c: os.path.basename(str(c.get("file") or "")).lower()
+        passed = [c for c in r.get("candidates") or [] if isinstance(c, dict) and c.get("file")
+                  and mark(c) is not None and mark(c) >= thr]
+        passed.sort(key=lambda c: (name_of(c) != name_of(best), -mark(c)))
+        return [App._history_entry(name, d, r, c) for c in (passed or [best])]
+
+    @staticmethod
+    def _history_entry(name, d, r, best=None):
+        best = best if best is not None else (r.get("best") or {})
         f = best.get("file") or ""
         path = os.path.join(d, os.path.basename(f)) if f else None
         m = re.match(r"run_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)", name)
