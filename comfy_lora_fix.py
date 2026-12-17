@@ -11,12 +11,15 @@ are taken out in reverse order. Each wrap is applied only when the loaded ComfyU
 ComfyUI that includes the fix runs exactly as it is. Nothing here touches files; closing ComfyUI ends the fix.
 
     python comfy_lora_fix.py --exec CODE     runs CODE with the fix in place (Conjure's check that it works)
-    python comfy_lora_fix.py --skip lora ... leaves that fix out (--skip gguf likewise)
+    python comfy_lora_fix.py --skip lora ... leaves that fix out (--skip gguf and --skip open likewise)
 
 The second fix is for the ComfyUI-GGUF node pack: its loader turns away any GGUF diffusion model whose model type is
 not on its own fixed list, even a type ComfyUI itself supports (a newer model the pack has not listed yet). With the
 fix, a type not on the list is handed on to ComfyUI's own model detection, which loads it if ComfyUI knows that model
 and otherwise stops with its usual "could not detect the model type" error.
+
+It also adds Conjure's browser add-on (the comfy_web folder) to ComfyUI's add-on folders in memory: with it,
+Conjure's Workflow button opens the workflow that made a result in ComfyUI.
 
 This file runs inside ComfyUI's own Python, so it imports nothing from Conjure.
 """
@@ -155,6 +158,8 @@ class _AfterImport(importlib.abc.MetaPathFinder):
         fix = FIXES.get(name) if "lora" not in SKIP else None
         if fix is None and "gguf" not in SKIP and name.rsplit(".", 1)[-1] == "loader" and "comfy" not in name.split("."):
             fix = fix_gguf_loader                         # a custom node pack's "loader" module: fixed if it is GGUF's
+        if fix is None and name == "nodes" and "open" not in SKIP:
+            fix = add_web_dir                             # ComfyUI's own nodes.py, which holds its add-on folders
         if fix is None:
             return None
         for finder in sys.meta_path:
@@ -183,6 +188,21 @@ class _AfterImport(importlib.abc.MetaPathFinder):
 
         loader.exec_module = exec_module
         return spec
+
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comfy_web")
+
+
+def add_web_dir(module):
+    """Not a fix: adds Conjure's small browser add-on (comfy_web) to ComfyUI's add-on folders, so Conjure's Workflow
+    button can open a result's workflow in ComfyUI."""
+    dirs = getattr(module, "EXTENSION_WEB_DIRS", None)
+    if not isinstance(dirs, dict):
+        return False
+    if os.path.isdir(WEB_DIR):
+        dirs.setdefault("conjure", WEB_DIR)
+        print("[Conjure] its Workflow button can open workflows here")
+    return False                                          # nothing to note in the fix status
 
 
 def install():

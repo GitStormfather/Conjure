@@ -7035,8 +7035,6 @@ def lora_fix_start(cmd, cwd=None):
     except Exception:
         lora = False
     gguf = bool(CFG.get("fix_gguf_model_types", True))
-    if not (lora or gguf):
-        return cmd, cwd
     try:
         fixed = with_lora_fix(cmd, cwd, skip=[k for k, on in (("lora", lora), ("gguf", gguf)) if not on])
     except Exception:
@@ -7045,7 +7043,8 @@ def lora_fix_start(cmd, cwd=None):
         return cmd, cwd
     print("  starting ComfyUI with Conjure's in-memory fixes (%s; no ComfyUI file is changed)" % "; ".join(
         x for x, on in (("chained bypass LoRAs: this ComfyUI keeps only the last one by itself", lora),
-                        ("GGUF models of types the ComfyUI-GGUF pack does not list yet", gguf)) if on))
+                        ("GGUF models of types the ComfyUI-GGUF pack does not list yet", gguf),
+                        ("opening a result's workflow from Conjure's window", True)) if on))
     return fixed
 
 
@@ -8528,6 +8527,7 @@ def main():
     comfy_facts.ASK, comfy_facts.SEARCH = ask_schema, _facts_search      # what model files are, when nothing else tells
     ap = argparse.ArgumentParser(description="Conjure: plain words in, a judged picture or video out (ComfyUI + LM Studio, all local)")
     ap.add_argument("--check", action="store_true", help="verify setup only")
+    ap.add_argument("--start-comfy", action="store_true", help="start ComfyUI (left running) and stop")
     ap.add_argument("--prompt", help="the prompt to satisfy (required unless --check)")
     ap.add_argument("--workflow", help="use this API-format workflow file instead of building one (sets workflow_mode to file)")
     ap.add_argument("--build-only", action="store_true", help="build the workflow from --prompt, save it, and stop (no generation)")
@@ -8581,6 +8581,9 @@ def main():
             print("\nStop requested - shutting down ComfyUI and the LM Studio models...", flush=True)
             _thread.interrupt_main()
         threading.Thread(target=_watch, daemon=True).start()
+    if a.start_comfy:                     # the window's Workflow button: ComfyUI to open a workflow in, left running
+        start_comfy(Gate())
+        print("ComfyUI is running at %s" % CFG["comfy_base_url"]); return
     if a.setup_audio:
         load_audio_models(download=True)
         print("Audio models saved in %s" % CFG["audio_models_dir"]); return

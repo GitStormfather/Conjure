@@ -3,7 +3,7 @@
 Runs comfy_judge_loop.py as a separate process (a crash or a stop never takes the window down) and reads its
 output line by line. Start it with Conjure.bat, or: venv\\Scripts\\pythonw.exe comfy_judge_gui.py
 """
-import hashlib, json, os, queue, re, runpy, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
+import glob, hashlib, json, os, queue, re, runpy, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -1072,6 +1072,8 @@ class App:
         Pill(row, "Folder", command=self.open_selected_folder).pack(side="left", padx=2)
         self.reuse_btn = Pill(row, "Use this prompt", command=self.reuse_selected)
         self.reuse_btn.pack(side="left", padx=2)
+        self.flow_btn = Pill(row, "Workflow", command=self.open_workflow)
+        self.flow_btn.pack(side="left", padx=2)
         row2 = tk.Frame(self.detail, bg=PANEL)
         row2.pack(fill="x", padx=10, pady=(6, 0))
         self.frame_btn = Pill(row2, "Make a video from this picture", command=self.use_selected_as_start)
@@ -1457,6 +1459,7 @@ class App:
         self.frame_btn.set(enabled=pic)
         self.edit_btn.set(enabled=pic)
         self.disagree_btn.set(enabled=bool(f and isinstance(score, float)))
+        self.flow_btn.set(enabled=bool(self.workflow_file(it)))
         self._stop_inline()
         if self._selected_video() and video_player.available():
             self.vbar.pack(fill="x", padx=12, pady=(0, 2), after=self.big.master)
@@ -1824,6 +1827,88 @@ class App:
             self._click_preview()                        # plays it in the preview
         else:
             open_path(it.get("file"))
+
+    def workflow_file(self, it):
+        """The workflow (ComfyUI API format) that made this result, as its run saved it, or ""."""
+        if not it:
+            return ""
+        g = str((self.verdict_for(it) or {}).get("graph") or "")
+        f = it.get("file") or ""
+        path = os.path.join(it.get("dir") or os.path.dirname(f), g) if g else ""
+        return path if path and os.path.isfile(path) else ""
+
+    def open_workflow(self):
+        """Opens the workflow that made the selected result in ComfyUI: starts ComfyUI first when it is not running
+        (with Conjure's add-on, which loads a workflow handed to it in the address), then opens ComfyUI in the browser
+        with that workflow. A ComfyUI started without Conjure has no such add-on: the file is then shown in its folder
+        to drag onto ComfyUI."""
+        path = self.workflow_file(self.selected)
+        if not path or getattr(self, "_flow_busy", False):
+            return
+        url = (self.cfg.get("comfy_base_url") or "http://127.0.0.1:8188").rstrip("/")
+        name = re.sub(r"[^\w.-]", "_", "%s_%s" % (os.path.basename(os.path.dirname(path)), os.path.basename(path)))
+        drop = os.path.join(HERE, "comfy_web", "open")
+        try:
+            os.makedirs(drop, exist_ok=True)
+            shutil.copyfile(path, os.path.join(drop, name))
+            for old in sorted(glob.glob(os.path.join(drop, "*.json")), key=os.path.getmtime)[:-20]:
+                os.remove(old)                            # the last 20 opened are kept
+        except OSError as e:
+            self.log_line("[window] could not hand the workflow to ComfyUI (%s)\n" % e)
+        run_busy = bool(self.proc and self.proc.poll() is None)
+        self._flow_busy = True
+        self.flow_btn.set(enabled=False)
+
+        def up():
+            try:
+                with urllib.request.urlopen(url + "/system_stats", timeout=2):
+                    return True
+            except Exception:
+                return False
+
+        def has_addon():
+            try:
+                with urllib.request.urlopen(url + "/extensions", timeout=5) as r:
+                    return any("/extensions/conjure/" in str(x) for x in json.load(r))
+            except Exception:
+                return False
+
+        def work():
+            note = ""
+            if not up():
+                if run_busy:
+                    note = ("ComfyUI is closed while the run uses the graphics card for the judge. Try again once the "
+                            "run makes its next results, or after it ends.")
+                else:
+                    self.root.after(0, lambda: self.log_line("[window] starting ComfyUI to open %s...\n" % os.path.basename(path)))
+                    try:
+                        subprocess.run([python_exe(), "-u", SCRIPT, "--settings", self.settings_path.get(), "--start-comfy"],
+                                       cwd=HERE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                       env=dict(os.environ, PYTHONIOENCODING="utf-8", CONJURE_NO_NOTIFY="1"),
+                                       creationflags=NO_WINDOW, timeout=900)
+                    except Exception as e:
+                        note = "ComfyUI could not be started (%s)." % e
+                    if not note and not up():
+                        note = "ComfyUI did not start (its output is in runs\\comfyui_server.log)."
+            addon = not note and has_addon()
+            self.root.after(0, lambda: done(note, addon))
+
+        def done(note, addon):
+            self._flow_busy = False
+            self.flow_btn.set(enabled=bool(self.workflow_file(self.selected)))
+            if addon:
+                webbrowser.open(url + "/?conjure_open=" + urllib.parse.quote(name))
+                self.log_line("[window] opened %s in ComfyUI\n" % os.path.basename(path))
+                return
+            show_in_folder(path)
+            if not note:
+                webbrowser.open(url)
+                note = ("This ComfyUI was not started by Conjure, so Conjure cannot hand it the workflow. Drag the file "
+                        "onto ComfyUI (now opening in your browser), or use Workflow > Open in ComfyUI.")
+            messagebox.showinfo("Workflow", "The workflow that made this result is selected in the folder that just "
+                                "opened (%s).\n\n%s" % (os.path.basename(path), note), parent=self.root)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def open_selected_folder(self):
         if self.selected:
