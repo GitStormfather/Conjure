@@ -813,9 +813,13 @@ def watch_findings(v, report, goal=""):
     quality = re.sub(_NOT_WORDS, "", got.get("MOTION QUALITY", ""))
     # the verdict is what comes before its reason: "stiff and static, because the body stays put while the rope
     # moves in a smooth stretch" is stiff - "smooth" there is about one part, not the verdict
-    verdict = re.split(r"(?i)\bbecause\b|\bwith\b|[,;:\u2014(]|\s-\s", quality, 1)[0]
-    if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", verdict or quality) \
-            and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", verdict):
+    verdict = re.split(r"(?i)\bbecause\b|\bwith\b|\bthough\b|\bbut\b|\bwhile\b|\bexcept\b|[,;:\u2014(]|\s-\s",
+                       quality, 1)[0]
+    # a stiff word in the verdict itself wins ("stiff and smooth, with almost no movement" is stiff); with no verdict
+    # to go by, a smooth word anywhere keeps it from counting
+    if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", verdict) or (
+            not verdict.strip() and re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", quality)
+            and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", quality)):
         found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": 7.0})
     if re.search(r"(?i)\b(blurr?y|blurred|smear\w*|out of focus|soft[- ]focus|unsharp|mushy|smudg\w*)\b", verdict):
         # the watcher's verdict calls the whole video blurred: a broken result (too strong a LoRA, or LoRAs piling
