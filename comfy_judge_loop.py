@@ -811,8 +811,11 @@ def watch_findings(v, report, goal=""):
     # a report that calls the motion natural, smooth or fluid is not a stiffness finding, even if it says something
     # else is still (a background person, the camera); too little movement is checked against the request instead
     quality = re.sub(_NOT_WORDS, "", got.get("MOTION QUALITY", ""))
-    if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", quality) \
-            and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", quality):
+    # the verdict is what comes before its reason: "stiff and static, because the body stays put while the rope
+    # moves in a smooth stretch" is stiff - "smooth" there is about one part, not the verdict
+    verdict = re.split(r"(?i)\bbecause\b|\bwith\b|[,;:\u2014(]|\s-\s", quality, 1)[0]
+    if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", verdict or quality) \
+            and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", verdict):
         found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": 7.0})
     for head in ("DEFORMATION", "PASSING THROUGH", "APPEARS OR VANISHES"):
         bad = got.get(head, "")
