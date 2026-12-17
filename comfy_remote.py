@@ -440,6 +440,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self._send(200, fh.read(), "text/html; charset=utf-8")
             if u.path == "/api/state":
                 return self._send(200, self.remote.call(snapshot, self.remote.app))
+            if u.path == "/api/log":
+                start = int((q.get("from") or ["0"])[0] or 0)
+                details = (q.get("details") or ["0"])[0] == "1"
+                return self._send(200, self.remote.call(self.remote.app.log_view, max(0, start), details))
             m = re.match(r"^/api/item/(\d+)$", u.path)
             if m:
                 return self._send(200, self.remote.call(details, self.remote.app, int(m.group(1))))

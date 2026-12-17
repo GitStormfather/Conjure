@@ -68,11 +68,20 @@
   #ask { margin-top:10px; font-size:15px; } #ask b.wrong { color:var(--bad); } #ask b.right { color:var(--good); }
   #hint { color:var(--muted); font-size:12px; margin-top:2px; }
   .small { color:var(--faint); font-size:12px; }
+  #nav { padding:8px 14px 0; } #nav .pill:disabled { visibility:hidden; }
+  /* the activity log */
+  #logsheet { display:none; position:fixed; inset:0; z-index:20; background:var(--bg); flex-direction:column; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  #logsheet .top { padding:10px 14px; border-bottom:1px solid var(--line); }
+  #logbody { flex:1; overflow-y:auto; padding:10px 14px 20px; }
+  #logbody pre { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:11.5px; color:var(--text); }
+  #logbody .round { color:#7cb7ff; } #logbody .score { color:var(--good); } #logbody .warn { color:var(--warn); }
+  #logbody .err { color:var(--bad); } #logbody .dim { color:var(--faint); }
+  #logsheet label { color:var(--muted); font-size:13px; display:flex; align-items:center; gap:6px; }
 </style>
 </head>
 <body>
 <header>
-  <div class="row spread"><h1>Conjure</h1><span id="elapsed"></span></div>
+  <div class="row spread"><h1>Conjure</h1><span class="row"><span id="elapsed"></span><button class="pill" id="tolog" style="padding:5px 12px">Activity</button></span></div>
   <div><span id="stage">Connecting...</span> <span id="step"></span></div>
   <div class="bar"><div id="bar"></div></div>
   <div class="row spread" style="margin-top:4px"><span class="small" id="conn"></span><span id="best"></span></div>
@@ -108,6 +117,7 @@
 <div id="sheet">
   <div class="top row spread"><button class="pill" id="back">&larr; Back</button><span id="stitle" class="small"></span><button class="pill" id="todis">Disagree</button></div>
   <div id="view"></div>
+  <div class="row spread" id="nav"><button class="pill" id="prev">&lsaquo; Previous</button><span class="small" id="pos"></span><button class="pill" id="next">Next &rsaquo;</button></div>
   <div class="in">
     <div class="row" id="uses" style="flex-wrap:wrap;margin-bottom:12px">
       <button class="pill" id="useedit">Edit this picture</button>
@@ -130,11 +140,17 @@
   </div>
 </div>
 
+<div id="logsheet">
+  <div class="top row spread"><button class="pill" id="logback">&larr; Back</button><b>Activity</b>
+    <label><input type="checkbox" id="logdetails">Builder steps</label></div>
+  <div id="logbody"><pre id="logtext"></pre></div>
+</div>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 if (location.search) history.replaceState(null, "", "/");      // the pairing key stays in the cookie, not the address
-let S = null, lastItems = "", edited = false, open = null, judgeScore = null, wasRunning = null;
+let S = null, lastItems = "", edited = false, open = null, judgeScore = null, wasRunning = null, shown = [];
 
 async function api(path, body, raw) {
   const opt = body === undefined ? {} : {method: "POST", headers: {"X-Conjure": "1"}, body: raw ? body : JSON.stringify(body)};
@@ -222,6 +238,8 @@ async function answer(a, text) {
 $("qsend").onclick = () => answer("instead", $("qinstead").value);
 
 function grid(items) {
+  shown = items.filter(it => it.ready || it.score !== null);     // the results that open, in the gallery's order
+  if (open) navButtons();
   const g = $("grid"); g.innerHTML = "";
   if (!items.length) { g.innerHTML = '<div class="empty" style="grid-column:1/-1">Results appear here as soon as they are made.</div>'; return; }
   for (const it of items) {
@@ -246,9 +264,34 @@ function grid(items) {
   }
 }
 
+// from one result to the one before or after it, without going back to the gallery
+function navButtons() {
+  const i = shown.findIndex(x => x.n === open.n);
+  $("prev").disabled = i <= 0; $("next").disabled = i < 0 || i >= shown.length - 1;
+  $("pos").textContent = i >= 0 ? (i + 1) + " of " + shown.length : "";
+}
+function step(by) {
+  const i = shown.findIndex(x => x.n === open.n);
+  if (i >= 0 && shown[i + by]) openItem(shown[i + by]);
+}
+$("prev").onclick = () => step(-1);
+$("next").onclick = () => step(1);
+let touchX = null, touchY = null;           // a sideways swipe on the picture goes to the next or previous result
+$("view").addEventListener("touchstart", e => { if (e.touches.length === 1) { touchX = e.touches[0].clientX; touchY = e.touches[0].clientY; } }, {passive: true});
+$("view").addEventListener("touchend", e => {
+  if (touchX === null || !open) return;
+  const dx = e.changedTouches[0].clientX - touchX, dy = e.changedTouches[0].clientY - touchY;
+  touchX = null;
+  if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy)) step(dx < 0 ? 1 : -1);
+});
+
+let loaded = 0;
 async function openItem(it) {
   open = it;
+  const mine = ++loaded;                    // a slower answer for a result already left is not shown
   $("sheet").style.display = "block"; document.body.style.overflow = "hidden";
+  $("sheet").scrollTop = 0;                 // each result opens at its top, not where the last one was left
+  navButtons();
   $("stitle").textContent = it.title;
   $("view").innerHTML = it.ready ? (it.video ? '<video controls playsinline src="/media/' + it.n + '?v=' + it.v + '"></video>'
                                              : '<img alt="" src="/media/' + it.n + '?v=' + it.v + '">') : "";
@@ -256,6 +299,7 @@ async function openItem(it) {
   $("dmsg").textContent = "";
   try {
     const d = await api("/api/item/" + it.n);
+    if (mine !== loaded) return;
     $("explain").textContent = d.explain + (d.prompt ? "\n\nPROMPT USED\n" + d.prompt : "");
     judgeScore = d.judge;
     $("dis").style.display = $("todis").style.display = d.can_disagree ? "" : "none";
@@ -267,7 +311,7 @@ async function openItem(it) {
     showParts(d.parts || [], d.said || {});
     $("undo").style.display = d.you !== null && d.you !== undefined ? "" : "none";
     ask();
-  } catch (e) { $("explain").textContent = e.message; }
+  } catch (e) { if (mine === loaded) $("explain").textContent = e.message; }
 }
 
 let partChoice = {};
@@ -371,6 +415,37 @@ $("pic").onchange = async e => {
   catch (err) { $("msg").textContent = err.message; }
 };
 $("chipdel").onclick = async () => { try { await api("/api/picture/clear", {}); poll(); } catch (e) { $("msg").textContent = e.message; } };
+
+// the activity log, as in the window's Activity: new lines are added as the run goes; it stays at the bottom
+// while you are there, and stays put while you read further up
+let logFrom = 0, logBusy = false, logTimer = null;
+async function pollLog(reset) {
+  if (logBusy) return; logBusy = true;
+  try {
+    if (reset) { logFrom = 0; $("logtext").innerHTML = ""; }
+    const body = $("logbody"), atEnd = body.scrollTop + body.clientHeight >= body.scrollHeight - 30;
+    const r = await api("/api/log?from=" + logFrom + "&details=" + ($("logdetails").checked ? 1 : 0));
+    if (r.from < logFrom) $("logtext").innerHTML = "";         // a new run started a new log
+    const frag = document.createDocumentFragment();
+    for (const [line, tag] of r.lines) {
+      const s = document.createElement("span"); s.className = tag || ""; s.textContent = line; frag.appendChild(s);
+    }
+    $("logtext").appendChild(frag);
+    logFrom = r.next;
+    if (atEnd || reset) body.scrollTop = body.scrollHeight;
+  } catch (e) { $("logtext").appendChild(document.createTextNode("\n(" + e.message + ")\n")); }
+  finally { logBusy = false; }
+}
+$("tolog").onclick = () => {
+  $("logsheet").style.display = "flex"; document.body.style.overflow = "hidden";
+  pollLog(true);
+  logTimer = setInterval(() => { if (!document.hidden) pollLog(); }, 2000);
+};
+$("logback").onclick = () => {
+  $("logsheet").style.display = "none"; document.body.style.overflow = "";
+  clearInterval(logTimer); logTimer = null; $("logtext").innerHTML = "";
+};
+$("logdetails").onchange = () => pollLog(true);
 
 let busy = false;
 async function poll() {

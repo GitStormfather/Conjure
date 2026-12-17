@@ -53,6 +53,23 @@ def python_exe():
     return exe
 
 
+def log_tag(line, header, details):
+    """How the Activity log shows a line: (its colour tag, or None when hidden; whether a round's header goes on).
+    A round's header holds the new prompt, which can run over several lines: they keep its colour until the run's
+    own (indented) output starts again."""
+    if line.startswith("==="):
+        header = True
+    elif line[:1] in (" ", "\t") or not header:
+        header = False
+    important = not re.match(r"\s*(\[agent\]|\[gate\]|searching:|search failed|Loading weights|warnings\.warn|.*UserWarning)", line)
+    if not important and not details:
+        return None, header
+    tag = ("round" if header else "score" if "judge cand" in line or "PASS" in line
+           else "err" if re.search(r"Traceback|Error|failed|FAIL", line) else "warn" if re.search(r"WARN|!!|stuck", line)
+           else "dim" if not important else "")
+    return tag, header
+
+
 def open_path(path):
     """Open a file in its usual program, or a folder in the file manager (Windows; Linux: xdg-open)."""
     if path and os.path.exists(path):
@@ -2108,20 +2125,9 @@ class App:
         self.log.configure(state="disabled")
 
     def _log_insert(self, line):
-        # a round's header holds the new prompt, which can run over several lines: they keep its colour until the
-        # run's own (indented) output starts again
-        if line.startswith("==="):
-            self._in_header = True
-        elif line[:1] in (" ", "\t") or not getattr(self, "_in_header", False):
-            self._in_header = False
-        header = getattr(self, "_in_header", False)
-        important = not re.match(r"\s*(\[agent\]|\[gate\]|searching:|search failed|Loading weights|warnings\.warn|.*UserWarning)", line)
-        if not important and not self.details.get():
-            return
-        tag = ("round" if header else "score" if "judge cand" in line or "PASS" in line
-               else "err" if re.search(r"Traceback|Error|failed|FAIL", line) else "warn" if re.search(r"WARN|!!|stuck", line)
-               else "dim" if not important else "")
-        self.log.insert("end", line, tag)
+        tag, self._in_header = log_tag(line, getattr(self, "_in_header", False), self.details.get())
+        if tag is not None:
+            self.log.insert("end", line, tag)
 
     def log_line(self, line):
         self.all_lines.append(line)
@@ -2132,6 +2138,19 @@ class App:
             self.log.configure(state="disabled")
             if at_end:
                 self.log.see("end")
+
+    def log_view(self, start=0, details=False):
+        """The Activity log for the phone page: the shown lines from line start on, with their colour tags, and where
+        the next call starts. A new run starts a new log: a start past its end begins again from the top."""
+        lines = self.all_lines
+        if start > len(lines):
+            start = 0
+        header, out = False, []
+        for i, line in enumerate(lines):
+            tag, header = log_tag(line, header, details)
+            if i >= start and tag is not None:
+                out.append([line, tag])
+        return {"lines": out, "next": len(lines), "from": start}
 
     def copy_log(self):
         self.root.clipboard_clear()
