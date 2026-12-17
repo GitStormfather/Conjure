@@ -1166,7 +1166,8 @@ class App:
         # or Any, as if no style was asked for, so nothing is chosen or left out for its style
         self.look_box = tk.Frame(bar, bg=PANEL)
         tk.Label(self.look_box, text="Style", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
-        self.look_var = tk.StringVar(value=self.state.get("art_style") or "Any")
+        saved = str(self.state.get("art_style") or "Any")
+        self.look_var = tk.StringVar(value=saved[:1].upper() + saved[1:])
         self.look_pill = Pill(self.look_box, self.look_var.get() + "  \u25be", command=self.pick_look)
         self.look_pill.pack(side="left")
         self.make_btn = Pill(bar, "Make", command=self.make_or_stop, selected=True, big=True, width=110)
@@ -1183,7 +1184,7 @@ class App:
                 entries = json.load(fh)
         except (OSError, ValueError):
             entries = {}
-        return ["Any"] + comfy_style.style_choices(entries, "image")
+        return ["Any"] + [x[:1].upper() + x[1:] for x in comfy_style.style_choices(entries, "image")]
 
     def set_look(self, value):
         self.look_var.set(value)
