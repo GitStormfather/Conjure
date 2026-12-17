@@ -8,9 +8,10 @@ Standard library only.
 """
 import re
 
-DESCRIBE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["makes", "edits", "not_picture"],
+DESCRIBE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["makes", "made_for", "edits", "not_picture"],
                    "properties": {
     "makes": {"type": "string", "maxLength": 200},
+    "made_for": {"type": "string", "maxLength": 200},
     "edits": {"type": "boolean"},
     "not_picture": {"type": "array", "items": {"type": "integer"}, "maxItems": 40}}}
 
@@ -46,9 +47,10 @@ REVIEW_SCHEMA = {"type": "object", "additionalProperties": False,
 
 
 def describe_model(ask, name, prompts=(), found=()):
-    """{"makes": one line on what the model's pictures look like, "not_picture": indexes of prompts that carry text
-    which is not a description of a picture}, from the model's own community prompts, else web search results
-    [(title, snippet)]. None when there is nothing to tell from or the model did not answer."""
+    """{"makes": one line on what the model's pictures look like, "made_for": what it is said to be made for ("" when
+    nothing says), "not_picture": indexes of prompts that carry text which is not a description of a picture}, from
+    the model's own community prompts, else what is written about it [(title, text)]. None when there is nothing to
+    tell from or the model did not answer."""
     prompts = [str(p)[:400] for p in prompts][:40]
     if prompts:
         evidence = "PROMPTS OF ITS MOST-LIKED PICTURES ON CIVITAI (numbered):\n" + "\n".join(
@@ -62,6 +64,9 @@ def describe_model(ask, name, prompts=(), found=()):
             "FIRST the main look or art style that "
             "most of them share (say \"mostly ...\"), then other looks only if many of them have those, then what they "
             "usually show; or \"unknown\" if the evidence does not say;\n"
+            "made_for = one short line on what this model file itself was made for or does differently from the "
+            "model it comes from, as its own page or maker says (a fine-tune for some subject, action or kind of "
+            "motion, a faster or smaller copy); \"\" if the evidence does not say it of this file;\n"
             "edits = true only if the evidence shows it is made to CHANGE a given picture from an instruction (an "
             "editing model), else false;\n"
             "not_picture = the numbers of the prompts that contain words which do not describe a picture at all (for "
@@ -71,6 +76,7 @@ def describe_model(ask, name, prompts=(), found=()):
         return None
     makes = str(r.get("makes") or "").strip()
     return {"makes": "" if makes.lower().startswith("unknown") else makes, "edits": r.get("edits") is True,
+            "made_for": " ".join(str(r.get("made_for") or "").split()),
             "not_picture": sorted({i for i in r.get("not_picture") or [] if isinstance(i, int) and 0 <= i < len(prompts)})}
 
 

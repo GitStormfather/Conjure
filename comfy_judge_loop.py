@@ -4513,13 +4513,13 @@ def model_makes(base, search=True):
         return ""                        # not a known picture or video generator (an encoder, a 3D or sound model...)
     k = os.path.basename(base.replace("\\", "/"))
     hit = _styles().get(k)
-    if hit and (hit.get("makes") or time.time() - hit.get("at", 0) < 30 * 86400):
-        return hit.get("makes", "")
+    if hit and (not search or "made_for" in hit) and (hit.get("makes") or time.time() - hit.get("at", 0) < 30 * 86400):
+        return hit.get("makes", "")         # one described before what it is made for was kept is looked at again
     if not search or CFG["research_syntax"] == "never":
-        return ""
+        return (hit or {}).get("makes", "")
     entry = civitai_entry(base, skip_not_picture=False)
     prompts = [x["prompt"] for x in (entry or {}).get("prompts") or []][:40]
-    found = []
+    found, own = [], []
     sib = "" if prompts else family_sibling(base, lambda o: bool((_styles().get(os.path.basename(str(o))) or {}).get("makes")))
     if sib:
         # the same family as a model already described here: start from that, then the web for this one in particular
@@ -4533,7 +4533,15 @@ def model_makes(base, search=True):
             ci = {}
         page = " ".join(str(ci.get("page") or ci.get("about") or "").split())
         if page:
-            found.append(("its own Civitai page (%s, written by its maker)" % (ci.get("name") or k), page[:1500]))
+            own.append(("its own Civitai page (%s, written by its maker)" % (ci.get("name") or k), page[:1500]))
+        try:
+            orig = " ".join(comfy_civitai.original_page(ci, print).split()) if ci else ""
+        except Exception:
+            orig = ""
+        if orig:                        # a converted copy (GGUF, fp8...): what it is made for is on its original's page
+            own.append(("the page of the model this file was converted from (%s)" % (ci.get("original_name") or "?"),
+                        orig[:1500]))
+    found = own + found                 # its own page first: a family member's description is not this file's
     if not prompts:
         name = re.sub(r"\.(safetensors|gguf|ckpt|pt|bin)$", "", k, flags=re.I)
         family = family_from_file(base, False)
@@ -4554,8 +4562,9 @@ def model_makes(base, search=True):
         return ""
     known = _styles()
     comfy_facts.put(k, edits=bool(d.get("edits")))
-    known[k] = {"makes": d["makes"], "edits": d.get("edits", False), "skip": [prompts[i] for i in d["not_picture"]], "at": time.time(),
-                "from": "Civitai prompts" if prompts else "web search"}
+    known[k] = dict(known.get(k) or {}, makes=d["makes"], made_for=d.get("made_for", ""), edits=d.get("edits", False),
+                    skip=[prompts[i] for i in d["not_picture"]], at=time.time(),
+                    **{"from": "Civitai prompts" if prompts else "its Civitai page" if own else "web search"})
     try:
         with open(STYLE_FILE, "w", encoding="utf-8") as fh:
             json.dump(known, fh, indent=1, ensure_ascii=False)
@@ -4565,6 +4574,12 @@ def model_makes(base, search=True):
                                     ("; %d of its community prompts are not picture descriptions and are left out"
                                      % len(d["not_picture"])) if d["not_picture"] else ""))
     return d["makes"]
+
+
+def model_purpose(base, search=True):
+    """What an installed base model is said to be made for (its own page or maker), "" when nothing says."""
+    model_makes(base, search)
+    return str((_styles().get(os.path.basename(str(base).replace("\\", "/"))) or {}).get("made_for") or "")
 
 
 def model_edits(base):
@@ -7353,8 +7368,9 @@ def same_miss(prev, new):
     return bool(old and now and (old & now))
 
 
-BETTER_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["better", "model", "why"], "properties": {
-    "better": {"type": "boolean"}, "model": {"type": "string"}, "why": {"type": "string", "maxLength": 200}}}
+BETTER_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["model", "quote", "why"], "properties": {
+    "model": {"type": "string"}, "quote": {"type": "string", "maxLength": 200},
+    "why": {"type": "string", "maxLength": 200}}}
 
 
 def better_model(goal, current, tried, info, history, best, want):
@@ -7374,39 +7390,46 @@ def better_model(goal, current, tried, info, history, best, want):
     for h in history:
         if h.get("model") and isinstance(h.get("best_score"), (int, float)):
             per[h["model"]] = max(per.get(h["model"], 0), h["best_score"])
-    # how each did at this kind of job on this PC (its learned recipe): a record beats a guess about a model
-    try:
-        task = ("video from a picture" if want == "video" else "edit a picture") if CFG.get("start_image") else (want or "image")
-        records = comfy_recipes.track_records(task, list(current) + cands)
-    except Exception:
-        records = {}
-    rec = lambda m: ("; record at this kind of job here: %s" % str(records[m])[:300]) if records.get(m) else \
-        "; no record at this kind of job here"
-    lines = []
-    for m in cands:
-        makes = model_makes(m, search=False) or ""
-        lines.append("- %s%s%s%s" % (m, (": " + makes) if makes else "", (" (best in this run %.1f)" % per[m]) if m in per else "",
-                                     rec(m)))
+    def about(m):
+        # what its videos or pictures look like, and what it is made for, as its own page says
+        makes, purpose = model_makes(m) or "", model_purpose(m)
+        return "".join([(": " + makes) if makes else "", ("; made for: " + purpose) if purpose else ""])
+    line = lambda m: "- %s%s%s" % (m, about(m), (" (in use now; best score in this run %.1f/10)" % (best or {}).get("score", 0))
+                                     if m in current else (" (best in this run %.1f)" % per[m]) if m in per else "")
     start = ("It must start from the user's picture (the picture is the first frame / the subject to animate). "
              if CFG.get("start_image") else "")
-    cur = ", ".join(current) or "unknown"
-    cur_rec = "".join(rec(m) for m in current)
-    r = ask_schema("REQUEST: %s\nJOB: make %s. %s\nCURRENT MODEL: %s%s - best score in this run %.1f/10; still wrong: %s\n"
-                   "OTHER INSTALLED MODELS:\n%s\n\nIs one of the other models clearly likely to do THIS job better than "
-                   "the current one - made for this kind of job (what it takes as input and what it makes), and able to "
-                   "do what is still wrong? Go only by what is written above, not by what you think a model is good at "
-                   "(you may not know these models): a model whose record at this kind of job is worse than the current "
-                   "one's is not better, and a description that does not say it does what is still wrong is no reason. "
-                   "Different editions of one model made for other input modes are not better for this job. When "
-                   "unsure, better = false (the current model keeps improving with other wording, LoRAs and settings). "
-                   "JSON {better, model (exactly as listed, or \"\"), why (one sentence)}" % (
-                       goal, want or "the requested output", start, cur, cur_rec,
-                       (best or {}).get("score", 0), "; ".join(str(x) for x in list((best or {}).get("missing") or [])
-                                                             + list((best or {}).get("wrong") or []))[:300] or "nothing listed",
-                       "\n".join(lines)), BETTER_SCHEMA)
-    if not r or not r.get("better") or r.get("model") not in cands:
+    wrong = "; ".join(str(x) for x in list((best or {}).get("missing") or [])
+                      + list((best or {}).get("wrong") or []))[:300] or "nothing listed"
+    cur = " ".join(about(m) for m in current)
+
+    def pick(order):
+        # the model in use is one of the choices, so keeping it is an answer like any other, not a "no"
+        r = ask_schema("REQUEST: %s\nJOB: make %s. %s\nSTILL WRONG with the best result so far: %s\n\nINSTALLED "
+                       "MODELS:\n%s\n\nWhich ONE of these is most likely to do THIS job best - made for this kind of "
+                       "job (what it takes as input and what it makes) and able to do what is still wrong? Go only by "
+                       "what is written above, not by what you think a model is good at (you may not know these "
+                       "models). What two models' descriptions both say is no reason to choose one over the other, and "
+                       "different editions of one model made for other input modes are not better for this job. When "
+                       "nothing written makes another model the better choice, choose the one in use now (it keeps "
+                       "improving with other wording, LoRAs and settings). JSON {model (exactly as listed), quote (the "
+                       "words of its description, copied from it, that make it the best choice; \"\" for the one in "
+                       "use now), why (one sentence)}" % (
+                           goal, want or "the requested output", start, wrong, "\n".join(line(m) for m in order)),
+                       BETTER_SCHEMA)
+        if not r or r.get("model") not in cands:
+            return None                     # the model in use, or no answer
+        # another model counts only when its quote is its own description and says something the current model's
+        # does not: a choice read into words both share, or into nothing written, is a guess
+        quoted, own = _stems(str(r.get("quote") or "")), _stems(about(r["model"]))
+        if not quoted or len(quoted & own) < 0.8 * len(quoted) or (quoted & own) <= _stems(cur):
+            return None                     # (a long quote may be cut off mid-word: most of its words are enough)
+        return {"model": r["model"], "why": str(r.get("why") or "")[:200]}
+    # a switch throws away what the run has built: the same choice is needed with the list in two orders
+    first = pick(list(current) + cands)
+    if not first:
         return None
-    return {"model": r["model"], "why": str(r.get("why") or "")[:200]}
+    second = pick(cands[::-1] + list(current))
+    return first if second and second["model"] == first["model"] else None
 
 
 def cleared_stall(prev, new, threshold):
@@ -9723,30 +9746,8 @@ def main():
                           "why": "the base model in use keeps failing, and this one can do the same job"}
                          for m in BUILDER_CHOICES["models"]
                          if m not in now and m not in tried and "installed:" + m not in suggested]
-                if picks and wf:
-                    # how each did at this kind of job here: a model that never passed this same request is not
-                    # switched to, and while the one in use has passed this kind of job with no misses, a model
-                    # without that record waits (other wording, LoRAs and settings come first; a rebuild can still
-                    # pick another model it judges clearly better)
-                    job = comfy_recipes.task_of(wf)
-                    try:
-                        failed = comfy_recipes.failed_request(job, [p["file"] for p in picks], goal, ask=ask_schema)
-                        good = comfy_recipes.never_missed(job, sorted(now) + [p["file"] for p in picks])
-                    except Exception:
-                        failed, good = {}, []
-                    for p in picks:
-                        if p["file"] in failed:
-                            print("  not switching to %s: it failed this same request in %d earlier run(s)"
-                                  % (p["file"], failed[p["file"]]))
-                    picks = [p for p in picks if p["file"] not in failed]
-                    if now & set(good):
-                        for p in picks:
-                            if p["file"] not in good:
-                                print("  not switching to %s: %s has passed this kind of job here with no misses - "
-                                      "other wording, LoRAs and settings come first" % (p["file"], ", ".join(now & set(good))))
-                        picks = [p for p in picks if p["file"] in good]
                 if picks:
-                    # asked of the loaded model with what each makes and how it did in this run; none clearly better:
+                    # asked of the loaded model with what each makes and its best score in this run; none clearly better:
                     # the model in use stays, and the search for downloads comes next
                     keep = {p["file"] for p in picks}
                     try:
