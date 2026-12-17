@@ -868,6 +868,12 @@ def watch_video(base, path):
                 break
             got = watch_fields(text)
             if len(got) == len(WATCH_HEADS):
+                if WATCH["models"] and WATCH["models"][0] != model:
+                    # an earlier file gave no usable report: this one is tried first from now on
+                    print("    %s gave a usable report where %s did not - it watches first from now on"
+                          % (model, WATCH["models"][0]))
+                    WATCH["models"].remove(model)
+                    WATCH["models"].insert(0, model)
                 return "\n".join("%s: %s" % (h, got[h]) for h in WATCH_HEADS)
         else:
             if model in WATCH["models"] and not re.search(r"[A-Za-z]{3,}.*[A-Za-z]{3,}", str(text)):
