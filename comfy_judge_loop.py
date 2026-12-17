@@ -3598,8 +3598,9 @@ def occlusion_rewrite(goal, missed):
     return (goal.rstrip(".") + ". " + sentence)[:500], avoid[:80]
 
 
-OCCLUSION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["answer"], "properties": {
-    "answer": {"type": "string", "enum": ["yes", "no"]}}}
+OCCLUSION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["answer", "hidden_thing"],
+                    "properties": {"answer": {"type": "string", "enum": ["yes", "no"]},
+                                   "hidden_thing": {"type": "string", "maxLength": 120}}}
 
 
 def is_occlusion_miss(goal, missed):
@@ -3609,9 +3610,15 @@ def is_occlusion_miss(goal, missed):
                     "behind, under or covered by another (so that part of it must be hidden from view), AND is what is "
                     "still wrong exactly that part showing when it should be hidden, or not reaching inside? Directions "
                     "and open space (\"into the night\", \"through the trees\"), camera moves, sound and timing are not "
-                    "this. JSON {\"answer\": \"yes\" or \"no\"}") % (goal, "; ".join(str(m) for m in missed)[:600]),
-                   OCCLUSION_SCHEMA)
-    return (r or {}).get("answer") == "yes"
+                    "this. hidden_thing = the words of STILL WRONG naming the thing that should be hidden or inside, "
+                    "copied exactly (\"\" for no). JSON {\"answer\": \"yes\" or \"no\", \"hidden_thing\": ...}") % (
+                       goal, "; ".join(str(m) for m in missed)[:600]), OCCLUSION_SCHEMA)
+    if (r or {}).get("answer") != "yes":
+        return False
+    # a yes must name the thing, in the words of what is still wrong: a yes for "she hums a tune (only partly)"
+    # (a sound) named nothing hidden
+    said = _stems(r.get("hidden_thing") or "")
+    return bool(said) and said <= _stems(" ".join(str(m) for m in missed))
 
 
 def _fill_defaults(obj, schema):
