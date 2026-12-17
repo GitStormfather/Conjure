@@ -6200,7 +6200,7 @@ def unfinished_download(pick, folder):
     return ""
 
 
-def node_suggestions(goal, complaints, base, most=1):
+def node_suggestions(goal, complaints, base, most=1, model=""):
     """Custom node packs on the Comfy Registry that may fix what keeps failing (comfy_nodes applies the safety rules);
     the loaded LM Studio model chooses the search words and then which pack really fits. Returns [{... "why"}]."""
     q = ask_schema("A ComfyUI workflow keeps failing this request: %s\nWhat the judge says is wrong: %s\nThe installed "
@@ -6244,8 +6244,33 @@ def node_suggestions(goal, complaints, base, most=1):
             if is_online_pack(c):
                 print("  left out %s: its nodes run on an online service, not on this computer" % c["name"])
                 continue
+            other = model and pack_for_other_model(c, model)
+            if other:
+                print("  left out %s: it works with %s, not with the model in use (%s)" % (c["name"], other, model))
+                continue
             out.append(dict(c, why=str(pick.get("why") or "")))
     return out
+
+
+FOR_MODEL_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["only_for", "works_with_this"],
+                    "properties": {"only_for": {"type": "string", "maxLength": 120},
+                                   "works_with_this": {"type": "boolean"}}}
+
+
+def pack_for_other_model(c, model):
+    """The models a node pack is made for, when its description says it works only with certain model families and
+    the model in use is not one of them ("" when it works with any model or with this one). Asked of the loaded LM
+    Studio model from the pack's own description and node names."""
+    fam = comfy_facts.family(model, ask=False)
+    r = ask_schema("A ComfyUI custom node pack:\nNAME: %s\nDESCRIPTION: %s\nNODES: %s\n\nThe workflow uses the model file "
+                   "%s%s. only_for: the model families this pack's nodes work with, when its description or node names "
+                   "tie it to some (\"\" when they work with any model). works_with_this: false only when only_for "
+                   "is given and the model in use is not one of them. JSON {\"only_for\": \"...\", "
+                   "\"works_with_this\": true or false}" % (
+                       c.get("name"), str(c.get("about") or "")[:600], ", ".join((c.get("nodes") or [])[:20]), model,
+                       (" (family: %s)" % fam) if fam else ""), FOR_MODEL_SCHEMA) or {}
+    only = str(r.get("only_for") or "").strip()
+    return only if only and r.get("works_with_this") is False else ""
 
 
 ONLINE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["online_service"], "properties": {
@@ -10165,7 +10190,7 @@ def main():
                     packs = []
                 else:
                     try:
-                        packs = node_suggestions(goal, complaints, base)
+                        packs = node_suggestions(goal, complaints, base, model=comfy_recipes.main_model(wf) or "")
                     except Exception as e:
                         packs = []
                         print("  could not look for node packs: %s" % e)
