@@ -8626,6 +8626,7 @@ def main():
     prompt_only = 0                                       # plans in a row that changed only the prompt (and the seed)
     last_models = None                                    # the models block last printed (printed again on a change)
     lora_waits = 0                                        # stalled rounds the model search waited for installed LoRAs
+    lora_left = []                                        # the installed LoRAs it was waiting for
     gen_times = {}                                        # seconds per output of the current workflow
     relation_stuck = 0                                    # rounds in a row the same part of the request is still missing
     last_rnd_best = None                                  # the previous round's best result
@@ -9679,10 +9680,13 @@ def main():
                                if k not in used_here and not lora_relevant(k, v, goal)]
                 except Exception:
                     untried = []
-                if untried and lora_waits >= 2:
-                    untried = []                # waited two stalled rounds for them: look for downloads after all
+                # a round in which none of them got tried (the planner passed them over, or a graph change ran
+                # instead) is a wait; one that tried some starts the count again for the rest
+                lora_waits = lora_waits + 1 if set(untried) >= set(lora_left) else 1
+                lora_left = untried
+                if untried and lora_waits > 2:
+                    untried = []                # two rounds passed them over: look further after all
                 if untried:
-                    lora_waits += 1
                     note = ("not looking for models to download yet: installed LoRAs made for this request have not "
                             "been tried in this run: %s. Try them first." % ", ".join(untried[:6]))
                     print("  " + note)
@@ -9705,6 +9709,28 @@ def main():
                           "why": "the base model in use keeps failing, and this one can do the same job"}
                          for m in BUILDER_CHOICES["models"]
                          if m not in now and m not in tried and "installed:" + m not in suggested]
+                if picks and wf:
+                    # how each did at this kind of job here: a model that never passed this same request is not
+                    # switched to, and while the one in use has passed this kind of job with no misses, a model
+                    # without that record waits (other wording, LoRAs and settings come first; a rebuild can still
+                    # pick another model it judges clearly better)
+                    job = comfy_recipes.task_of(wf)
+                    try:
+                        failed = comfy_recipes.failed_request(job, [p["file"] for p in picks], goal, ask=ask_schema)
+                        good = comfy_recipes.never_missed(job, sorted(now) + [p["file"] for p in picks])
+                    except Exception:
+                        failed, good = {}, []
+                    for p in picks:
+                        if p["file"] in failed:
+                            print("  not switching to %s: it failed this same request in %d earlier run(s)"
+                                  % (p["file"], failed[p["file"]]))
+                    picks = [p for p in picks if p["file"] not in failed]
+                    if now & set(good):
+                        for p in picks:
+                            if p["file"] not in good:
+                                print("  not switching to %s: %s has passed this kind of job here with no misses - "
+                                      "other wording, LoRAs and settings come first" % (p["file"], ", ".join(now & set(good))))
+                        picks = [p for p in picks if p["file"] in good]
                 if picks:
                     print("  installed base models this run has not used yet, tried before looking for downloads: %s"
                           % ", ".join(p["file"] for p in picks))
