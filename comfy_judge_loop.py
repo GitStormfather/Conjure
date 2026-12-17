@@ -8405,6 +8405,21 @@ NO_TEST = set()                # LoRAs whose test without them could not be set 
 LORA_ADDED = set()             # (LoRA, strength) added to the workflow in this run
 
 
+def tried_marked(offered, wf):
+    """The offered LoRAs, each one this run already added and took out again marked with the strength it was tried at
+    (next to the LoRA itself, where the planner looks): adding it again at that strength is refused."""
+    have = {comfy_models.base(v).lower() for v in used_loras(wf).values() if v}
+    out = {}
+    for k, v in offered.items():
+        b = comfy_models.base(k).lower()
+        tried = sorted(st for b_, st in LORA_ADDED if b_ == b)
+        if tried and b not in have:
+            v = dict(v or {}, tried_in_this_run="added at strength %s and taken out again (it did not do better): "
+                                                "only a clearly different strength, or leave it" % ", ".join(map(str, tried)))
+        out[k] = v
+    return out
+
+
 def untried_lora(wf, info, goal, catalog):
     """(LoRA, strength) of an installed LoRA the request check (lora_relevant) already found made for this request,
     offered to the planner, not in the workflow and not added this way before in this run; None when there is none."""
@@ -8471,7 +8486,8 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
         print("  planning failed: %s" % e); return None
     text = PLAN_INSTRUCTIONS.format(
         goal=goal, seed=best.get("seed"), in_use=json.dumps(active_loras(wf, info)),
-        loras=json.dumps({k: v for k, v in fitting_loras(wf, catalog).items() if not lora_relevant(k, v, goal)}, ensure_ascii=False), targets=json.dumps(model_targets(wf)), models=", ".join(model_names(wf, False) + model_names(wf, True)) or "unknown",
+        loras=json.dumps(tried_marked({k: v for k, v in fitting_loras(wf, catalog).items()
+                                       if not lora_relevant(k, v, goal)}, wf), ensure_ascii=False), targets=json.dumps(model_targets(wf)), models=", ".join(model_names(wf, False) + model_names(wf, True)) or "unknown",
         verdicts=json.dumps(verdicts, ensure_ascii=False), history=json.dumps(history, ensure_ascii=False),
         best=json.dumps(best, ensure_ascii=False), settings=json.dumps(describe_settings(wf, info)), user_note=USER_NOTE)
     text += SYNTAX_NOTE.format(**SYNTAX).replace("suggested_prompt", "prompt")
