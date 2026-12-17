@@ -8007,6 +8007,8 @@ def lora_relevant(name, about, goal):
         made = str(r.get("made_for") or "").strip()
         _RELEVANT[key] = (bool(r.get("relates")) and bool(words) and len(words & _stems(goal)) >= 0.8 * len(words)
                           and bool(words & lora_side) and bool(made) and request_asks_for(goal, made) is True)
+        note_lora_check(name, "made for the request", ("yes: " if _RELEVANT[key] else "no: ")
+                        + json.dumps(r, ensure_ascii=False)[:300])
         if _RELEVANT[key]:
             print("  %s counts as made for the request: made for %r, the request's words %r"
                   % (os.path.basename(str(name)), str(r.get("made_for") or ""), str(r.get("request_words") or "")))
@@ -8026,6 +8028,16 @@ _FIX_ASKED = {}                    # (LoRA, problems) -> problem or "", asked on
 FIX_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["made_for", "fixes", "problem"],
               "properties": {"made_for": {"type": "string", "maxLength": 160}, "fixes": {"type": "boolean"},
                              "problem": {"type": "string", "maxLength": 300}}}
+
+
+def note_lora_check(name, what, why):
+    """One line in the run folder's lora_checks.txt: what a LoRA was checked for and why it did or did not count (the
+    console shows only the ones that count)."""
+    try:
+        with open(os.path.join(THIS_RUN.get("dir") or "", "lora_checks.txt"), "a", encoding="utf-8") as f:
+            f.write("%s  %s: %s - %s\n" % (time.strftime("%H:%M:%S"), os.path.basename(str(name)), what, why))
+    except Exception:
+        pass
 
 
 def lora_fixes(name, about):
@@ -8053,16 +8065,20 @@ def lora_fixes(name, about):
     problem, made = str(r.get("problem") or "").strip(), str(r.get("made_for") or "").strip()
     pw = _stems(problem)
     if not (r.get("fixes") is True and made and pw and len(pw & _stems(probs)) >= 0.8 * len(pw)):
+        note_lora_check(name, "fix", "no: %s" % json.dumps(r, ensure_ascii=False)[:300])
         return ""
     # what it is said to be for must be what its name or page says (not a guess for a LoRA nothing is known about)
     evidence = _stems(os.path.basename(str(name)).replace("_", " ") + " " + json.dumps(known, ensure_ascii=False))
     if not _stems(made) & evidence:
+        note_lora_check(name, "fix", "no: made for %r is not what its name or page says" % made)
         return ""
     second = ask_schema("A problem in a generated video or picture: %s\nA LoRA made for: %s\n\nDoes what this LoRA is "
                         "made for supply what the problem says is lacking? JSON {\"asks\": true or false, "
                         "\"request_words\": \"\"}" % (problem, made), ASKS_FOR_SCHEMA, 0) or {}
     if second.get("asks") is not True:
+        note_lora_check(name, "fix", "no: the second question says %r does not supply what %r lacks" % (made, problem[:120]))
         return ""
+    note_lora_check(name, "fix", "yes: %r for %r" % (made, problem[:120]))
     _FIX_ASKED[key] = problem
     FIXES[name] = problem
     print("  %s counts as made to fix what keeps failing: made for %r, the problem %r"
