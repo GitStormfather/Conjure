@@ -1169,7 +1169,7 @@ class Agent:
         self.denied = {}            # missing-model asks the user already answered with other instructions
         self.upgrade_asked = False  # offered a different model after every installed one was tried
         self.intent, self.intent_step, self.step, self.last_thought = "", 0, 0, ""
-        self.lost = set()           # (node, input) a deleted node fed, left without a link
+        self.lost = {}              # (node, input): its node's type - an input a deleted node fed, left without a link
         self.added = set()          # nodes the builder itself created (auto-fixes only ever touch these, never your own graph)
         self.added_at = {}          # node id -> step it was added (a fresh node gets a few steps to be wired up)
         self.added_edit, self.edits = {}, 0   # node id -> graph changes made before it was added; graph changes so far
@@ -1255,7 +1255,8 @@ class Agent:
         g, probs = self.g.nodes, []
         # inputs a deleted node fed that are still empty: a switch's inputs are optional, so ComfyUI's own check passes
         # a switch left with nothing to pass on, and the run fails
-        empty = sorted((o, k) for o, k in self.lost if o in g and not is_link(g[o]["inputs"].get(k)))
+        empty = sorted((o, k) for (o, k), c in self.lost.items()
+                       if o in g and g[o].get("class_type") == c and not is_link(g[o]["inputs"].get(k)))
         if empty:
             probs.append("these inputs lost their link when a node was deleted and are still empty: %s. Connect each to "
                          "the node that should feed it" % ", ".join("%s.%s" % u for u in empty))
@@ -2064,7 +2065,9 @@ class Agent:
                 else:
                     del self.g.nodes[o]["inputs"][k]
                     lost.append((o, k))
-            self.lost |= set(lost)
+            # a deleted node's own empty inputs go with it (its number can be given to a new node of another type)
+            self.lost = {u: c for u, c in self.lost.items() if u[0] != nid}
+            self.lost.update({(o, k): self.g.nodes[o]["class_type"] for o, k in lost})
             return "deleted node %s (%s).%s%s" % (
                 nid, gone["class_type"],
                 (" Reconnected to what fed it: " + ", ".join(joined) + ".") if joined else "",
