@@ -226,7 +226,7 @@ def passed_request(task, models, goal, book=None, ask=None):
     out = []
     for m in models:
         for r in ((book["recipes"].get("%s | %s" % (task, m)) or {}).get("runs") or []):
-            if not r.get("passed"):
+            if not r.get("passed") or r.get("disagreed"):    # a pass you scored below the mark is no pass
                 continue
             try:
                 with open(os.path.join(HERE, "runs", r["run"], "results.json"), encoding="utf-8") as fh:
@@ -255,7 +255,7 @@ def track_records(task, models, book=None):
                     asked = str(json.load(fh).get("prompt") or "")
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            if r.get("passed") and asked and asked not in passed:
+            if r.get("passed") and not r.get("disagreed") and asked and asked not in passed:
                 passed.append(asked)
         out[m] = "%d pass(es), %d miss(es)%s" % (rec.get("wins", 0), rec.get("losses", 0), (
             "; passed: " + " | ".join('"%s"' % p[:140] for p in passed[-3:])) if passed else "")
