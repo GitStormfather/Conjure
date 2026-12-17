@@ -7584,6 +7584,8 @@ def lora_relevant(name, about, goal):
     """'' when the LoRA is made for something the request asks for (your notes, or the loaded model's reading of its
     name, trigger words, tags and page); otherwise why not. A LoRA nothing is known about is a guess, and a wrong
     LoRA can wreck every output."""
+    if name in BLAMED:
+        return "your note on a result made with it says it brought in what is wrong: %s" % BLAMED[name]
     if (about or {}).get("your_notes"):
         return ""
     key = (name, goal)
@@ -7612,7 +7614,9 @@ def lora_relevant(name, about, goal):
         lora_side = _stems(" ".join([str(r.get("made_for") or ""), os.path.basename(str(name)).replace("_", " ")]
                                     + [str(x) for k in ("civitai_name", "trigger_words", "tags")
                                        for x in ((known.get(k) or []) if isinstance(known.get(k), list) else [known.get(k) or ""])]))
-        _RELEVANT[key] = bool(r.get("relates")) and bool(words & _stems(goal)) and bool(words & lora_side)
+        # every one of the quoted words must be the request's: "a cat chasing a dog" for a request naming only the
+        # cat quotes the LoRA's act, not the request's
+        _RELEVANT[key] = bool(r.get("relates")) and bool(words) and words <= _stems(goal) and bool(words & lora_side)
         if _RELEVANT[key]:
             print("  %s counts as made for the request: made for %r, the request's words %r"
                   % (os.path.basename(str(name)), str(r.get("made_for") or ""), str(r.get("request_words") or "")))
@@ -7649,6 +7653,69 @@ def drop_unrelated_loras(wf, goal, info=None, prompt=""):
                 prompt = re.sub(r"(?i)(^|,)\s*%s\s*(?=,|$)" % re.escape(t), r"\1", prompt)
         prompt = re.sub(r"\s*,(\s*,)+", ",", prompt).strip().strip(",").strip()
     return dropped, prompt
+
+
+BLAMED = {}                         # LoRA -> your note that blames it (this run): not used again
+UNWANTED_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["unwanted"], "properties": {
+    "unwanted": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 60}}}}
+
+
+def blame_loras(fixed, graphs, info=None, goal=""):
+    """The LoRAs your notes on results made with them blame: where a note says something is shown that should not be
+    (not something missing or too weak), a LoRA in use whose own name, trigger words or tags name that thing. They are
+    kept in BLAMED, which takes them out of the graph and keeps them out for the rest of the run. Returns the ones
+    found."""
+    found = []
+    for c in fixed or []:
+        note = str(c.get("user_why") or "").strip()
+        g = graphs.get(c.get("file"))
+        if not note or not g or user_said(c) != "what_the_user_says_was_WRONG_with_it":
+            continue
+        names = [v for v in (active_loras(g, info) if info else used_loras(g)).values()
+                 if v and v not in BLAMED and not comfy_facts.is_speed_lora(v, ask=False)]
+        if not names:
+            continue
+        r = ask_schema("A user wrote what was wrong with a picture or video:\n%s\n\nList the things the note says ARE "
+                       "shown or heard but should not be (not asked for, or added): each in the note's own words, copied "
+                       "from it, a few words naming the thing. Not what the note says is missing, too weak, wrong in "
+                       "how it moves or not done. None: []. JSON {\"unwanted\": [\"...\"]}" % note, UNWANTED_SCHEMA) or {}
+        # copied from the note, and not something the request itself asks for ("not thrusting" is no unwanted thrusting)
+        said = [w for w in r.get("unwanted") or [] if _stems(w) and _stems(w) <= _stems(note)
+                and not _stems(w) & _stems(goal)]
+        if r.get("unwanted"):
+            print("  [lora check] your note names as unwanted: %s" % "; ".join(r["unwanted"]))
+        for name in names:
+            a = lora_about(name)
+            lora_side = _stems(" ".join([os.path.basename(str(name)).replace("_", " ")] + [
+                str(w) for k in ("civitai_name", "trigger_words", "tags")
+                for w in (a.get(k) if isinstance(a.get(k), list) else [a.get(k) or ""])]))
+            # word stems cut at a plural "s" can differ by a letter ("lens"/"lenses"): one starting the other counts
+            near = lambda w: any(x.startswith(y) or y.startswith(x) for x in _stems(w) for y in lora_side
+                                 if min(len(x), len(y)) >= 4)
+            hit = next((w for w in said if near(w)), None)
+            if hit:
+                BLAMED[name] = note[:200]
+                found.append(name)
+                print("  your note says %r is shown though not asked for, and the LoRA %s is made for it (its name, "
+                      "trigger words or tags) - it is taken out and not used again in this run"
+                      % (hit, comfy_models.base(name)))
+    return found
+
+
+def drop_phrases(prompt, phrases, goal):
+    """The prompt without these phrases (a blamed LoRA's trigger words) where the request does not use them itself: a
+    sentence holding one is dropped, and so is a tag-list item."""
+    text = str(prompt or "")
+    for ph in phrases:
+        ph = str(ph).strip().strip(",.").strip()
+        if not ph or ph.lower() in goal.lower() or ph.lower() not in text.lower():
+            continue
+        if is_tag_list(text):
+            text = re.sub(r"(?i)(^|,)\s*[^,]*%s[^,]*(?=,|$)" % re.escape(ph), r"\1", text)
+            text = re.sub(r"\s*,(\s*,)+", ",", text).strip().strip(",").strip()
+        else:
+            text = re.sub(r"(?i)[^.!?\n]*%s[^.!?\n]*[.!?]?[ \t]*" % re.escape(ph), "", text)
+    return text
 
 
 def ensure_request_lora(wf, catalog, goal, info=None):
@@ -9121,6 +9188,10 @@ def main():
             for c in sorted(scored, key=lambda c: (c["round"], -c["score"])) if c is max(
                 [x for x in scored if x["round"] == c["round"]], key=lambda x: x["score"])]
         if fixed:
+            try:
+                blame_loras(fixed, graphs, info, goal)
+            except Exception as e:
+                print("  could not check your notes against the LoRAs in use: %s" % e)
             history.append({"round": resumed["last_round"], "user_corrections": [
                 {"result": "round %d output %d" % (c["round"], c["cand"]), "judge_score": c.get("judge_score"),
                  "user_score": c["user_score"], user_said(c): c["user_why"]} for c in fixed]})
@@ -9217,6 +9288,17 @@ def main():
                 active_negative, gone = comfy_tags.tidy_negative(active_negative, goal)
                 if gone:
                     print("  shortened the negative prompt (repeated terms, or a list that ran on): %s" % ", ".join(gone))
+            gone = [v for v in used_loras(wf).values() if v in BLAMED and v not in pinned] if wf is not None else []
+            if gone:
+                # a LoRA your note blames: out of this round's graph (a copy - the earlier results keep theirs), and its
+                # trigger words out of the prompt
+                wf = copy.deepcopy(wf)
+                for nid, v in list(used_loras(wf).items()):
+                    if v in gone:
+                        remove_lora(wf, nid)
+                adopt(wf)
+                active_prompt = drop_phrases(active_prompt, lora_triggers(gone), goal)
+                print("  took out the LoRA(s) your note blames: %s" % ", ".join(comfy_models.base(v) for v in gone))
             active_prompt, active_negative, put = with_required(active_prompt, active_negative, bool(nn))
             if put:
                 print("  added what the model's guide says every prompt needs: %s" % ", ".join(put))
@@ -9503,6 +9585,10 @@ def main():
                 rnd_best = max(scored, key=lambda c: c["score"])
             fixed = user_corrections(results)       # your Disagree scores (this round's or earlier ones) beat the judge's
             if fixed:
+                try:
+                    blame_loras(fixed, graphs, info, goal)
+                except Exception as e:
+                    print("  could not check your notes against the LoRAs in use: %s" % e)
                 rnd_best = max(scored, key=lambda c: c["score"])
                 ranked = [c for c in results if isinstance(c.get("score"), (int, float)) and c.get("file") in graphs]
                 if ranked:
