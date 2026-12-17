@@ -10606,8 +10606,12 @@ def main():
                                  {"score": stage_best["score"], "prompt": stage_best["prompt"],
                                   "negative": stage_best["negative"], "seed": stage_best["seed"]}, catalog, similar,
                                  must_change=prompt_only if prompt_only >= 2 and since_improve >= 2 else 0)
-                if relation_stuck >= 2 and req_miss and not editing() and is_occlusion_miss(goal, req_miss):
-                    rewritten, avoid = occlusion_rewrite(goal, req_miss)
+                # a part marked down for how it moves (the close look) is not a hidden-or-inside fault: a new camera
+                # angle cannot make a movement stronger
+                moved = {c["item"] for c in rnd_best.get("checklist") or [] if c.get("motion")}
+                hidden_miss = [w for w in req_miss if re.sub(r"\s*\(only partly\)\s*$", "", str(w)) not in moved]
+                if relation_stuck >= 2 and hidden_miss and not editing() and is_occlusion_miss(goal, hidden_miss):
+                    rewritten, avoid = occlusion_rewrite(goal, hidden_miss)
                     if rewritten:
                         plan = plan or {"prompt": "", "changes": [], "lora_changes": []}
                         plan["prompt"] = rewritten
