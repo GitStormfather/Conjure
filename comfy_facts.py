@@ -144,9 +144,17 @@ def is_speed_lora(name, evidence="", ask=True):
             "evidence and what you know. JSON {\"speed\": true or false}" % (_key(name), _evidence(name, evidence)),
             SPEED_SCHEMA)
     if r and isinstance(r.get("speed"), bool):
-        put(name, speed=r["speed"])
-        return r["speed"]
+        speed = r["speed"]
+        if speed and not SPEED_WORDS.search("%s %s" % (_key(name), _evidence(name, evidence))):
+            speed = False            # a guess: a speed LoRA's name or page says so (steps, turbo, distilled...)
+        put(name, speed=speed)
+        return speed
     return False
+
+
+# what the name or page of a few-step adapter says about it
+SPEED_WORDS = re.compile(r"(?i)(\d+\s*-?\s*steps?|\bsteps?\b|distill|turbo|lightning|lightx2v|\blcm\b|hyper|\bfast\b|"
+                         r"rapid|accelerat|causvid|few[- ]step|\bspeed)")
 
 
 FAMILY_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["family"], "properties": {
@@ -250,7 +258,8 @@ def speed_for(lora, base, evidence=""):
                 _key(lora), b, _evidence(lora, evidence)), SPEED_FOR_SCHEMA)
     if not r or not isinstance(r.get("speed"), bool):
         return None
-    out = {"speed": r["speed"], "for_this_model": r.get("for_this_model") is True, "steps": int(r.get("steps") or 0)}
+    speed = r["speed"] and bool(SPEED_WORDS.search("%s %s" % (_key(lora), _evidence(lora, evidence))))
+    out = {"speed": speed, "for_this_model": r.get("for_this_model") is True, "steps": int(r.get("steps") or 0)}
     d[b] = out
     put(lora, speed_for=dict(d), **({"speed": True} if out["speed"] else {}))
     return out
