@@ -7859,6 +7859,10 @@ def apply_lora_changes(wf, changes, catalog, goal="", pinned=(), info=None):
                 applied.append("LoRA %s strength %s -> %s (%s)" % (name, old, strength, c.get("reason", "")))
                 continue
             elif action == "add":
+                if any(a_.startswith("add LoRA ") for a_ in applied):
+                    # one new LoRA a round: its effect shows on its own, and LoRAs do not pile up in one step (several
+                    # at once can overload a model and wreck the picture)
+                    raise ValueError("one new LoRA a round: another was added this round")
                 if name not in catalog: raise ValueError("not one of the offered LoRAs")
                 why_not = lora_relevant(name, catalog.get(name), goal) if goal else ""
                 if why_not: raise ValueError(why_not)
