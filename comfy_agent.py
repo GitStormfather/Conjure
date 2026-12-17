@@ -2598,10 +2598,8 @@ class Agent:
         told = ["%s: %s" % (b, makes[b]) for b in choices if makes.get(b)]
         if told:
             known += ("\nWHAT EACH MODEL'S PICTURES LOOK LIKE (from its most-liked pictures, or the web): "
-                      + "; ".join(told) + ". Pick one whose pictures can look like what the request asks for. When "
-                      "the request names no style, a model whose pictures span many styles (or photos) is the better "
-                      "pick than one made mostly for a single style: a single-style model turns every subject into "
-                      "that style's usual subjects.")
+                      + "; ".join(told) + ". When the request names a style, pick one whose pictures can have "
+                      "it. When it names none, a model's style is no reason to pick or skip it.")
             self.log("  [agent] what each model's pictures look like (told to the builder): " + "; ".join(told))
         if unwired:
             known += ("\nINSTALLED BUT NO WORKING EXAMPLE YET (you would build the graph yourself): " + ", ".join(unwired)

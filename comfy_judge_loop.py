@@ -5882,10 +5882,9 @@ def model_suggestions(goal, complaints, wf, info, skip=(), most=3, notes=()):
                    "character, a costume or an unrelated style does not help). Those of ANOTHER MODEL FAMILY replace the "
                    "model in use: pick one only if that family is clearly better at what fails, preferring ones marked "
                    "ALREADY INSTALLED (each is tried in turn, best suited first), then well-known, much-downloaded "
-                   "general models. Every pick's own style (anime, "
-                   "cartoon, photo-realistic, painterly...) must suit the request: a model made for a style the request "
-                   "does not ask for is no help, and when the request names no style, a general model is better than "
-                   "one made for a single style. Judge each by its own description, not by its family. Give up to %d "
+                   "general models. When the request names a style "
+                   "(anime, cartoon, photo-realistic, painterly...), a pick's own pictures must have it; when it names "
+                   "none, a model's style is no reason to pick or skip it. Judge each by its own description, not by its family. Give up to %d "
                    "numbers, best first, each with a short reason; an empty list when none fits. %s\n%s\nJSON {\"picks\": "
                    "[{\"number\": n, \"fixes\": \"...\", \"why\": \"...\"}]}"
                    % (goal, wrong[:700], most, PICK_RULE, listing), PICK_SCHEMA)
