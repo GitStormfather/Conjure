@@ -817,6 +817,10 @@ def watch_findings(v, report, goal=""):
     if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", verdict or quality) \
             and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", verdict):
         found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": 7.0})
+    if re.search(r"(?i)\b(blurr?y|blurred|smear\w*|out of focus|soft[- ]focus|unsharp|mushy|smudg\w*)\b", verdict):
+        # the watcher's verdict calls the whole video blurred: a broken result (too strong a LoRA, or LoRAs piling
+        # up, smear every frame), whatever the still-frame judge made of it - its low quality lets the LoRA test run
+        found.append({"what": "the video is blurred: " + got["MOTION QUALITY"], "where": "", "cap": 5.0})
     for head in ("DEFORMATION", "PASSING THROUGH", "APPEARS OR VANISHES"):
         bad = got.get(head, "")
         # only a YES: a description of the requested thing happening properly ("it comes out of the opening") is not one
@@ -840,10 +844,12 @@ def watch_findings(v, report, goal=""):
             v.setdefault("defects", []).append({"severity": "minor", "where": "", "unconfirmed": True,
                                                 "what": "seen watching the video (unconfirmed): " + f["what"][:300]})
             continue
-        if cap == 7.0:
+        if cap in (7.0, 5.0):
             what = "%s (seen watching the video)" % f["what"]
-            print("    %s%s" % (what, " - score %.1f -> 7.0" % float(v["score"]) if float(v["score"]) > 7.0 else ""))
+            print("    %s%s" % (what, " - score %.1f -> %.1f" % (float(v["score"]), cap) if float(v["score"]) > cap else ""))
             v.setdefault("wrong", []).append(what)
+            if cap == 5.0 and isinstance(v.get("quality_score"), (int, float)):
+                v["quality_score"] = min(float(v["quality_score"]), cap)
         else:
             print("    seen watching the video (counted as a minor flaw): %s%s" % (
                 f["what"], " - score %.1f -> 8.0" % float(v["score"]) if float(v["score"]) > 8.0 else ""))
