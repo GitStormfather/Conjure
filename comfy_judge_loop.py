@@ -5795,7 +5795,8 @@ def with_sentences(prompt, phrases):
     text = str(prompt or "")
     if not text.strip():
         return None
-    add = " ".join(p.strip().rstrip(".")[:1].upper() + p.strip().rstrip(".")[1:] + "." for p in phrases)
+    # each phrase as given: a trigger word is matched as written ("moawxx", not "Moawxx")
+    add = " ".join(p.strip().rstrip(".") + "." for p in phrases)
     blocks = re.split(r"(\n\s*\n)", text)
     pick = next((i for i, b in enumerate(blocks) if re.match(r"\s*[a-z]+(?:_[a-z]+)+\s*:", b)), None)
     if pick is None:
