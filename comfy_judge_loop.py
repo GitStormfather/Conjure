@@ -5586,40 +5586,6 @@ def add_triggers(prompt, names):
     model's answer drops or rewords one."""
     TRIGGERS_IN_USE[:] = lora_triggers(names)        # the prompt review never cuts a piece of these
     missing = [w for w in lora_triggers(names) if w.lower() not in str(prompt).lower()]
-    goal = THIS_RUN.get("goal") or ""
-    if goal:
-        # a trigger of a few words is the key the LoRA was trained on; a long "trigger" is a sample caption from its
-        # page, and its people, acts and things are that picture's: used only when it adds at most one word the
-        # request does not have (small words aside)
-        small = _stems("she he him his they them their around into onto over under through while then there about "
-                       "slowly very all both")
-        caption = set()
-        parts = []
-        for w in missing:
-            if len(w.split()) > 4 and "," in w:
-                # a page that lists its key and a sample caption in one string ("key words, a woman is ...", the key
-                # first): the first piece, when short, is the key; every other piece is the caption's, whatever
-                # its length
-                bits = [b.strip() for b in w.split(",") if b.strip()]
-                caption.update(bits[1:] if len(bits[0].split()) <= 4 else bits)
-            else:
-                bits = [w]
-            parts += [b for b in bits if b.lower() not in str(prompt).lower() and b not in parts]
-        missing = parts
-        people = {"he", "him", "his", "she", "her", "hers", "they", "them", "their"}
-        said = set(re.findall(r"[a-z]+", goal.lower()))
-
-        def adds(w):
-            # a caption piece may add nothing the request lacks - not even a person ("he", "him": someone the
-            # request has no part for); a long one, at most one word
-            extra = len(_stems(w) - _stems(goal) - small)
-            if w in caption:
-                return extra > 0 or bool((set(re.findall(r"[a-z]+", w.lower())) & people) - said)
-            return extra > 1
-        long_off = [w for w in missing if (len(w.split()) > 4 or w in caption) and adds(w)]
-        if long_off:
-            print("  left out trigger phrases that describe more than the request asks for: %s" % "; ".join(long_off))
-        missing = [w for w in missing if w not in long_off]
     if not missing:
         return prompt
     if SYNTAX.get("booru") or is_tag_list(prompt):
