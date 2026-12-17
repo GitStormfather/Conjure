@@ -2431,7 +2431,11 @@ def lms_vision_models():
                 res[k] = bool(m.get("vision"))
     return res
 
+CLEANUP = {}        # what a stopped or failed run must shut down: "lms" (this run loaded a model), "gate", "done"
+
+
 def start_lms(model=None, context=None):
+    CLEANUP["lms"] = True                             # a Stop in the middle of the load still leaves it loaded
     learned = needed_context(model)                   # this model needed a longer context before: give it that,
     if learned and learned > int(context or 0):       # as far as the graphics memory free now allows
         least = int(context or 8192)
@@ -8680,6 +8684,7 @@ def main():
 
     base = CFG["comfy_base_url"]
     gate = Gate()
+    CLEANUP["gate"] = gate
     results, best, best_wf, graphs = [], None, None, {}
     declined = {}                  # model kinds the user said not to download in this run
     stage_best, stage_wf, since_improve = None, None, 0   # best result of the CURRENT workflow
@@ -10218,10 +10223,32 @@ def main():
         gate.kill_all()
         run_lms(["unload", "--all"])
         run_lms(["server", "stop"])
+        CLEANUP["done"] = True
+
+
+def clean_up_stopped():
+    """A run stopped (or failed) before its rounds began - while starting ComfyUI, looking things up or building the
+    workflow - never reached the clean-up above: shut down the ComfyUI it started and the LM Studio models it
+    loaded, as a stop during the rounds does."""
+    if CLEANUP.get("done"):
+        return
+    CLEANUP["done"] = True
+    try:
+        if CLEANUP.get("gate"):
+            CLEANUP["gate"].kill_all()
+        if CLEANUP.get("lms"):
+            run_lms(["unload", "--all"])
+            run_lms(["server", "stop"])
+    except BaseException:
+        pass
+
 
 if __name__ == "__main__":
     try:
-        main()
+        try:
+            main()
+        finally:
+            clean_up_stopped()
     except KeyboardInterrupt:      # Ctrl+C or the window's Stop button: main() has already shut ComfyUI and LM Studio down
         print("\nStopped. What was made so far is in the runs folder.")
         sys.exit(130)
