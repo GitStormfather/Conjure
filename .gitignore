@@ -21,6 +21,7 @@ syntax_guides.before_update.json
 syntax_guides.before_v*.json
 gui_state.json
 judge_feedback.json
+note_readings.json
 tags_danbooru.json
 civitai_cache.json
 model_styles.json
