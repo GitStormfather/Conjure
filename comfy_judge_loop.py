@@ -7904,8 +7904,62 @@ def lora_relevant(name, about, goal):
                   % (os.path.basename(str(name)), str(r.get("made_for") or ""), str(r.get("request_words") or "")))
     if _RELEVANT[key]:
         return ""
-    return ("what is known about it (name, trigger words, tags, page%s) does not relate to the request; describe it in "
-            "lora_choices in the settings file to make it available" % (", your notes" if CFG["lora_choices"] else ""))
+    if FAILING and lora_fixes(name, about):
+        return ""
+    return ("what is known about it (name, trigger words, tags, page%s) does not relate to the request or to what keeps "
+            "failing; describe it in lora_choices in the settings file to make it available"
+            % (", your notes" if CFG["lora_choices"] else ""))
+
+
+FAILING = []                       # what the last two results both got wrong (set before each plan)
+LAST_FAILING = []
+FIXES = {}                         # LoRA -> the failing problem it is made to fix, this run
+_FIX_ASKED = {}                    # (LoRA, problems) -> problem or "", asked once per run
+FIX_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["made_for", "fixes", "problem"],
+              "properties": {"made_for": {"type": "string", "maxLength": 160}, "fixes": {"type": "boolean"},
+                             "problem": {"type": "string", "maxLength": 300}}}
+
+
+def lora_fixes(name, about):
+    """The problem a LoRA is made to fix, of those the results keep showing (FAILING) - a LoRA for stronger or faster
+    movement when the requested movement is too weak - or "": a LoRA need not be named by the request to be what the
+    result lacks. Asked of the loaded LM Studio model from what is known about the LoRA; the problem must be quoted
+    from the list, and a second question checks that what the LoRA is for does answer it."""
+    key = (name, tuple(FAILING))
+    if key in _FIX_ASKED:
+        return _FIX_ASKED[key]
+    _FIX_ASKED[key] = ""
+    if not LMS_LOADED:
+        return ""
+    known = {k: v for k, v in (about or {}).items() if k != "recommended_strength" and v}
+    if not known and not os.path.basename(str(name)):
+        return ""
+    probs = "\n".join("- %s" % p for p in FAILING)
+    r = ask_schema("A LoRA file for an image/video model: %s\nWHAT IS KNOWN ABOUT IT: %s\nWHAT THE RESULTS KEEP GETTING "
+                   "WRONG:\n%s\n\nmade_for: in a few words, what this LoRA is made for. fixes: true only when that is "
+                   "what one of these problems lacks (for example a LoRA made for more or stronger motion, when a "
+                   "movement is too weak or missing) and it would not add an act, subject, character or style of its "
+                   "own; false when nothing tells what it is for. problem: that problem, copied from the list (\"\" "
+                   "when false). JSON {\"made_for\": \"...\", \"fixes\": true or false, \"problem\": \"...\"}" % (
+                       name, json.dumps(known, ensure_ascii=False)[:1500] or "nothing", probs[:1500]), FIX_SCHEMA, 0) or {}
+    problem, made = str(r.get("problem") or "").strip(), str(r.get("made_for") or "").strip()
+    pw = _stems(problem)
+    if not (r.get("fixes") is True and made and pw and len(pw & _stems(probs)) >= 0.8 * len(pw)):
+        return ""
+    # what it is said to be for must be what its name or page says (not a guess for a LoRA nothing is known about)
+    evidence = _stems(os.path.basename(str(name)).replace("_", " ") + " " + json.dumps(known, ensure_ascii=False))
+    if not _stems(made) & evidence:
+        return ""
+    second = ask_schema("A problem in a generated video or picture: %s\nA LoRA made for: %s\n\nDoes what this LoRA is "
+                        "made for supply what the problem says is lacking? JSON {\"asks\": true or false, "
+                        "\"request_words\": \"\"}" % (problem, made), ASKS_FOR_SCHEMA, 0) or {}
+    if second.get("asks") is not True:
+        return ""
+    _FIX_ASKED[key] = problem
+    FIXES[name] = problem
+    print("  %s counts as made to fix what keeps failing: made for %r, the problem %r"
+          % (os.path.basename(str(name)), made, problem[:160]))
+    return problem
 
 LORA_PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["pick"], "properties": {
     "pick": {"type": "string"}}}
@@ -8503,6 +8557,8 @@ def tried_marked(offered, wf):
         if tried and b not in have:
             v = dict(v or {}, tried_in_this_run="added at strength %s and taken out again (it did not do better): "
                                                 "only a clearly different strength, or leave it" % ", ".join(map(str, tried)))
+        if k in FIXES:
+            v = dict(v or {}, made_to_fix=FIXES[k])
         out[k] = v
     return out
 
@@ -8511,7 +8567,8 @@ def untried_lora(wf, info, goal, catalog):
     """(LoRA, strength) of an installed LoRA the request check (lora_relevant) already found made for this request,
     offered to the planner, not in the workflow and not added this way before in this run; None when there is none."""
     have = {comfy_models.base(v).lower() for v in used_loras(wf).values() if v}
-    for (name, g), ok in list(_RELEVANT.items()):
+    # made for the request first, then made to fix what keeps failing
+    for (name, g), ok in list(_RELEVANT.items()) + [((n_, goal), True) for n_ in FIXES]:
         if not ok or g != goal or name in LORA_FALLBACK or comfy_models.base(name).lower() in have:
             continue
         if any(b == comfy_models.base(name).lower() for b, _s in LORA_ADDED):
@@ -8571,6 +8628,14 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
         pictures, is_video = load_media(sample["file"])
     except Exception as e:
         print("  planning failed: %s" % e); return None
+    # what failed in this result and in the one before it: a LoRA made to fix it is offered too (lora_fixes)
+    now = []
+    for w in list(sample.get("missing") or []) + list(sample.get("wrong") or []):
+        w = re.sub(r"\s*\((only partly|seen watching the video)\)\s*$", "", str(w)).strip()
+        if w and not w.startswith("defect (") and w not in now:
+            now.append(w)
+    FAILING[:] = [w for w in now if w in LAST_FAILING]
+    LAST_FAILING[:] = now
     text = PLAN_INSTRUCTIONS.format(
         goal=goal, seed=best.get("seed"), in_use=json.dumps(active_loras(wf, info)),
         loras=json.dumps(tried_marked({k: v for k, v in fitting_loras(wf, catalog).items()
