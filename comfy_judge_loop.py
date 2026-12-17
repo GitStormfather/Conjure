@@ -2774,7 +2774,23 @@ _RANK = {"minor": 0, "moderate": 1, "major": 2}
 def merge_repeats(defects):
     """One flaw counts once: the inspector often lists the same flaw of the same part again for each video frame, or
     in other words. The loaded model says which items repeat an earlier one; each group keeps one item, with the
-    group's highest severity."""
+    group's highest severity, and "frames": how many video frames showed it."""
+    # the same words again (the same flaw listed for each frame) are one flaw without asking anyone
+    same, merged = {}, []
+    for d in defects:
+        k = " ".join(str(d.get("what", "")).lower().split())
+        if k in same:
+            m = same[k]
+            m["frames"] = m.get("frames", 1) + 1
+            if _RANK[d["severity"]] > _RANK[m["severity"]]:
+                m.update(severity=d["severity"], frame=d.get("frame", m.get("frame", 0)))
+        else:
+            same[k] = dict(d, frames=1)
+            merged.append(same[k])
+    if len(merged) < len(defects):
+        print("    %d defect(s) were the same words again (the same flaw in another frame) - counted once"
+              % (len(defects) - len(merged)))
+    defects = merged
     if len(defects) < 2:
         return defects
     r = ask_schema("DEFECTS FOUND IN ONE PICTURE OR VIDEO (numbered):\n%s\n\nWhich items describe the SAME flaw of "
@@ -2797,6 +2813,7 @@ def merge_repeats(defects):
             out[k] = dict(d)
         else:
             gone += 1
+            out[k]["frames"] = out[k].get("frames", 1) + d.get("frames", 1)
             if _RANK[d["severity"]] > _RANK[out[k]["severity"]]:
                 out[k].update(severity=d["severity"], frame=d.get("frame", out[k].get("frame", 0)))
     if gone:
@@ -2993,9 +3010,14 @@ def drop_unseen(media, defects, path=None):
                     + "Answer yes if it looks right, no if something is clearly wrong.")
             except Exception:
                 fine = False
+            if fine and media[1] and d.get("frames", 1) < 2:
+                # seen in a single frame only, and that frame's close-up looks fine: nothing shows it
+                print("    a close-up of %s looks fine, and no other frame showed it - not counted: %s"
+                      % (d["where"], d["what"]))
+                continue
             if fine and media[1]:
                 # one still frame of a video hides what goes wrong in motion (skin that stretches and twists, parts
-                # that merge as they move): the claim still counts, a major one as moderate
+                # that merge as they move): seen in several frames, the claim still counts, a major one as moderate
                 print("    a close-up of %s looks fine in one frame - still counted (it may show only in motion): %s"
                       % (d["where"], d["what"]))
                 if d["severity"] == "major":
