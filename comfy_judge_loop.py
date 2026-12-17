@@ -8820,9 +8820,10 @@ def main():
                 built = template_fallback(library.get("lib"), goal, media, tried)
                 if built is None:
                     if START["name"] and media == "video":
-                        print("  could not build a video that starts from your picture: no installed video model takes a "
-                              "start picture (and no download was agreed). Install an image-to-video model, or remove the "
-                              "start picture to make a video from the text alone.")
+                        print("  could not build a video that starts from your picture: the builder did not finish a "
+                              "graph, and none of ComfyUI's own example workflows starts a video from a picture with the "
+                              "installed files. Run it again (the builder may pick another model), or remove the start "
+                              "picture to make a video from the text alone.")
                     else:
                         print("  could not build a workflow: the builder failed and no ComfyUI example workflow runs with "
                               "the installed files%s." % (" (an image will NOT be made instead)" if media == "video" else ""))
