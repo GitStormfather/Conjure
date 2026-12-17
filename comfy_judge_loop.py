@@ -8449,7 +8449,8 @@ together with, the requests, and what the user said about those results. A flaw 
 LoRA's results (and not for another's) points at that LoRA, even when the two average the same score. It is evidence, not a verdict: a LoRA never ran alone, and a few results are a hint
 only. A LoRA that did well for a similar request is worth trying; one the user scored low is worth replacing.
 MODEL LOADERS a LoRA can attach to (node: model file): {targets}
-You may add or remove LoRAs when that is the best fix. Only add one that matches the base model, and only when
+You may add or remove LoRAs when that is the best fix. To change the strength of a LoRA already in the workflow,
+"add" it with the new strength (adding it at the strength it has changes nothing). Only add one that matches the base model, and only when
 its name, notes or tags show it is relevant. Put any trigger words it needs into the prompt, and drop
 the trigger words of a removed LoRA.
 Return JSON with:
@@ -8797,9 +8798,16 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
     FAILING[:] = [w for w in now if w in LAST_FAILING]
     LAST_FAILING[:] = now
     text = PLAN_INSTRUCTIONS.format(
-        goal=goal, seed=best.get("seed"), in_use=json.dumps(active_loras(wf, info)),
+        goal=goal, seed=best.get("seed"),
+        # with their strengths; the LoRAs it may add leave out those already in it (a planner shown them in both
+        # lists "adds" them again at the same strength, which changes nothing)
+        in_use=json.dumps({nid: {"file": f, "strength": strength_of(wf, nid)} for nid, f in active_loras(wf, info).items()},
+                          ensure_ascii=False),
         loras=json.dumps(tried_marked({k: v for k, v in fitting_loras(wf, catalog).items()
-                                       if not lora_relevant(k, v, goal)}, wf), ensure_ascii=False), targets=json.dumps(model_targets(wf)), models=", ".join(model_names(wf, False) + model_names(wf, True)) or "unknown",
+                                       if not lora_relevant(k, v, goal)
+                                       and comfy_models.base(k).lower() not in
+                                       {comfy_models.base(f).lower() for f in active_loras(wf, info).values() if f}},
+                                      wf), ensure_ascii=False), targets=json.dumps(model_targets(wf)), models=", ".join(model_names(wf, False) + model_names(wf, True)) or "unknown",
         verdicts=json.dumps(verdicts, ensure_ascii=False), history=json.dumps(history, ensure_ascii=False),
         best=json.dumps(best, ensure_ascii=False), settings=json.dumps(describe_settings(wf, info)), user_note=USER_NOTE)
     text += SYNTAX_NOTE.format(**SYNTAX).replace("suggested_prompt", "prompt")
