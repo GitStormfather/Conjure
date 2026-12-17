@@ -3522,9 +3522,13 @@ def motion_check(item, close):
     said = "%s, %s (%s)" % (got["pattern"], got["strength"], str(got.get("quote") or "not mentioned")[:160])
     if got["pattern"] == "no movement" or got["strength"] == "none":
         return "no", said
-    weaker = MOTION_STRENGTHS.index(got["strength"]) < MOTION_STRENGTHS.index(want["strength"])
+    gap = MOTION_STRENGTHS.index(want["strength"]) - MOTION_STRENGTHS.index(got["strength"])
     other = got["pattern"] != want["pattern"] and want["pattern"] != "once, from one place to another"
-    return ("partly" if weaker or other else "yes"), said
+    if gap <= 0 and not other:
+        return "yes", said
+    # far off: another kind of movement, or two steps weaker - scored lower than one step short, so a change that
+    # brings the right movement shows in the score
+    return ("partly far" if other or gap >= 2 else "partly"), said
 
 
 def check_request(media, goal, v, audio=None, watched=""):
@@ -3606,10 +3610,12 @@ def check_request(media, goal, v, audio=None, watched=""):
             m = motion_check(c["item"], close)
         except Exception:
             m = None
-        if m and m[0] != "yes" and (c["answer"] == "yes" or (c["answer"] == "partly" and m[0] == "no")):
+        if m and m[0] != "yes" and (c["answer"] == "yes" or (c["answer"] == "partly" and m[0] in ("no", "partly far"))):
+            shown = m[0].split()[0]
             print("    \"%s\": the close look at a slowed-down part shows it %s (%s) - %s, not %s" % (
-                c["item"], "only partly" if m[0] == "partly" else "not happening", m[1][:160], m[0], c["answer"]))
-            c["answer"], c["motion"] = m[0], m[1]
+                c["item"], {"partly": "only partly", "no": "not happening"}[shown] + (", far from what is asked"
+                if m[0] == "partly far" else ""), m[1][:160], shown, c["answer"]))
+            c["answer"], c["motion"], c["far"] = shown, m[1], m[0] == "partly far"
     # a "no" from a model that will not look at that content is no answer: the part is left unjudged (neither
     # counted as missing nor as there), and the user is told once which model declined
     for c in final:
@@ -3631,7 +3637,7 @@ def check_request(media, goal, v, audio=None, watched=""):
         if c["item"].lower() not in have:
             what = c["item"] if c["answer"] == "no" else "%s (only partly)" % c["item"]
             v.setdefault("missing", []).append(what)
-    cap = 7.0 if any(c["answer"] == "no" for c in misses) else 8.5
+    cap = 7.0 if any(c["answer"] == "no" for c in misses) else 7.5 if any(c.get("far") for c in misses) else 8.5
     if v["score"] > cap:
         print("    not every part of the request is there (%s) - score %.1f -> %.1f" % (
             "; ".join("%s: %s" % (c["item"], c["answer"]) for c in misses), v["score"], cap))
