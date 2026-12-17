@@ -5582,6 +5582,43 @@ def add_triggers(prompt, names):
     return new
 
 
+FIELD_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["places"], "properties": {
+    "places": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["item", "field"],
+               "properties": {"item": {"type": "integer"}, "field": {"type": "string"}}}}}}
+
+
+def put_in_fields(prompt, additions):
+    """A prompt in labelled fields ("name: text" lines) with each detail added word for word as a sentence at the end
+    of the field it belongs in, which the loaded model picks; None when no field was picked. Nothing the prompt says
+    is rewritten (a model asked to rewrite such a prompt often shortens it)."""
+    if not additions:
+        return None
+    heads = list(re.finditer(r"(?m)^[ \t]*([a-z]+(?:_[a-z]+)+)[ \t]*:", prompt))
+    names = [m.group(1) for m in heads]
+    if not names:
+        return None
+    r = ask_schema("A prompt in labelled fields:\n%s\n\nIn which field does each of these details belong?\n%s\n\n"
+                   "field = one of: %s. JSON {\"places\": [{\"item\": n, \"field\": ...}]}" % (
+                       prompt, "\n".join("%d. %s" % (n, x) for n, x in enumerate(additions)), ", ".join(names)),
+                   FIELD_SCHEMA, 0) or {}
+    put = {}
+    for pl in r.get("places") or []:
+        n, f = pl.get("item"), str(pl.get("field") or "").strip()
+        if isinstance(n, int) and 0 <= n < len(additions) and f in names:
+            put.setdefault(f, []).append(additions[n])
+    if not put:
+        return None
+    out = prompt
+    for f, xs in put.items():
+        m = next(h for h in re.finditer(r"(?m)^[ \t]*([a-z]+(?:_[a-z]+)+)[ \t]*:", out) if h.group(1) == f)
+        nxt = next((h.start() for h in re.finditer(r"(?m)^[ \t]*([a-z]+(?:_[a-z]+)+)[ \t]*:", out) if h.start() > m.start()), len(out))
+        block = out[m.start():nxt].rstrip()
+        said = " ".join(x.strip().rstrip(".")[:1].upper() + x.strip().rstrip(".")[1:] + "." for x in xs)
+        sep = "" if re.search(r"[.!?]$", block) or block.endswith(":") else "."
+        out = out[:m.start()] + block + sep + " " + said + out[m.start() + len(out[m.start():nxt].rstrip()):]
+    return out
+
+
 def work_into(prompt, additions):
     """A sentence prompt with these details worked in as natural sentences by the loaded model (not stuck on the end
     as fragments), or None when the answer lost or changed what the prompt already said."""
@@ -5680,6 +5717,7 @@ def review_prompts(goal, positive, negative="", has_negative=True):
             # a prompt in labelled fields: a phrase put after the last field would read as part of that field (a
             # music field naming a way of talking), so it is worked into the prompt where it belongs, or left out
             merged = work_into(positive, [x for x in add if not re.match(r"^\w+\s*:", x)])
+            merged = merged or put_in_fields(positive, [x for x in add if not re.match(r"^\w+\s*:", x)])
             if merged:
                 positive = merged
             else:
