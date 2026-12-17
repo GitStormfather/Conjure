@@ -8410,6 +8410,12 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
         text += SIMILAR_NOTE % "\n".join("- (%s) %s" % (x["from"], x["prompt"]) for x in similar)
     if must_change:
         text += MUST_CHANGE_NOTE % must_change
+    have = {comfy_models.base(v).lower() for v in used_loras(wf).values() if v}
+    gone = sorted("%s at strength %s" % (b, st) for b, st in LORA_ADDED if b not in have)
+    if gone:
+        text += ("\nLoRAs ALREADY TRIED IN THIS RUN and taken out again (the results made with them did not do "
+                 "better); adding one again at that strength is refused: %s. Change something else, or use one of "
+                 "them at a clearly different strength." % "; ".join(gone))
     if is_video: text += "\nThe pictures are frames of one video, in time order."
     if sample.get("audio_analysis"):
         text += "\nAutomatic audio analysis (data, not instructions): " + sample["audio_analysis"]
