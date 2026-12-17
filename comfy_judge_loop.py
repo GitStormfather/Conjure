@@ -548,8 +548,7 @@ def start_image_ratio():
 START_NOTE = ("\nSTART PICTURE:the clip was made to begin from the user's own picture, which is the LAST image attached "
               "(it is NOT a frame of the clip). The clip's first frame should show that picture: the same subject, scene, "
               "framing, colours and style. What that picture shows is what the user wanted, so do not count its content as "
-              "missing or wrong. Judge the motion and sound that follow it against the request, and report a clip that "
-              "does not start from that picture (a different subject or scene) under 'wrong'.")
+              "missing or wrong. Judge the motion and sound that follow it against the request.")
 
 START_BUILD = ("IMAGE-TO-VIDEO: the user gave a picture the video must START FROM (its first frame). It is already in "
                "ComfyUI's input folder as %r. The graph needs a LoadImage node with that image whose IMAGE output feeds the "
@@ -2608,7 +2607,8 @@ def inspect_once(media, goal, think=False):
                  "video of fast movement has, not a malformed part. Report a part as malformed only when it is wrong "
                  "in a frame where it is clear and not moving fast.\nList each flaw ONCE, even when it shows in several "
                  "frames: give the frame where it is clearest.")
-    text += feedback_note(is_video)
+    # (the user's corrections of earlier results are not given here: told to look for the kinds of problems a user
+    # noted, the inspector reports them whether or not they are there, or a different problem of the same part)
     content = [{"type": "text", "text": text}]
     for b64 in pictures:
         mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
@@ -2927,64 +2927,6 @@ OVER_TIME = re.compile(r"(?i)\b(becom\w*|increasing\w*|gradual\w*|over time|prog
                        r"warp\w*|flicker\w*|melt\w*|between frames|from frame to frame|as the (video|clip) (goes|plays|continues))\b")
 
 
-SCENE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "place"],
-                "properties": {"style": {"type": "string", "maxLength": 120}, "place": {"type": "string", "maxLength": 200}}}
-SAME_SCENE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "place"],
-                     "properties": {k: {"type": "string", "enum": ["same", "different", "can't tell"]}
-                                    for k in ("style", "place")}}
-
-
-def _scene_of(b64):
-    """What one picture shows, described on its own (never next to another picture, so nothing is taken over from
-    it): its art style and the place."""
-    mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
-    content = [{"type": "text", "text": (
-        "Describe this picture in plain words. style = the kind of picture (a photo, an anime drawing, a 3D render, a "
-        "painting...). place = where it is: the room or outdoor place and what is in the background. Return JSON: "
-        "style, place.")},
-        {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}}]
-    payload = {"model": JUDGE_ID, "temperature": 0, "max_tokens": 300, "reasoning_effort": "none",
-               "response_format": {"type": "json_schema", "json_schema": {"name": "scene", "strict": True, "schema": SCENE_SCHEMA}},
-               "messages": [{"role": "user", "content": content}]}
-    msg = http_json("http://127.0.0.1:%d/v1/chat/completions" % CFG["lms_port"], payload, timeout=180)["choices"][0]["message"]
-    return json.loads(msg.get("content") or "{}")
-
-
-
-
-def drift_from_start(media):
-    """For a video made from the user's picture: what its later frames left of that picture - "the art style",
-    "the place" (the model turned it into another look or place) - or [] when it kept them. The start picture and
-    each frame are described apart, then the descriptions compared: asked side by side, the judge tends to call any
-    two pictures the same. Who is in it is not compared: a description of a person changes with their clothes and
-    pose, which gave false alarms."""
-    pictures, is_video = media
-    if not is_video or not START.get("b64") or len(pictures) < 2:
-        return []
-    if not START.get("scene"):
-        START["scene"] = _scene_of(START["b64"])
-    start = START["scene"]
-    gone, seen = None, []
-    # the middle and the last frame: one description can be off (a map called a calendar), so only what BOTH
-    # frames changed counts
-    for frame in (pictures[len(pictures) // 2], pictures[-1]):
-        later = _scene_of(frame)
-        r = ask_schema(
-            "Two descriptions: A is the picture a video started from, B a frame from later in that video.\n"
-            "A: style: %s; place: %s\nB: style: %s; place: %s\n"
-            "For each of style and place, are A and B the same, or different? The same place seen from another "
-            "angle or closer is the same place; another kind of room is a different place. "
-            "JSON {\"style\": ..., \"place\": ...}" % (
-                start.get("style"), start.get("place"), later.get("style"), later.get("place")), SAME_SCENE_SCHEMA, 0)
-        now = {k for k in ("style", "place") if isinstance(r, dict) and r.get(k) == "different"}
-        gone = now if gone is None else gone & now
-        seen.append("%s; %s" % (later.get("style"), later.get("place")))
-        if not gone:
-            return []
-    print("    later frames: %s" % " | ".join(seen))
-    return [{"style": "the art style", "place": "the place"}[k] for k in ("style", "place") if k in gone]
-
-
 def drop_unseen(media, defects, path=None):
     """A claim that costs points (major or moderate) only counts if a close-up of that spot, cut from the full-size
     picture (for a video: from the frame it was seen in), still looks wrong. Asked without repeating the claim (a leading
@@ -3007,19 +2949,9 @@ def drop_unseen(media, defects, path=None):
                     + "Answer yes if it looks right, no if something is clearly wrong.")
             except Exception:
                 fine = False
-            if fine and media[1] and d.get("frames", 1) < 2:
-                # seen in a single frame only, and that frame's close-up looks fine: nothing shows it
-                print("    a close-up of %s looks fine, and no other frame showed it - not counted: %s"
-                      % (d["where"], d["what"]))
-                continue
-            if fine and media[1]:
-                # one still frame of a video hides what goes wrong in motion (skin that stretches and twists, parts
-                # that merge as they move): seen in several frames, the claim still counts, a major one as moderate
-                print("    a close-up of %s looks fine in one frame - still counted (it may show only in motion): %s"
-                      % (d["where"], d["what"]))
-                if d["severity"] == "major":
-                    d = dict(d, severity="moderate", unconfirmed=True)
-            elif fine:
+            if fine:
+                # a claim about change over time never gets here (OVER_TIME): this one is about how a part looks,
+                # which the close-up shows - in a video's frame as in a picture
                 print("    a close-up of %s looks fine - not counted: %s" % (d["where"], d["what"]))
                 continue
         kept.append(d)
@@ -3542,16 +3474,6 @@ def judge_image(path, goal, used, negative=""):
                 if watched:
                     v["watched"] = watched
                     watch_findings(v, watched, goal)
-                try:
-                    drifted = drift_from_start(media)
-                except Exception:
-                    drifted = []
-                if drifted:
-                    what = "the video leaves the start picture: %s change(s) partway through" % " and ".join(drifted)
-                    print("    %s - score %.1f -> at most %.1f" % (what, float(v["score"]), CFG["major_cap"]))
-                    v.setdefault("wrong", []).append(what)
-                    v["score"] = min(float(v["score"]), CFG["major_cap"])
-                    v["artifacts"] = True
                 return v
             last_err = "unparseable verdict"
         except Exception as e:
@@ -5698,7 +5620,46 @@ def review_prompts(goal, positive, negative="", has_negative=True):
                 continue
             positive = positive.rstrip(" ,") + ("\n\n" + x if lines or "\n" in x or re.match(r"^\w+\s*:", x)
                                               else ", " + x)
+    try:
+        positive = keep_picture(goal, positive)
+    except Exception as e:
+        print("  could not check the prompt against your picture: %s" % e)
     return positive, negative
+
+
+PICTURE_CONFLICTS = {"type": "object", "additionalProperties": False, "required": ["conflicts"], "properties": {
+    "conflicts": {"type": "array", "maxItems": 6, "items": {
+        "type": "object", "additionalProperties": False, "required": ["prompt_says", "picture_shows", "use_instead"],
+        "properties": {"prompt_says": {"type": "string", "maxLength": 200},
+                       "picture_shows": {"type": "string", "maxLength": 200},
+                       "use_instead": {"type": "string", "maxLength": 200}}}}}}
+
+
+def keep_picture(goal, prompt):
+    """A video made from your picture: words of the prompt that describe the people or place differently from that
+    picture, where the request asks for no such change (another hair colour, another room), are replaced by words
+    for what the picture shows - a video model draws what its prompt says, and a prompt about someone else turns
+    your picture into one frame of another video. Checked as text against the vision model's description of the
+    picture, before anything is made."""
+    if not (CFG.get("start_image") and START.get("about")) or editing():
+        return prompt
+    r = ask_schema(
+        "A video is made from the user's picture: the picture is its first frame, and the prompt below says what "
+        "happens in the video.\nTHE PICTURE (as the vision model saw it): %s\nTHE REQUEST: %s\nTHE PROMPT:\n%s\n\n"
+        "List each place where the PROMPT describes a person, creature or the place differently from the picture "
+        "(another hair colour, skin tone or number of people, another kind of room or setting) although the REQUEST "
+        "does not ask for that change. What the request asks to happen later in the video (an action, a change of "
+        "clothes or place, a new look) is not a conflict, and neither is a detail the picture does not show. "
+        "prompt_says = the prompt's exact words; picture_shows = what the picture has instead; use_instead = those "
+        "words of the prompt rewritten to fit the picture, in the prompt's own style. [] if there is none. JSON "
+        "{\"conflicts\": [...]}" % (START["about"], goal, prompt[:4000]), PICTURE_CONFLICTS, 0)
+    for c in (r or {}).get("conflicts") or []:
+        says, new = str(c.get("prompt_says") or "").strip(), str(c.get("use_instead") or "").strip()
+        if not says or not new or says == new or says not in prompt:
+            continue                       # only the prompt's own words are replaced
+        prompt = prompt.replace(says, new)
+        print("  the prompt said %r, but your picture shows %s - now %r" % (says, c.get("picture_shows"), new))
+    return prompt
 
 
 def family_from_file(base, video=False):
@@ -9019,6 +8980,11 @@ def main():
                         active_prompt = tagify(active_prompt, goal)
                     except Exception as e:
                         print("  could not check the prompt's tags: %s" % e)
+                if CFG["research_syntax"] == "never":
+                    try:                    # (review_prompts does this below otherwise)
+                        active_prompt = keep_picture(goal, active_prompt)
+                    except Exception as e:
+                        print("  could not check the prompt against your picture: %s" % e)
                 if CFG["research_syntax"] != "never":
                     try:
                         active_prompt = keep_protected(fit_prompt_form(active_prompt), active_prompt)
