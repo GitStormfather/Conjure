@@ -1948,7 +1948,40 @@ def release_comfy(gate, proc, baseline):
     stop_comfy(gate, proc, baseline)
     return None
 
+MADE = set()        # fingerprints of the graphs (with prompt and seed) made in this run
+
+
+def same_file(a, b):
+    """True when two files have the same bytes."""
+    try:
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        h = lambda f: hashlib.md5(open(f, "rb").read()).hexdigest()
+        return h(a) == h(b)
+    except OSError:
+        return False
+
+
+def made_before(wf, prompt_node, seed_node, text, seed, neg_node=None, negative=""):
+    """True when this workflow with this prompt and seed was made already in this run: ComfyUI would make the very
+    same file again, and a second verdict on it says nothing new."""
+    return _fingerprint(wf, prompt_node, seed_node, text, seed, neg_node, negative) in MADE
+
+
+def _fingerprint(wf, prompt_node, seed_node, text, seed, neg_node=None, negative=""):
+    g = copy.deepcopy(wf)
+    g[prompt_node]["inputs"][field_of(wf, prompt_node, "positive")] = text
+    if neg_node: g[neg_node]["inputs"][field_of(wf, neg_node, "negative")] = negative
+    g[seed_node]["inputs"][seed_key(g[seed_node])] = seed
+    for n in g.values():
+        for k in ("noise_seed", "seed"):
+            if isinstance(n.get("inputs", {}).get(k), int):
+                n["inputs"][k] = seed
+    return hashlib.md5(json.dumps(g, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def queue_image(base, wf, prompt_node, seed_node, text, seed, neg_node=None, negative=""):
+    MADE.add(_fingerprint(wf, prompt_node, seed_node, text, seed, neg_node, negative))
     g = copy.deepcopy(wf)
     g[prompt_node]["inputs"][field_of(wf, prompt_node, "positive")] = text
     if neg_node: g[neg_node]["inputs"][field_of(wf, neg_node, "negative")] = negative
@@ -2916,9 +2949,25 @@ def drop_asked_for(defects, goal):
         n = a.get("item") if isinstance(a, dict) else None
         words = str(a.get("request_words") or "").strip() if isinstance(a, dict) else ""
         # the words must really be in the request: an answer that only restates the flaw is not a reason
-        if isinstance(n, int) and 0 <= n < len(defects) and words and _content_words(words) & _content_words(goal):
+        if isinstance(n, int) and 0 <= n < len(defects) and words and _content_words(words) & _content_words(goal) \
+                and not made_wrong(defects[n]["what"], goal):
             gone[n] = words
     return [d for n, d in enumerate(defects) if n not in gone], [(defects[n]["what"], w) for n, w in sorted(gone.items())]
+
+
+# words for HOW a thing is made wrong (not for what it is): a flaw said in them is about the making, whatever it is of
+MADE_WRONG = re.compile(r"(?i)\b(through|merg\w*|morph\w*|melt\w*|smear\w*|blur\w*|distort\w*|deform\w*|warp\w*|"
+                        r"stretch\w*|elongat\w*|pop\w*|sudden\w*|vanish\w*|disappear\w*|appear\w*|detach\w*|"
+                        r"float\w*|duplicat\w*|overlap\w*|flicker\w*|glitch\w*|unnatural\w*|impossibl\w*|"
+                        r"pasted|fused?|clip\w* into)\b")
+
+
+def made_wrong(flaw, goal):
+    """True when the flaw says how something is made wrong (passes through, pops into view, morphs, melts...) in words
+    the request does not use itself: a flaw in how a requested thing is made still counts. "a ghost walking through
+    a wall" asks for "through", so that one may be what was wanted."""
+    asked = _stems(goal)
+    return any(_stems(m.group(0)) - asked for m in MADE_WRONG.finditer(str(flaw)))
 
 
 def _content_words(text):
@@ -7570,9 +7619,14 @@ def add_lora(wf, name, strength, target):
 
 def _match_name(name, names):
     """The installed spelling of a file name the model wrote with different slashes or case (JSON escaping doubles backslashes),
-    or without the subfolder it is in."""
+    without the subfolder it is in, or with underscores for its spaces (or spaces for its underscores)."""
     names = [n for n in names if isinstance(n, str)]
-    return comfy_models.Index({}, folders={}).resolve(name, names) or name
+    got = comfy_models.Index({}, folders={}).resolve(name, names)
+    if got:
+        return got
+    flat = lambda x: re.sub(r"[\s_]+", " ", os.path.basename(str(x).replace("\\", "/"))).strip().lower()
+    same = [n for n in names if flat(n) == flat(name)]
+    return same[0] if len(set(same)) == 1 else name
 
 
 RELEVANT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["made_for", "relates", "request_words"],
@@ -9293,6 +9347,12 @@ def main():
                 seed = kept_seed if kept_seed is not None and i == 0 else random.randint(0, 2**31 - 1)
                 if trial and i == 0 and kept_seed is None:
                     seed = trial["seed"]                 # the same seed and prompt as the best result before the change
+                for _ in range(5):
+                    if not made_before(wf, pn, sn, active_prompt, seed, nn, active_negative):
+                        break
+                    print("  cand %d: this workflow, prompt and seed %d were made already in this run (the same video "
+                          "or picture again) - using a new seed" % (i, seed))
+                    seed = random.randint(0, 2**31 - 1)
                 progress("making %d of %d" % (i + 1, n_make))
                 failed = False
                 for attempt in range(3):
@@ -9388,7 +9448,9 @@ def main():
                 rep = watch_video(base, c["file"])
                 texts = WATCH.setdefault("texts", {})          # every video's report as said, kept when set aside
                 said = " ".join(str(rep).split()).lower()
-                same = [f for f, t in texts.items() if f != c["file"] and t == said] if rep else []
+                # the same words about a different file are a stock answer; about a copy of the same file, they are
+                # what it saw
+                same = [f for f, t in texts.items() if f != c["file"] and t == said and not same_file(f, c["file"])] if rep else []
                 if rep:
                     texts[c["file"]] = said
                 if same:
