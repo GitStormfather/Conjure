@@ -181,8 +181,10 @@ def describe(rec):
         rec["task"], rec["model"], status(rec).upper(), rec.get("wins", 0), rec.get("losses", 0),
         (", average score %.1f" % (sum(sc) / len(sc))) if sc else "",
         (", the user disagreed with %d result(s)" % rec["disagreed"]) if rec.get("disagreed") else "")
-    if rec.get("problems"):
-        line += ". Kept missing: " + "; ".join(rec["problems"][-5:])
+    # what you typed about a result, kept in older records, is not passed on: your marks are
+    kept = [p for p in rec.get("problems") or [] if not str(p).startswith("the user says this was WRONG")]
+    if kept:
+        line += ". Kept missing: " + "; ".join(kept[-5:])
     return line
 
 

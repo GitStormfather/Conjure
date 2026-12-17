@@ -33,6 +33,18 @@ def parts_note(parts):
     return "; ".join(out)
 
 
+def marks_note(parts, kind="wrong"):
+    """Your there / partly / missing marks in words: for "wrong" the parts you marked missing or only partly there,
+    for "right" those you marked there; "" when you marked none of them."""
+    want = (("missing", "missing"), ("partly", "only partly there")) if kind == "wrong" else (("there", "there"),)
+    out = []
+    for mark, said in want:
+        got = [k for k, v in (parts or {}).items() if v == mark]
+        if got:
+            out.append("%s: %s" % (said, "; ".join(got)))
+    return " | ".join(out)
+
+
 def save_one(entry, path=None):
     """Add a correction, replacing an earlier one for the same result file."""
     path = path or FILE
@@ -75,9 +87,11 @@ def _short(s, n):
 
 
 def prompt_block(media, edit, limit=6, path=None, before=None):
-    """Text for the judge's instructions, or "" when there are none. The judge's own old wording is left out: a
-    small judge copies it word for word onto a new result instead of looking."""
-    items = pick(media, edit, limit, path, before)
+    """Text for the judge's instructions, or "" when there are none: your scores, and the parts of the request you
+    marked there / partly / missing (what you typed is not passed on; the marks need no reading). The judge's own old
+    wording is left out: a small judge copies it word for word onto a new result instead of looking."""
+    items = [e for e in pick(media, edit, 10 ** 6, path, before) if isinstance(e.get("parts"), dict) and e["parts"]]
+    items = items[:max(0, int(limit or 0))]
     if not items:
         return ""
     num = lambda x: "%g" % x if isinstance(x, (int, float)) else None
@@ -87,16 +101,12 @@ def prompt_block(media, edit, limit=6, path=None, before=None):
         parts = [("%s for matching the request" % num(e["judge_match"])) if num(e.get("judge_match")) else "",
                  ("%s for picture quality" % num(e["judge_quality"])) if num(e.get("judge_quality")) else ""]
         judge = ", ".join(p for p in parts if p) or (num(e.get("judge_score")) or "?")
-        js = e.get("judge_score")
-        way = ("right" if isinstance(ys, (int, float)) and isinstance(js, (int, float)) and ys > js else "wrong")
-        lines.append('- request "%s"%s: the judge gave %s; the user says %s. What was %s with it, in the user\'s words: "%s"' % (
-            _short(e.get("request"), 120), " (an edit of the user's picture)" if e.get("edit") else "", judge,
-            num(ys) or "a different score", way.upper(), _short(e.get("why"), 300))
-            + ("; parts of the request as the user saw them: %s" % "; ".join(
-                '"%s" %s' % (_short(k, 80), v) for k, v in e["parts"].items())
-               if isinstance(e.get("parts"), dict) and e["parts"] else ""))
+        lines.append('- request "%s"%s: the judge gave %s; the user says %s. The parts of the request as the user saw '
+                     'them: %s' % (_short(e.get("request"), 120), " (an edit of the user's picture)" if e.get("edit") else "",
+                                   judge, num(ys) or "a different score",
+                                   "; ".join('"%s" %s' % (_short(k, 80), v) for k, v in e["parts"].items())))
     return ("\nTHE USER'S CORRECTIONS OF EARLIER SCORES. They are about OTHER results, not the ones in front of you; they "
-            "show what this user counts as a real problem and what they think is fine. Hold these results to the same "
-            "standard (look for the same kinds of problems), but judge only what you can see here, and describe it in "
-            "your own words - a result like one of those may well be better or worse in exactly that respect:\n"
+            "show which parts of a request this user saw as there, only partly there or missing where the judge saw "
+            "otherwise. Hold these results to the same standard, but judge only what you can see here - a result like "
+            "one of those may well be better or worse in exactly that respect:\n"
             + "\n".join(lines))
