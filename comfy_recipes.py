@@ -239,6 +239,30 @@ def passed_request(task, models, goal, book=None, ask=None):
     return out
 
 
+def failed_request(task, models, goal, book=None, ask=None):
+    """{model: how many earlier runs of this same request it failed}, for the models whose recipe for this job never
+    passed it (a pass you scored below the mark is a fail): another model should get its turn first."""
+    book = book or load()
+    out = {}
+    for m in models:
+        fails, passes = set(), 0
+        for r in ((book["recipes"].get("%s | %s" % (task, m)) or {}).get("runs") or []):
+            try:
+                with open(os.path.join(HERE, "runs", r["run"], "results.json"), encoding="utf-8") as fh:
+                    asked = str(json.load(fh).get("prompt") or "")
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if not same_request(asked, goal, ask):
+                continue
+            if r.get("passed") and not r.get("disagreed"):
+                passes += 1
+            else:
+                fails.add(r["run"])
+        if fails and not passes:
+            out[m] = len(fails)
+    return out
+
+
 def track_records(task, models, book=None):
     """{model: how its recipe for this job has done on this PC, with the requests it passed}, for the models that
     have one: the builder weighs a model that already passed a similar request above one never tried."""
