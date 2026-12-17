@@ -193,13 +193,13 @@ function render(s) {
   // the choices follow the computer when the page opens and when a run starts or ends; in between they are yours
   if (!$("media").children.length || s.running !== wasRunning) {
     wasRunning = s.running;
-    seg($("media"), ["Image", "Video"], s.media, m => { $("lenrow").style.display = m === "Video" ? "" : "none"; placeholder(); });
+    seg($("media"), ["Image", "Video"], s.media, m => { $("lenrow").style.display = m === "Video" ? "" : "none"; placeholder(); lookList(); });
     seg($("length"), ["Auto", "5s", "6s", "8s", "10s"], s.length);
     seg($("shape"), ["Auto", "1:1", "16:9", "9:16", "4:3", "3:4"], s.shape);
-    lookList(s.looks, s.look);
+    lookList(s.look);
     $("lenrow").style.display = s.media === "Video" ? "" : "none";
   }
-  if (JSON.stringify(s.looks) !== lastLooks) lookList(s.looks, $("look").value || s.look);   // a run named new looks
+  if (JSON.stringify(s.looks) !== lastLooks) lookList();     // a run named new looks
   $("chip").style.display = s.picture ? "flex" : "none";
   $("chiplabel").textContent = val($("media")) === "Video" ? "The video starts from" : "This picture will be edited:";
   $("chipname").textContent = s.picture || "";
@@ -210,12 +210,15 @@ function render(s) {
 }
 
 // the Style list: Any (as if no style was asked for), then the looks the models here make
+// (picture looks with Image chosen, video looks with Video)
 let lastLooks = "";
-function lookList(looks, value) {
-  lastLooks = JSON.stringify(looks || []);
-  const el = $("look"); el.innerHTML = "";
-  for (const l of looks || ["Any"]) { const o = document.createElement("option"); o.value = o.textContent = l; el.appendChild(o); }
-  el.value = (looks || []).includes(value) ? value : "Any";
+function lookList(value) {
+  lastLooks = JSON.stringify(S.looks || {});
+  const el = $("look"), keep = value || el.value;
+  const looks = (S.looks || {})[val($("media")) || "Image"] || ["Any"];
+  el.innerHTML = "";
+  for (const l of looks) { const o = document.createElement("option"); o.value = o.textContent = l; el.appendChild(o); }
+  el.value = looks.includes(keep) ? keep : "Any";
 }
 
 let lastQ = "";
@@ -388,7 +391,8 @@ async function usePicture(media) {
     const r = await api("/api/use_picture", {n: open.n, media});
     closeSheet();
     $("prompt").value = ""; edited = true;
-    seg($("media"), ["Image", "Video"], r.media, m => { $("lenrow").style.display = m === "Video" ? "" : "none"; placeholder(); });
+    seg($("media"), ["Image", "Video"], r.media, m => { $("lenrow").style.display = m === "Video" ? "" : "none"; placeholder(); lookList(); });
+    lookList();
     $("lenrow").style.display = r.media === "Video" ? "" : "none";
     await poll(); placeholder();
     window.scrollTo({top: 0, behavior: "smooth"}); $("prompt").focus();

@@ -4424,11 +4424,21 @@ def name_model_styles():
     """Give each described model the short names of its looks (model_styles.json "styles"), for the window's Style
     list - one question for every model whose description changed since. Needs the LM Studio model loaded."""
     known = _styles()
+    for m, e in known.items():               # picture or video, so the list shows the looks of the kind chosen
+        if isinstance(e, dict) and e.get("makes") and not e.get("media"):
+            e["media"] = comfy_facts.media(m, ask=False) or ""
     todo = {m: e.get("makes") for m, e in known.items()
             if isinstance(e, dict) and e.get("makes") and e.get("styles_from") != e.get("makes")}
     if not todo:
+        try:
+            with open(STYLE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(known, fh, indent=1, ensure_ascii=False)
+        except OSError:
+            pass
         return
-    names = comfy_style.name_styles(ask_schema, todo, comfy_style.style_choices(known))
+    # all described models together, so one look has one name in the list
+    names = comfy_style.name_styles(ask_schema, {m: e.get("makes") for m, e in known.items()
+                                                 if isinstance(e, dict) and e.get("makes") and e.get("media")})
     if not names:
         return
     for m, styles in names.items():
@@ -4463,6 +4473,15 @@ def model_makes(base, search=True):
         # the same family as a model already described here: start from that, then the web for this one in particular
         found.append(("%s (the same model family, described before)" % os.path.basename(sib),
                       _styles()[os.path.basename(sib)]["makes"]))
+    if not prompts and path:
+        # no community prompts (a video model's posts often have none): its own Civitai page, found by fingerprint
+        try:
+            ci = comfy_civitai.lora_info(path, print) or {}
+        except Exception:
+            ci = {}
+        page = " ".join(str(ci.get("page") or ci.get("about") or "").split())
+        if page:
+            found.append(("its own Civitai page (%s, written by its maker)" % (ci.get("name") or k), page[:1500]))
     if not prompts:
         name = re.sub(r"\.(safetensors|gguf|ckpt|pt|bin)$", "", k, flags=re.I)
         family = family_from_file(base, False)

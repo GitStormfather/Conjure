@@ -163,6 +163,7 @@ class Pill(tk.Canvas):
         h = 38 if big else 30
         super().__init__(master, width=w, height=h, bg=bg, highlightthickness=0, cursor="hand2")
         self.text, self.command, self.selected, self.enabled, self.hover = text, command, selected, True, False
+        self.big, self.fixed = big, width is not None
         self.w, self.h = w, h
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
@@ -180,7 +181,13 @@ class Pill(tk.Canvas):
     def set(self, selected=None, enabled=None, text=None):
         if selected is not None: self.selected = selected
         if enabled is not None: self.enabled = enabled
-        if text is not None: self.text = text
+        if text is not None and text != self.text:
+            self.text = text
+            if not self.fixed:            # the pill fits its new text
+                tmp = tk.Label(self, text=text, font=self.font)
+                self.w = tmp.winfo_reqwidth() + (34 if self.big else 22) + (self.ICON + 6 if self.icon else 0)
+                tmp.destroy()
+                self.configure(width=self.w)
         self.draw()
 
     def draw(self):
@@ -1159,24 +1166,38 @@ class App:
         # was asked for, so nothing is chosen or left out for its style
         tk.Label(bar, text="Style", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
         self.look_var = tk.StringVar(value=self.state.get("art_style") or "Any")
-        self.look_box = ttk.Combobox(bar, textvariable=self.look_var, width=14, state="readonly",
-                                     postcommand=lambda: self.look_box.configure(values=self.looks()))
-        self.look_box.configure(values=self.looks())
-        self.look_box.pack(side="left")
+        self.look_pill = Pill(bar, self.look_var.get() + "  \u25be", command=self.pick_look)
+        self.look_pill.pack(side="left")
         self.make_btn = Pill(bar, "Make", command=self.make_or_stop, selected=True, big=True, width=110)
         self.make_btn.pack(side="right")
         self.pic_btn = Pill(bar, "+ Picture", command=self.pick_start_image)
         self.pic_btn.pack(side="right", padx=10)
         self._media_changed(self.media_seg.value)
 
-    def looks(self):
-        """The Style list: Any, then the looks the models here make (model_styles.json, filled in during runs)."""
+    def looks(self, media=None):
+        """The Style list: Any, then the looks the models here make of the kind chosen (Image or Video), from
+        model_styles.json (filled in during runs)."""
         try:
             with open(os.path.join(HERE, "model_styles.json"), encoding="utf-8") as fh:
                 entries = json.load(fh)
         except (OSError, ValueError):
             entries = {}
-        return ["Any"] + comfy_style.style_choices(entries)
+        media = media or ("video" if self.media_seg.value == "Video" else "image")
+        return ["Any"] + comfy_style.style_choices(entries, media)
+
+    def set_look(self, value):
+        self.look_var.set(value)
+        self.look_pill.set(text=value + "  \u25be")
+
+    def pick_look(self):
+        """The Style menu, under its pill, in the window's colours."""
+        menu = tk.Menu(self.root, tearoff=0, bg=CARD, fg=TEXT, activebackground=CARD_HI, activeforeground=WHITE,
+                       bd=0, relief="flat", font=(FONT, 10))
+        for v in self.looks():
+            menu.add_radiobutton(label=v, value=v, variable=self.look_var, command=lambda v=v: self.set_look(v),
+                                 selectcolor=WHITE)
+        p = self.look_pill
+        menu.tk_popup(p.winfo_rootx(), p.winfo_rooty() + p.winfo_height() + 2)
 
     def look(self):
         """The chosen style, or "" for Any."""
@@ -1184,6 +1205,8 @@ class App:
         return "" if v.lower() in ("", "any") else v
 
     def _media_changed(self, value):
+        if hasattr(self, "look_pill") and self.look_var.get() not in self.looks():
+            self.set_look("Any")                     # that look is not one the other kind of model makes
         if value == "Video":
             self.len_box.pack(side="left", before=self.shape_box)
         else:

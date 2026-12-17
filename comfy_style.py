@@ -54,17 +54,18 @@ def describe_model(ask, name, prompts=(), found=()):
         evidence = "PROMPTS OF ITS MOST-LIKED PICTURES ON CIVITAI (numbered):\n" + "\n".join(
             "%d. %s" % (i, p.replace("\n", " ")) for i, p in enumerate(prompts))
     elif found:
-        evidence = "WEB SEARCH RESULTS ABOUT IT:\n" + "\n".join("- %s: %s" % (t, s) for t, s in list(found)[:8])
+        evidence = "WHAT IS WRITTEN ABOUT IT:\n" + "\n".join("- %s: %s" % (t, s) for t, s in list(found)[:8])
     else:
         return None
     r = ask("A picture or video model file: %s.\n%s\n\nAnswer from this evidence only, with JSON:\n"
-            "makes = one short line on what this model's pictures look like: FIRST the main look or art style that "
+            "makes = one short line on what this model's pictures (or, for a video model, its videos) look like: "
+            "FIRST the main look or art style that "
             "most of them share (say \"mostly ...\"), then other looks only if many of them have those, then what they "
             "usually show; or \"unknown\" if the evidence does not say;\n"
             "edits = true only if the evidence shows it is made to CHANGE a given picture from an instruction (an "
             "editing model), else false;\n"
             "not_picture = the numbers of the prompts that contain words which do not describe a picture at all (for "
-            "example messages to the site's viewers, or contest or site tags), or [] (always [] for web results)."
+            "example messages to the site's viewers, or contest or site tags), or [] (always [] for written results)."
             % (name, evidence), DESCRIBE_SCHEMA)
     if not r:
         return None
@@ -73,7 +74,8 @@ def describe_model(ask, name, prompts=(), found=()):
             "not_picture": sorted({i for i in r.get("not_picture") or [] if isinstance(i, int) and 0 <= i < len(prompts)})}
 
 
-STYLES_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["models"], "properties": {
+STYLES_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["looks", "models"], "properties": {
+    "looks": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 40}},
     "models": {"type": "array", "maxItems": 60, "items": {
         "type": "object", "additionalProperties": False, "required": ["model", "styles"],
         "properties": {"model": {"type": "string", "maxLength": 200},
@@ -87,32 +89,42 @@ def name_styles(ask, makes, known=()):
     makes = {m: d for m, d in makes.items() if d}
     if not makes:
         return {}
-    r = ask(("MODELS AND WHAT THEIR PICTURES LOOK LIKE:\n%s\n%s\nFor each model, list the looks (art styles or media) "
-             "its pictures have, from its line only: the main one first, then others it says many of them have. Each "
-             "name 1 to 3 lowercase words, a look and never a subject (for example: photo, anime, oil painting, 3d "
-             "render, pixel art, comic). Give the same look the same name for every model. JSON {\"models\": "
-             "[{\"model\": exactly as listed, \"styles\": [...]}]}")
+    r = ask(("MODELS AND WHAT THEIR PICTURES OR VIDEOS LOOK LIKE:\n%s\n%s\nThese names go in a Style menu where a "
+             "user picks the look of what they make.\n"
+             "looks = the art styles or media these lines name, as a short shared list (at most 10): each 1 to 3 "
+             "lowercase words that a person would pick a look by (for example: photo, anime, oil painting, 3d render, "
+             "pixel art, comic, watercolor). Merge looks that are the same thing under another name or a narrower "
+             "kind of it (candid photos, cinematic photos and photorealistic are all one photo look). Never a subject "
+             "(creatures, characters, women, horror, fantasy), a quality word (high quality, detailed, cutting-edge), "
+             "or a fact about the model (its base, its sound, abliterated);\n"
+             "models = for each model, the looks from that list its line says it makes, main one first; [] when its "
+             "line names no look. JSON {\"looks\": [...], \"models\": [{\"model\": exactly as listed, "
+             "\"styles\": [...]}]}")
             % ("\n".join("- %s: %s" % kv for kv in makes.items()),
                ("NAMES ALREADY IN USE (reuse them where they fit): %s\n" % ", ".join(known)) if known else ""),
             STYLES_SCHEMA)
+    norm = lambda s: " ".join(str(s).lower().split())
+    shared = {norm(s) for s in (r or {}).get("looks") or [] if norm(s)}
     out = {}
     for x in (r or {}).get("models") or []:
         if isinstance(x, dict) and x.get("model") in makes:
             names = []
             for s in x.get("styles") or []:
-                s = " ".join(str(s).lower().split())
-                if s and s not in names:
+                s = norm(s)
+                if s in shared and s not in names:          # only names from the one shared list
                     names.append(s)
             out[x["model"]] = names
     return out
 
 
-def style_choices(entries):
+def style_choices(entries, media=None):
     """The looks the described models make, the most common first, for the Style selector ("Any" is added by the
-    window). entries: the model_styles.json contents."""
+    window). entries: the model_styles.json contents; media: "image" or "video" for only that kind of model."""
     count = {}
     for e in (entries or {}).values():
-        for s in (e.get("styles") or []) if isinstance(e, dict) else []:
+        if not isinstance(e, dict) or (media and e.get("media") != media):
+            continue
+        for s in e.get("styles") or []:
             count[s] = count.get(s, 0) + 1
     return [s for s, _ in sorted(count.items(), key=lambda kv: (-kv[1], kv[0]))]
 
