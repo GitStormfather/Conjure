@@ -2564,20 +2564,9 @@ class Agent:
             passed = comfy_recipes.passed_request(task, choices, self.goal, ask=self.ask)
         except Exception:
             passed = []
-        try:
-            failed = comfy_recipes.failed_request(task, choices, self.goal, ask=self.ask)
-        except Exception:
-            failed = {}
-        named = self.asked_for(choices)
-        rest = [b for b in choices if b not in failed or b in named]
-        if failed and rest and len(rest) < len(choices):
-            # a model that only ever failed this very request waits while another can do the job: the choice is
-            # not left to the builder model, which may pick it again from an older recipe of another kind of job
-            for b in choices:
-                if b not in rest:
-                    self.log("  [agent] left out %s: it failed this same request in %d earlier run(s), and another "
-                             "installed model can do this job" % (b, failed[b]))
-            choices = rest
+        # a model is never left out for having failed this request before: a run can fail for its LoRAs, settings or
+        # prompt, or be stopped, not for the model - which model suits the job is read from the models' descriptions
+        failed = {}
         if passed:
             # a model that already passed this very request goes first, and the builder is told so plainly
             choices = passed + [b for b in choices if b not in passed]
