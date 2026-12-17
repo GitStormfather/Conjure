@@ -2956,9 +2956,11 @@ def drop_asked_for(defects, goal):
 
 
 # words for HOW a thing is made wrong (not for what it is): a flaw said in them is about the making, whatever it is of
-MADE_WRONG = re.compile(r"(?i)\b(through|merg\w*|morph\w*|melt\w*|smear\w*|blur\w*|distort\w*|deform\w*|warp\w*|"
-                        r"stretch\w*|elongat\w*|pop\w*|sudden\w*|vanish\w*|disappear\w*|appear\w*|detach\w*|"
-                        r"float\w*|duplicat\w*|overlap\w*|flicker\w*|glitch\w*|unnatural\w*|impossibl\w*|"
+# (not "stretches" or "unnatural": a requested thing can stretch, a rope or a spring, and "unnatural" is said of
+# almost anything)
+MADE_WRONG = re.compile(r"(?i)\b(through|merg\w*|morph\w*|melt\w*|smear\w*|blur\w*|distort\w*|warp\w*|"
+                        r"pop\w*|sudden\w*|vanish\w*|disappear\w*|appear\w*|detach\w*|"
+                        r"float\w*|duplicat\w*|overlap\w*|flicker\w*|glitch\w*|impossibl\w*|"
                         r"pasted|fused?|clip\w* into)\b")
 
 
