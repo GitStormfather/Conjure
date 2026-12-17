@@ -5564,6 +5564,17 @@ def add_triggers(prompt, names):
     model's answer drops or rewords one."""
     TRIGGERS_IN_USE[:] = lora_triggers(names)        # the prompt review never cuts a piece of these
     missing = [w for w in lora_triggers(names) if w.lower() not in str(prompt).lower()]
+    goal = THIS_RUN.get("goal") or ""
+    if goal:
+        # a trigger of a few words is the key the LoRA was trained on; a long "trigger" is a sample caption from its
+        # page, and its people, acts and things are that picture's: used only when it adds at most one word the
+        # request does not have (small words aside)
+        small = _stems("she he him his they them their around into onto over under through while then there about "
+                       "slowly very all both")
+        long_off = [w for w in missing if len(w.split()) > 4 and len(_stems(w) - _stems(goal) - small) > 1]
+        if long_off:
+            print("  left out trigger phrases that describe more than the request asks for: %s" % "; ".join(long_off))
+        missing = [w for w in missing if w not in long_off]
     if not missing:
         return prompt
     if SYNTAX.get("booru") or is_tag_list(prompt):
@@ -8771,6 +8782,7 @@ def main():
     if not a.check:
         run_dir = os.path.abspath(a.resume) if resumed else os.path.join(CFG["run_root"], time.strftime("run_%Y%m%d_%H%M%S"))
         THIS_RUN["dir"] = run_dir
+        THIS_RUN["goal"] = goal or ""
         RUN_START["when"] = time.strftime("%Y-%m-%d %H:%M")
         os.makedirs(run_dir, exist_ok=True)
         log_path = os.path.abspath(os.path.join(run_dir, "log.txt"))
