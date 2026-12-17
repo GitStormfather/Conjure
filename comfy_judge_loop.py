@@ -651,6 +651,79 @@ WATCH_ASK = ("Watch this video from start to end. Report only what you actually 
              "headings and their answers, nothing else.")
 
 
+# ComfyUI's Qwen3-VL samples a video at 2 frames a second and joins each pair into one step: a 6-second video is a
+# handful of moments, and a quick back-and-forth motion falls between them. A short part slowed down CLOSE_SLOW times
+# is sampled on nearly every frame.
+CLOSE_SLOW, CLOSE_SECONDS = 12, 2.0
+CLOSE_ASK = ("This clip is a short part of a video, slowed down %d times, so quick movements look slow here. Report "
+             "only what you actually see, in short plain sentences, under these headings:\nMOVES: each person, body "
+             "part or object that moves: what it is, how it moves (back and forth, in and out, up and down, side to "
+             "side, round, once across), how far (a large, a small or a tiny distance) and how many times in this "
+             "clip.\nSTILL: what does not move at all.\nDo not guess what is meant to happen. Write only the two "
+             "headings and their answers, nothing else." % CLOSE_SLOW)
+
+
+def close_clip(path):
+    """A copy of the middle CLOSE_SECONDS of a video, slowed down CLOSE_SLOW times and made small (the watcher shrinks
+    it anyway), as a temporary file; None when ffmpeg cannot make it. The caller deletes its folder."""
+    try:
+        r = subprocess.run([os.path.join(os.path.dirname(CFG["ffmpeg_bin"]), os.path.basename(CFG["ffmpeg_bin"]).replace("ffmpeg", "ffprobe")), "-v", "error", "-show_entries",
+                            "format=duration", "-of", "csv=p=0", path], capture_output=True, text=True, timeout=60)
+        length = float(r.stdout.strip() or 0)
+    except Exception:
+        length = 0.0
+    start = max(0.0, length / 2 - CLOSE_SECONDS / 2) if length > CLOSE_SECONDS else 0.0
+    out = os.path.join(tempfile.mkdtemp(prefix="conjure_close_"), "close.mp4")
+    try:
+        subprocess.run([CFG["ffmpeg_bin"], "-nostdin", "-loglevel", "error", "-y", "-ss", "%.2f" % start, "-t",
+                        "%.2f" % CLOSE_SECONDS, "-i", path, "-an", "-vf",
+                        "scale=240:-2,setpts=%d*PTS" % CLOSE_SLOW, "-r", "24", "-pix_fmt", "yuv420p", out],
+                       check=True, capture_output=True, timeout=300)
+        return out
+    except Exception:
+        shutil.rmtree(os.path.dirname(out), ignore_errors=True)
+        return None
+
+
+def watch_close(base, path):
+    """What the watcher saw in a slowed-down part of the video (CLOSE_ASK), or "": how the parts move, which the
+    whole-video watch at two frames a second cannot show."""
+    if not WATCH["models"] or not path.lower().endswith(VIDEO_EXT) or path.lower().endswith(".gif"):
+        return ""
+    clip = close_clip(path)
+    if not clip:
+        return ""
+    try:
+        name = upload_input(base, clip, "judge_close")
+    except Exception as e:
+        print("    could not copy the slowed-down part into ComfyUI: %s" % e)
+        return ""
+    finally:
+        shutil.rmtree(os.path.dirname(clip), ignore_errors=True)
+    model = WATCH["models"][0]
+    try:
+        pid = http_json(base + "/prompt", {"prompt": _watch_graph(name, model, CLOSE_ASK),
+                                           "client_id": "conjure-watch"})["prompt_id"]
+        out = (poll_history(base, pid, limit=900).get("outputs") or {}).get("5") or {}
+        text = str((out.get("text") or [""])[0])
+    except Exception as e:
+        print("    %s could not watch the slowed-down part (%s)" % (model, e))
+        return ""
+    if REFUSAL.search(text[:300]):
+        return ""
+    moves = still = ""
+    try:
+        j = json.loads(re.search(r"(?s)\{.*\}", text).group(0))
+        moves, still = " ".join(str(j.get("MOVES") or "").split()), " ".join(str(j.get("STILL") or "").split())
+    except Exception:
+        m = re.search(r"(?is)MOVES\s*:\s*(.+?)(?:\n\s*\**\s*STILL\s*:\s*(.+))?$", text.strip())
+        if m:
+            moves, still = " ".join(m.group(1).split()), " ".join((m.group(2) or "").split())
+    if len(moves) < 10:
+        return ""
+    return "MOVES: %s%s" % (moves[:900], ("\nSTILL: " + still[:400]) if still else "")
+
+
 def _combo(spec):
     """The options of a ComfyUI combo input, in either object_info format."""
     try:
@@ -796,6 +869,12 @@ def watch_video(base, path):
             got = watch_fields(text)
             if len(got) == len(WATCH_HEADS):
                 return "\n".join("%s: %s" % (h, got[h]) for h in WATCH_HEADS)
+        else:
+            if model in WATCH["models"] and not re.search(r"[A-Za-z]{3,}.*[A-Za-z]{3,}", str(text)):
+                # no words at all (a file this ComfyUI loads but cannot run as a text model writes only commas): not
+                # tried again on every video
+                print("    %s gave no usable report (no words) - not used again this run" % model)
+                WATCH["models"].remove(model)
     return ""
 
 
@@ -820,7 +899,10 @@ def watch_findings(v, report, goal=""):
     if re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", verdict) or (
             not verdict.strip() and re.search(r"(?i)\b(stiff|static|jerky|jitter\w*|frozen)\b", quality)
             and not re.search(r"(?i)\b(natural|smooth|fluid|fluent|lifelike)\b", quality)):
-        found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": 7.0})
+        # for the planner only: a held or restrained subject is meant to stay still, and the whole-video watch sees
+        # two frames a second, too few for a quick movement; whether what the request asks to move does move is
+        # checked part by part against the close look (motion_check)
+        found.append({"what": "the movement is stiff: " + got["MOTION QUALITY"], "where": "", "cap": None})
     if re.search(r"(?i)\b(blurr?y|blurred|smear\w*|out of focus|soft[- ]focus|unsharp|mushy|smudg\w*)\b", verdict):
         # the watcher's verdict calls the whole video blurred: a broken result (too strong a LoRA, or LoRAs piling
         # up, smear every frame), whatever the still-frame judge made of it - its low quality lets the LoRA test run
@@ -3374,6 +3456,31 @@ def verdict_complains(v, item):
     return True if r is None else bool(r.get("about"))
 
 
+MOTION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["movement", "shown", "quote"],
+                 "properties": {"movement": {"type": "boolean"},
+                                "shown": {"type": "string", "enum": ["yes", "partly", "no"]},
+                                "quote": {"type": "string", "maxLength": 300}}}
+
+
+def motion_check(item, close):
+    """For a part of the request that asks for movement: yes / partly / no from the close look at a slowed-down part
+    of the video (still frames cannot show movement), with the close look's own words for it; None when the part asks
+    for no movement or the answer quotes words the close look does not have."""
+    r = ask_schema("One part of a video request: %s\nWhat a close look at a slowed-down part of the video saw move and "
+                   "stay still:\n%s\n\nmovement: does this part ask for something to move or act (a motion, an "
+                   "action done to or by someone)? shown: if so, does the close look show that movement the way the "
+                   "part describes it - yes, partly (it moves, but less, more weakly, more slowly or more rarely than "
+                   "the part describes) or no (it does not move that way). quote: the close look's own words that "
+                   "decide it, copied exactly. JSON {\"movement\": true or false, \"shown\": \"yes|partly|no\", "
+                   "\"quote\": \"...\"}" % (item, close[:1500]), MOTION_SCHEMA, 0) or {}
+    if r.get("movement") is not True or r.get("shown") not in ("yes", "partly", "no"):
+        return None
+    quote = _stems(r.get("quote") or "")
+    if not quote or not quote <= _stems(close):
+        return None
+    return r["shown"], str(r.get("quote") or "")
+
+
 def check_request(media, goal, v, audio=None, watched=""):
     """Check each part of the request on its own and lower the score for what is missing: the overall score alone
     lets a picture through that shows most of the request. Every answer gets a second opinion (does what the judge said
@@ -3442,7 +3549,21 @@ def check_request(media, goal, v, audio=None, watched=""):
                 c["answer"], c["looked_again"] = "yes", True
     # The model that watches the whole video does not decide whether a requested part is there: it sees a small copy
     # at two frames a second, which misses large body movement (it calls actions the user saw done "almost no
-    # movement"). Its stiffness and hands findings are used instead (watch_findings, WATCH_NOTE).
+    # movement"). Its stiffness and hands findings are used instead (watch_findings, WATCH_NOTE). The close look sees
+    # a slowed-down part on nearly every frame: a part that asks for movement is held to what moves there - the still
+    # frames cannot show it, so a "yes" from them is not enough
+    close = (re.search(r"(?s)CLOSE LOOK[^\n]*?(MOVES:.*)", watched or "") or [None, ""])[1] if media[1] else ""
+    for c in final if close else []:
+        if c["answer"] == "unjudged" or c["seen"].startswith("(heard)"):
+            continue
+        try:
+            m = motion_check(c["item"], close)
+        except Exception:
+            m = None
+        if m and m[0] != "yes" and (c["answer"] == "yes" or (c["answer"] == "partly" and m[0] == "no")):
+            print("    \"%s\": the close look at a slowed-down part shows it %s (%s) - %s, not %s" % (
+                c["item"], "only partly" if m[0] == "partly" else "not happening", m[1][:160], m[0], c["answer"]))
+            c["answer"], c["motion"] = m[0], m[1]
     # a "no" from a model that will not look at that content is no answer: the part is left unjudged (neither
     # counted as missing nor as there), and the user is told once which model declined
     for c in final:
@@ -9618,6 +9739,9 @@ def main():
                     WATCH["reports"][c["file"]] = ""
                     rep = ""
                 if rep:
+                    close = watch_close(base, c["file"])
+                    if close:
+                        rep += "\nCLOSE LOOK (a part slowed down %d times) %s" % (CLOSE_SLOW, close)
                     WATCH["reports"][c["file"]] = rep
                     print("  watched cand %d:\n%s" % (c["cand"], "\n".join("    " + l.strip() for l in rep.splitlines()
                                                                 if l.strip())))
