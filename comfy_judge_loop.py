@@ -3462,29 +3462,69 @@ def verdict_complains(v, item):
     return True if r is None else bool(r.get("about"))
 
 
-MOTION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["movement", "shown", "quote"],
-                 "properties": {"movement": {"type": "boolean"},
-                                "shown": {"type": "string", "enum": ["yes", "partly", "no"]},
-                                "quote": {"type": "string", "maxLength": 300}}}
+MOTION_PATTERNS = ["in and out or back and forth, again and again", "round, twisting or writhing",
+                   "up and down or side to side, again and again", "once, from one place to another", "shaking or trembling",
+                   "no movement"]
+MOTION_STRENGTHS = ["none", "tiny", "gentle", "moderate", "strong"]
+WANTS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["moves", "mover", "pattern", "strength"],
+                "properties": {"moves": {"type": "boolean"}, "mover": {"type": "string", "maxLength": 80},
+                               "pattern": {"type": "string", "enum": MOTION_PATTERNS},
+                               "strength": {"type": "string", "enum": MOTION_STRENGTHS}}}
+SHOWS_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["pattern", "strength", "quote"],
+                "properties": {"pattern": {"type": "string", "enum": MOTION_PATTERNS},
+                               "strength": {"type": "string", "enum": MOTION_STRENGTHS},
+                               "quote": {"type": "string", "maxLength": 300}}}
+_WANTS = {}
+STILL_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["answer"], "properties": {
+    "answer": {"type": "string", "enum": ["yes", "no"]}}}
 
 
 def motion_check(item, close):
     """For a part of the request that asks for movement: yes / partly / no from the close look at a slowed-down part
-    of the video (still frames cannot show movement), with the close look's own words for it; None when the part asks
-    for no movement or the answer quotes words the close look does not have."""
-    r = ask_schema("One part of a video request: %s\nWhat a close look at a slowed-down part of the video saw move and "
-                   "stay still:\n%s\n\nmovement: does this part ask for something to move or act (a motion, an "
-                   "action done to or by someone)? shown: if so, does the close look show that movement the way the "
-                   "part describes it - yes, partly (it moves, but less, more weakly, more slowly or more rarely than "
-                   "the part describes) or no (it does not move that way). quote: the close look's own words that "
-                   "decide it, copied exactly. JSON {\"movement\": true or false, \"shown\": \"yes|partly|no\", "
-                   "\"quote\": \"...\"}" % (item, close[:1500]), MOTION_SCHEMA, 0) or {}
-    if r.get("movement") is not True or r.get("shown") not in ("yes", "partly", "no"):
+    of the video (still frames cannot show movement), with the close look's own words; None when the part asks for no
+    movement or an answer cannot be used. Two plain readings, compared here: the part alone (what should move, how
+    and how strongly) and the close look alone (how that thing moves) - a model asked whether one meets the other
+    tends to say yes."""
+    if item not in _WANTS:
+        _WANTS[item] = ask_schema(
+            "One part of a video request: %s\n\nmoves: true only when this part asks for something to keep moving - "
+            "an action whose motion is the point, such as thrusting, rubbing, bouncing, shaking or running. Holding, "
+            "restraining, wrapping or resting on something, a facial expression, a look, a pose or a sound is false. "
+            "mover: the thing that should move, in the part's own words. pattern: "
+            "how it should move. strength: how strongly or fast it should move, as the part describes it. JSON "
+            "{\"moves\": true or false, \"mover\": \"...\", \"pattern\": one of %s, \"strength\": one of %s}"
+            % (item, json.dumps(MOTION_PATTERNS), json.dumps(MOTION_STRENGTHS)), WANTS_SCHEMA, 0) or {}
+        if _WANTS[item].get("moves") is True:
+            # asked the other way round too: a small model answers yes to most questions, so a part counts as movement
+            # only when it is not also called a hold, an expression, a pose or a sound
+            still = ask_schema("One part of a video request: %s\n\nIs this part about a hold, a grip or restraint, "
+                               "something wrapped around or resting on something, a facial expression, a look, a pose "
+                               "or a sound - rather than about a motion that keeps going? JSON {\"answer\": \"yes\" "
+                               "or \"no\"}" % item, STILL_SCHEMA, 0) or {}
+            if still.get("answer") != "no":
+                _WANTS[item] = dict(_WANTS[item], moves=False)
+    want = _WANTS[item]
+    mover = str(want.get("mover") or "").strip()
+    if want.get("moves") is not True or not mover or not _stems(mover) or not _stems(mover) <= _stems(item) \
+            or want.get("pattern") == "no movement" or want.get("strength") in (None, "none"):
         return None
-    quote = _stems(r.get("quote") or "")
-    if not quote or not quote <= _stems(close):
+    got = ask_schema("What a close look at a slowed-down part of a video saw move and stay still:\n%s\n\nHow does "
+                     "%s move in it? pattern: how it moves (\"no movement\" when it does not move or is not "
+                     "mentioned as moving). strength: how strongly or fast it moves. quote: the close look's own words "
+                     "for it, copied exactly. JSON {\"pattern\": one of %s, \"strength\": one of %s, \"quote\": "
+                     "\"...\"}" % (close[:1500], mover, json.dumps(MOTION_PATTERNS), json.dumps(MOTION_STRENGTHS)),
+                     SHOWS_SCHEMA, 0) or {}
+    quote = _stems(got.get("quote") or "")
+    if got.get("pattern") not in MOTION_PATTERNS or got.get("strength") not in MOTION_STRENGTHS:
         return None
-    return r["shown"], str(r.get("quote") or "")
+    if quote and not quote <= _stems(close):
+        return None                                   # words the close look does not have
+    said = "%s, %s (%s)" % (got["pattern"], got["strength"], str(got.get("quote") or "not mentioned")[:160])
+    if got["pattern"] == "no movement" or got["strength"] == "none":
+        return "no", said
+    weaker = MOTION_STRENGTHS.index(got["strength"]) < MOTION_STRENGTHS.index(want["strength"])
+    other = got["pattern"] != want["pattern"] and want["pattern"] != "once, from one place to another"
+    return ("partly" if weaker or other else "yes"), said
 
 
 def check_request(media, goal, v, audio=None, watched=""):
