@@ -7873,7 +7873,14 @@ def apply_lora_changes(wf, changes, catalog, goal="", pinned=(), info=None):
                     if verdict == "no": raise ValueError("made for a different base model (%s)" % why)
                 strength = float(c.get("strength", 1.0))
                 if not -2.0 <= strength <= 2.0: raise ValueError("strength outside -2..2")
+                key = (comfy_models.base(name).lower(), round(strength, 2))
+                if key in LORA_ADDED:
+                    # added earlier in this run at this strength, and the workflow went back without it: the round
+                    # made with it did not do better - adding it again only repeats that round
+                    raise ValueError("tried at strength %s earlier in this run, and the run went back without it (it "
+                                     "did not do better); another strength or another change" % strength)
                 add_lora(wf, name, strength, target)
+                LORA_ADDED.add(key)
             else:
                 raise ValueError("unknown action")
             applied.append("%s LoRA %s (%s)" % (action, name, c.get("reason", "")))
@@ -8320,6 +8327,7 @@ MUST_CHANGE_NOTE = ("\nTHE LAST %d ROUNDS CHANGED ONLY THE PROMPT, AND THE SCORE
 
 
 LORA_FALLBACK = set()          # LoRAs Conjure added itself in this run after plans that changed nothing
+LORA_ADDED = set()             # (LoRA, strength) added to the workflow in this run
 
 
 def untried_lora(wf, info, goal, catalog):
@@ -8329,6 +8337,8 @@ def untried_lora(wf, info, goal, catalog):
     for (name, g), ok in list(_RELEVANT.items()):
         if not ok or g != goal or name in LORA_FALLBACK or comfy_models.base(name).lower() in have:
             continue
+        if any(b == comfy_models.base(name).lower() for b, _s in LORA_ADDED):
+            continue                     # tried in this run already
         if catalog and name not in catalog:
             continue
         try:
