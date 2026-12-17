@@ -204,10 +204,17 @@ def _versions(name):
 
 
 def open_vision_judges(model_name, limit=4, log=print):
-    """Vision models on Hugging Face that are the given LM Studio model with its refusals removed ("abliterated" /
+    return open_models(model_name, limit, log, vision=True)
+
+
+def open_models(model_name, limit=4, log=print, vision=False):
+    """Models on Hugging Face that are the given LM Studio model with its refusals removed ("abliterated" /
     "heretic" / "uncensored" copies), as GGUF with the vision projector (mmproj) file LM Studio needs to read
     pictures: [{"repo", "file", "mmproj", "size_gb", "downloads"}], most downloaded first. Searched by the model's
-    own name (google/gemma-4-12b-qat -> gemma-4-12b), so it fits whichever judge is set."""
+    own name (google/gemma-4-12b-qat -> gemma-4-12b), so it fits whichever judge is set. vision=False: any GGUF copy
+    (a text model, such as the builder, needs no mmproj file), in the quantisation the model in use has (its
+    "@q3_k_xl"), else Q4_K_M."""
+    want = (re.search(r"@(\w+)$", str(model_name)) or [None, "q4_k_m"])[1].lower()
     base = re.sub(r"(?i)[-_.](qat|it|instruct|gguf|q\d\w*|\d+bit|mlx)\b.*$", "",
                   str(model_name).split("/")[-1].split("@")[0])
     found, seen = [], set()
@@ -228,10 +235,14 @@ def open_vision_judges(model_name, limit=4, log=print):
             except Exception:
                 continue
             mm = [f for f in files if re.search(r"(?i)mmproj.*\.gguf$", f["path"])]
-            main = [f for f in files if re.search(r"(?i)q4_k_m\.gguf$", f["path"]) and "mmproj" not in f["path"].lower()]
-            if mm and main:
-                found.append({"repo": repo, "file": main[0]["path"], "mmproj": mm[0]["path"],
-                              "size_gb": round((main[0]["size"] + mm[0]["size"]) / 1e9, 1), "downloads": h.get("downloads", 0)})
+            ggufs = [f for f in files if f["path"].lower().endswith(".gguf") and "mmproj" not in f["path"].lower()]
+            main = ([f for f in ggufs if re.search(r"(?i)%s\.gguf$" % re.escape(want), f["path"])]
+                    or [f for f in ggufs if re.search(r"(?i)q4_k_m\.gguf$", f["path"])])
+            if main and (mm or not vision):
+                extra = mm[0] if vision else None
+                found.append({"repo": repo, "file": main[0]["path"], "mmproj": extra["path"] if extra else "",
+                              "size_gb": round((main[0]["size"] + (extra["size"] if extra else 0)) / 1e9, 1),
+                              "downloads": h.get("downloads", 0)})
             if len(found) >= limit:
                 return found
     return found

@@ -620,6 +620,16 @@ DESCRIBE_FRAME = ("Describe this picture for someone who must continue it as a v
                   "camera is. Plain sentences, no lists, under 120 words.")
 REFUSAL = re.compile(r"(?i)\b(i (cannot|can't|can not|won't|will not|am unable|am not able)|i'm (unable|not able|sorry)|"
                      r"(am|are) (prohibited|not allowed|not permitted))\b")
+# a reason a model gives for declining a request (its content rules) - with REFUSAL, tells "I cannot help with that"
+# from a builder's "I cannot find that file"
+CONTENT_RULES = re.compile(r"(?i)\b(guidelines?|polic(y|ies)|inappropriate|not appropriate|harmful|explicit|"
+                           r"safety|ethical|content (rules|restrictions)|against my|prohibited|not permitted)\b")
+
+
+def refuses(text):
+    """True when a text model's answer declines the request on content grounds."""
+    head = str(text or "")[:400]
+    return bool(REFUSAL.search(head) and CONTENT_RULES.search(head))
 
 
 WATCH = {"models": None, "reports": {}, "said": False}
@@ -3622,6 +3632,57 @@ def _facts_search(query):
     return web_search(query) if CFG["research_syntax"] != "never" else []
 
 
+def _strings(t):
+    """The string values of the first JSON object in a model's answer (a refusal can sit in one field)."""
+    at = t.find("{")
+    try:
+        obj = json.JSONDecoder().raw_decode(t[at:])[0] if at >= 0 else {}
+    except ValueError:
+        return []
+    out, todo = [], [obj]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict): todo += list(x.values())
+        elif isinstance(x, list): todo += x
+        elif isinstance(x, str): out.append(x)
+    return out
+
+
+REFUSED = {"told": False}
+
+
+def builder_refusal(text):
+    """Tell the user, once per run, that the loaded text model declines this request (its own training, not a
+    Conjure setting), and list copies of it with those refusals removed. Nothing is downloaded."""
+    if REFUSED["told"]:
+        return
+    REFUSED["told"] = True
+    model = LMS_LOADED.get("model") or CFG["builder_model"] or CFG["judge_model"]
+    role = "builder" if CFG["builder_model"] and model == CFG["builder_model"] else "judge"
+    print("\n  WARNING: the %s model %s DECLINES this request (%r). That refusal is trained into the model; Conjure "
+          "has no setting that turns it off, and its answers are not used. A copy of the model with those refusals "
+          "removed does the same work - set it as %s_model:"
+          % (role, model, re.sub(r"\s+", " ", str(text).strip())[:160], role))
+    try:
+        hits = comfy_hf.open_models(model, vision=role == "judge")
+    except Exception as e:
+        hits = []
+        print("  could not search Hugging Face: %s" % e)
+    for h in hits:
+        print("    https://huggingface.co/%s  (%s%s, about %.1f GB, %d downloads)" % (
+            h["repo"], h["file"], (" with " + h["mmproj"]) if h.get("mmproj") else "", h["size_gb"], h["downloads"]))
+    if not hits:
+        print("    (none found for %s - search Hugging Face or LM Studio for its name with \"abliterated\")" % model)
+    print("  In LM Studio, download it%s, then put its LM Studio name (from `lms ls`) as %s_model in your settings "
+          "file. Your choice - Conjure does not download it.\n" % (" together with its mmproj file" if role == "judge" else "", role))
+    try:
+        comfy_notify.engine_notify("Conjure: the %s model declines this request" % role,
+                                   "%s will not do this request. See the console for copies of it without those "
+                                   "refusals." % model)
+    except Exception:
+        pass
+
+
 def ask_schema(text, schema, temperature=0.3):
     """Ask the loaded LM Studio model for JSON matching a schema (used by the workflow builder).
     Returns a dict or None. Forced schema first (fast, reliable), then a thinking pass."""
@@ -3644,6 +3705,12 @@ def ask_schema(text, schema, temperature=0.3):
             print("  builder question failed: %s" % e); continue
         t = re.sub(r"<think>.*?</think>|```(?:json)?", "",
                    msg.get("content") or msg.get("reasoning_content") or "", flags=re.S)
+        said = [t.strip()] + [v for v in _strings(t) if isinstance(v, str)]
+        if any(refuses(x) for x in said):
+            # the model declines the request itself: its words must not become a prompt or a plan
+            builder_refusal(t)
+            why.append("%s: the model declined the request" % ("thinking" if think else "direct"))
+            continue
         for at in reversed([m.start() for m in re.finditer(r"\{", t)]):
             try: obj = json.JSONDecoder().raw_decode(t[at:])[0]
             except ValueError: continue
