@@ -105,7 +105,7 @@
       <div class="row"><label>Make</label><div class="seg" id="media"></div></div>
       <div class="row" id="lenrow"><label>Length</label><div class="seg" id="length"></div></div>
       <div class="row"><label>Shape</label><div class="seg" id="shape"></div></div>
-      <div class="row"><label>Style</label><select id="look"></select></div>
+      <div class="row" id="lookrow"><label>Style</label><select id="look"></select></div>
     </div>
     <div class="row spread" style="margin-top:10px">
       <label class="pill" style="cursor:pointer">+ Picture<input type="file" id="pic" accept="image/*" hidden></label>
@@ -209,13 +209,13 @@ function render(s) {
   if (key !== lastItems) { lastItems = key; grid(s.items); }
 }
 
-// the Style list: Any (as if no style was asked for), then the looks the models here make
-// (picture looks with Image chosen, video looks with Video)
+// the Style list, for pictures only: Any (as if no style was asked for), then the looks the picture models make
 let lastLooks = "";
 function lookList(value) {
-  lastLooks = JSON.stringify(S.looks || {});
+  lastLooks = JSON.stringify(S.looks || []);
+  $("lookrow").style.display = val($("media")) === "Video" ? "none" : "";
   const el = $("look"), keep = value || el.value;
-  const looks = (S.looks || {})[val($("media")) || "Image"] || ["Any"];
+  const looks = S.looks || ["Any"];
   el.innerHTML = "";
   for (const l of looks) { const o = document.createElement("option"); o.value = o.textContent = l; el.appendChild(o); }
   el.value = looks.includes(keep) ? keep : "Any";
@@ -419,7 +419,7 @@ $("make").onclick = async () => {
       if (!confirm("Stop this run? What was made so far is kept.")) return;
       await api("/api/stop", {});
     } else {
-      await api("/api/start", {prompt: $("prompt").value, media: val($("media")), length: val($("length")), shape: val($("shape")), look: $("look").value});
+      await api("/api/start", {prompt: $("prompt").value, media: val($("media")), length: val($("length")), shape: val($("shape")), look: val($("media")) === "Video" ? "" : $("look").value});
       edited = false;
     }
     poll();

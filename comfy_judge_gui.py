@@ -1162,11 +1162,12 @@ class App:
         self.shape_seg = Segmented(self.shape_box, shapes, self.state.get("shape", "Auto"), icons=dict(
             {s: tuple(int(x) for x in s.split(":")) for s in shapes if ":" in s}, Auto="any"))
         self.shape_seg.pack(side="left")
-        # the look to make it in: the looks the installed models make (named during runs), or Any - as if no style
-        # was asked for, so nothing is chosen or left out for its style
-        tk.Label(bar, text="Style", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
+        # pictures only: the look to make it in - the looks the installed picture models make (named during runs),
+        # or Any, as if no style was asked for, so nothing is chosen or left out for its style
+        self.look_box = tk.Frame(bar, bg=PANEL)
+        tk.Label(self.look_box, text="Style", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
         self.look_var = tk.StringVar(value=self.state.get("art_style") or "Any")
-        self.look_pill = Pill(bar, self.look_var.get() + "  \u25be", command=self.pick_look)
+        self.look_pill = Pill(self.look_box, self.look_var.get() + "  \u25be", command=self.pick_look)
         self.look_pill.pack(side="left")
         self.make_btn = Pill(bar, "Make", command=self.make_or_stop, selected=True, big=True, width=110)
         self.make_btn.pack(side="right")
@@ -1174,16 +1175,15 @@ class App:
         self.pic_btn.pack(side="right", padx=10)
         self._media_changed(self.media_seg.value)
 
-    def looks(self, media=None):
-        """The Style list: Any, then the looks the models here make of the kind chosen (Image or Video), from
-        model_styles.json (filled in during runs)."""
+    def looks(self):
+        """The Style list (pictures only): Any, then the looks the picture models here make, from model_styles.json
+        (filled in during runs)."""
         try:
             with open(os.path.join(HERE, "model_styles.json"), encoding="utf-8") as fh:
                 entries = json.load(fh)
         except (OSError, ValueError):
             entries = {}
-        media = media or ("video" if self.media_seg.value == "Video" else "image")
-        return ["Any"] + comfy_style.style_choices(entries, media)
+        return ["Any"] + comfy_style.style_choices(entries, "image")
 
     def set_look(self, value):
         self.look_var.set(value)
@@ -1200,17 +1200,17 @@ class App:
         menu.tk_popup(p.winfo_rootx(), p.winfo_rooty() + p.winfo_height() + 2)
 
     def look(self):
-        """The chosen style, or "" for Any."""
+        """The chosen style, or "" for Any - and always "" for a video, which has no Style choice."""
         v = self.look_var.get().strip()
-        return "" if v.lower() in ("", "any") else v
+        return "" if v.lower() in ("", "any") or self.media_seg.value == "Video" else v
 
     def _media_changed(self, value):
-        if hasattr(self, "look_pill") and self.look_var.get() not in self.looks():
-            self.set_look("Any")                     # that look is not one the other kind of model makes
         if value == "Video":
             self.len_box.pack(side="left", before=self.shape_box)
+            self.look_box.pack_forget()              # no Style for videos (the picture choice is kept for later)
         else:
             self.len_box.pack_forget()
+            self.look_box.pack(side="left", after=self.shape_box)
         if self.start_image:                     # Image: the picture is edited; Video: the video starts from it
             self.set_start_image(self.start_image)
 

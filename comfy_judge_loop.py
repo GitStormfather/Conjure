@@ -4424,7 +4424,7 @@ def name_model_styles():
     """Give each described model the short names of its looks (model_styles.json "styles"), for the window's Style
     list - one question for every model whose description changed since. Needs the LM Studio model loaded."""
     known = _styles()
-    for m, e in known.items():               # picture or video, so the list shows the looks of the kind chosen
+    for m, e in known.items():               # picture models only: the Style list is for pictures
         if isinstance(e, dict) and e.get("makes") and not e.get("media"):
             e["media"] = comfy_facts.media(m, ask=False) or ""
     todo = {m: e.get("makes") for m, e in known.items()
@@ -4438,7 +4438,7 @@ def name_model_styles():
         return
     # all described models together, so one look has one name in the list
     names = comfy_style.name_styles(ask_schema, {m: e.get("makes") for m, e in known.items()
-                                                 if isinstance(e, dict) and e.get("makes") and e.get("media")})
+                                                 if isinstance(e, dict) and e.get("makes") and e.get("media") == "image"})
     if not names:
         return
     for m, styles in names.items():
@@ -8459,8 +8459,8 @@ def main():
     goal = (a.prompt or "").strip()
     if not goal and not a.check and sys.stdin.isatty():
         goal = input("What should it make? ").strip()
-    look = " ".join(str(CFG.get("art_style") or "").split())
-    if goal and look and look.lower() not in goal.lower():
+    look = " ".join(str(CFG.get("art_style") or "").split()) if CFG.get("media") != "video" else ""
+    if goal and look and look.lower() not in goal.lower():         # (pictures only: videos have no Style choice)
         # the style you chose is part of the request: the model choice, the prompt and the judge all go by it
         goal = "%s Style: %s." % (goal if goal.endswith((".", "!", "?")) else goal + ".", look)
         print("  style you chose: %s (added to the request)" % look)

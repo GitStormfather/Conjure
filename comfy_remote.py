@@ -156,7 +156,7 @@ def snapshot(app):
             "pass": app._thr(), "source": source, "items": out,
             "prompt": app.prompt_text(), "media": app.media_seg.value, "length": app.len_seg.value,
             "shape": app.shape_seg.value, "picture": os.path.basename(pic) if pic else "",
-            "look": app.look() or "Any", "looks": {"Image": app.looks("image"), "Video": app.looks("video")},
+            "look": app.look_var.get() or "Any", "looks": app.looks(),
             "question": question(app)}
 
 
