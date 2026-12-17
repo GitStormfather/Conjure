@@ -5741,22 +5741,27 @@ def lora_triggers(names):
                           r"([^\s\"'`,.;:]+(?:[ \t]+[a-z0-9_][^\s\"'`,.;:]*){0,3})",
                           str(ci.get("about") or ci.get("page") or ""))
             words = [m.group(1).strip()] if m else []
-        keys = []
-        for w in words if isinstance(words, (list, tuple)) else []:
-            w = str(w).strip().strip(",")
-            if not 2 < len(w) <= 300 or re.search(r"(?i)\b(see|check|read)\b.{0,30}\b(description|page|notes|details)\b", w):
-                continue
-            if len(w.split()) > 4:
-                # a whole example prompt in the trigger field is not a trigger; one that starts with a short key
-                # ("key words, a woman is ...") keeps that key
-                first = w.split(",")[0].strip()
-                if "," not in w or len(first.split()) > 4:
-                    continue
-                w = first
-            if w not in keys:
-                keys.append(w)
-        out += pick_triggers(name, keys, str(ci.get("about") or "")[:600])
+        out += pick_triggers(name, trigger_keys(words), str(ci.get("about") or "")[:600])
     return list(dict.fromkeys(out))
+
+
+def trigger_keys(words):
+    """The trigger words of a LoRA's trigger field, without placeholders ('see LoRA description') and without whole
+    example prompts: one that starts with a short key ("key words, a woman is ...") keeps that key, but not the
+    opening of a sentence ("A digital, 3d CGI video that ...")."""
+    keys = []
+    for w in words if isinstance(words, (list, tuple)) else []:
+        w = str(w).strip().strip(",")
+        if not 2 < len(w) <= 300 or re.search(r"(?i)\b(see|check|read)\b.{0,30}\b(description|page|notes|details)\b", w):
+            continue
+        if len(w.split()) > 4:
+            first = w.split(",")[0].strip()
+            if "," not in w or len(first.split()) > 4 or re.match(r"(?i)(a|an|the)\b", first):
+                continue
+            w = first
+        if w not in keys:
+            keys.append(w)
+    return keys
 
 
 TRIGGER_PICK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["fit"], "properties": {
@@ -6773,9 +6778,21 @@ def use_new_model(wf, pick, prompt, info=None):
         if not targets:
             return None
         add_lora(wf, name, 0.8, next(iter(targets)))
-        words = [w for w in pick.get("trigger_words") or [] if w.lower() not in prompt.lower()][:3]
-        return (prompt.rstrip(" ,") + (", " + ", ".join(words) if words else ""),
-                "added the downloaded LoRA %s (strength 0.8)%s" % (name, (" with its trigger words " + ", ".join(words)) if words else ""))
+        # the same trigger words a LoRA already installed gets (no whole example prompts; of several, those for the
+        # request), from the file's own Civitai page, or from the page it was found on
+        try:
+            words = lora_triggers([name]) or pick_triggers(name, trigger_keys(pick.get("trigger_words") or []),
+                                                           str(pick.get("about") or "")[:600])
+        except Exception:
+            words = []
+        words = [w for w in words if w.lower() not in prompt.lower()]
+        TRIGGERS_IN_USE[:] = list(dict.fromkeys(TRIGGERS_IN_USE + words))
+        if words and not (SYNTAX.get("booru") or is_tag_list(prompt)):
+            new = with_sentences(prompt, words) or prompt      # in the main description, not after the last field
+        else:
+            new = prompt.rstrip(" ,") + (", " + ", ".join(words) if words else "")
+        return (new, "added the downloaded LoRA %s (strength 0.8)%s" % (
+            name, (" with its trigger words " + ", ".join(words)) if words else ""))
     if pick["kind"] == "DiffusionModel":
         gguf = name.lower().endswith(".gguf")
         for n in wf.values():
