@@ -15,6 +15,7 @@ import comfy_hf                                   # the security-scan check ever
 import comfy_feedback                             # your corrections of the judge's scores (standard library only)
 import comfy_update                               # new versions of Conjure: checked for, installed only when you agree
 import comfy_qr                                   # the phone page's address as a QR code (Settings > Phone)
+import comfy_style                                # the looks the installed models make (the Style list)
 import video_player                               # plays videos in the window (PyAV; without it Open is used)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1154,11 +1155,33 @@ class App:
         self.shape_seg = Segmented(self.shape_box, shapes, self.state.get("shape", "Auto"), icons=dict(
             {s: tuple(int(x) for x in s.split(":")) for s in shapes if ":" in s}, Auto="any"))
         self.shape_seg.pack(side="left")
+        # the look to make it in: the looks the installed models make (named during runs), or Any - as if no style
+        # was asked for, so nothing is chosen or left out for its style
+        tk.Label(bar, text="Style", bg=PANEL, fg=FAINT, font=(FONT, 9)).pack(side="left", padx=(14, 4))
+        self.look_var = tk.StringVar(value=self.state.get("art_style") or "Any")
+        self.look_box = ttk.Combobox(bar, textvariable=self.look_var, width=14, state="readonly",
+                                     postcommand=lambda: self.look_box.configure(values=self.looks()))
+        self.look_box.configure(values=self.looks())
+        self.look_box.pack(side="left")
         self.make_btn = Pill(bar, "Make", command=self.make_or_stop, selected=True, big=True, width=110)
         self.make_btn.pack(side="right")
         self.pic_btn = Pill(bar, "+ Picture", command=self.pick_start_image)
         self.pic_btn.pack(side="right", padx=10)
         self._media_changed(self.media_seg.value)
+
+    def looks(self):
+        """The Style list: Any, then the looks the models here make (model_styles.json, filled in during runs)."""
+        try:
+            with open(os.path.join(HERE, "model_styles.json"), encoding="utf-8") as fh:
+                entries = json.load(fh)
+        except (OSError, ValueError):
+            entries = {}
+        return ["Any"] + comfy_style.style_choices(entries)
+
+    def look(self):
+        """The chosen style, or "" for Any."""
+        v = self.look_var.get().strip()
+        return "" if v.lower() in ("", "any") else v
 
     def _media_changed(self, value):
         if value == "Video":
@@ -2215,7 +2238,7 @@ class App:
 
     def _save_state(self):
         self.state.update(prompt=self.prompt_text(), media=self.media_seg.value.lower(), length=self.len_seg.value,
-                          shape=self.shape_seg.value, style=self.style_var.get(), settings=self.settings_path.get(),
+                          shape=self.shape_seg.value, art_style=self.look() or "Any", style=self.style_var.get(), settings=self.settings_path.get(),
                           workflow=self.workflow_path.get(), geometry=self.root.geometry(),
                           check_updates=bool(self.check_updates.get()), phone_on=bool(self.phone_on.get()),
                           civitai_key=self.civitai_key.get().strip(), hf_token=self.hf_token.get().strip(),
@@ -2268,6 +2291,8 @@ class App:
             cmd += ["--set", "video_seconds=%s" % self.len_seg.value.rstrip("s")]
         if self.shape_seg.value != "Auto":
             cmd += ["--set", "aspect_ratio=%s" % self.shape_seg.value]
+        if self.look():
+            cmd += ["--set", "art_style=%r" % self.look()]
         if self.start_image:
             cmd += ["--start-image", self.start_image]
         if self.plan_file:

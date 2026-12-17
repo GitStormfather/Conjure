@@ -156,6 +156,7 @@ def snapshot(app):
             "pass": app._thr(), "source": source, "items": out,
             "prompt": app.prompt_text(), "media": app.media_seg.value, "length": app.len_seg.value,
             "shape": app.shape_seg.value, "picture": os.path.basename(pic) if pic else "",
+            "look": app.look() or "Any", "looks": app.looks(),
             "question": question(app)}
 
 
@@ -314,6 +315,8 @@ def start(app, data):
     for seg, key in ((app.len_seg, "length"), (app.shape_seg, "shape")):
         if data.get(key) in seg.pills:
             seg.choose(data[key])
+    if data.get("look") in app.looks():
+        app.look_var.set(data["look"])
     app.set_prompt(prompt)
     app.start()
     return {"ok": bool(app.proc and app.proc.poll() is None), "stage": app.stage}

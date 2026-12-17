@@ -35,6 +35,7 @@ CFG = {
                                 # "image" or "video" forces it (--video / --image do the same for one run)
     "video_seconds":  None,     # clip length for videos, in seconds (None = what the request text says, else the workflow's own)
     "aspect_ratio":   "auto",   # "auto" = the workflow's own shape; or "1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"
+    "art_style":      "",       # the look you chose (the window's Style list): added to the request; "" = any look
     "start_image":    None,     # your picture: a video starts from it (first frame), or an image request edits it; --start-image / --edit-image FILE for one run
     "template_cache": "template_cache",  # ComfyUI's example workflows are cached here when they are read from ComfyUI's web server
     "builder_model":  "",       # LM Studio model that builds workflows; "" = use judge_model
@@ -4419,6 +4420,27 @@ def without_terms(text, terms):
     return text.strip(" ,")
 
 
+def name_model_styles():
+    """Give each described model the short names of its looks (model_styles.json "styles"), for the window's Style
+    list - one question for every model whose description changed since. Needs the LM Studio model loaded."""
+    known = _styles()
+    todo = {m: e.get("makes") for m, e in known.items()
+            if isinstance(e, dict) and e.get("makes") and e.get("styles_from") != e.get("makes")}
+    if not todo:
+        return
+    names = comfy_style.name_styles(ask_schema, todo, comfy_style.style_choices(known))
+    if not names:
+        return
+    for m, styles in names.items():
+        known[m].update(styles=styles, styles_from=known[m]["makes"])
+    try:
+        with open(STYLE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(known, fh, indent=1, ensure_ascii=False)
+        print("  styles of the installed models, for the Style list: %s" % ", ".join(comfy_style.style_choices(known)))
+    except OSError:
+        pass
+
+
 def model_makes(base, search=True):
     """One line on what an installed base model's pictures look like, written by the loaded LM Studio model from the
     prompts of the model's most-liked Civitai pictures, else from a web search about it; "" when nothing tells.
@@ -8418,6 +8440,11 @@ def main():
     goal = (a.prompt or "").strip()
     if not goal and not a.check and sys.stdin.isatty():
         goal = input("What should it make? ").strip()
+    look = " ".join(str(CFG.get("art_style") or "").split())
+    if goal and look and look.lower() not in goal.lower():
+        # the style you chose is part of the request: the model choice, the prompt and the judge all go by it
+        goal = "%s Style: %s." % (goal if goal.endswith((".", "!", "?")) else goal + ".", look)
+        print("  style you chose: %s (added to the request)" % look)
     if not a.check and not goal:
         ap.error('--prompt "..." is required unless --check')
     if CFG["start_image"] and CFG.get("media") not in ("image", "video"):
@@ -8754,6 +8781,10 @@ def main():
                     finally:
                         BUILDER_CHOICES["models"] = list(getattr(agent, "choices", None) or BUILDER_CHOICES["models"])
                     RECIPES.update({k: v for k, v in agent.recipes.items() if v.get("n")})
+                    try:
+                        name_model_styles()          # the builder described the models: name their looks
+                    except Exception as e:
+                        print("  could not name the models' styles: %s" % e)
                 except comfy_agent.AgentError as e:
                     print("  builder agent failed: %s" % e)
                     if start is not None or problem: return False

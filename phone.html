@@ -36,6 +36,7 @@
   .seg button.on { background:var(--hi); color:var(--text); }
   .opts { display:flex; flex-direction:column; gap:8px; margin-top:8px; }
   .opts label { color:var(--faint); font-size:12px; min-width:48px; }
+  #look { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:999px; padding:7px 12px; font:inherit; font-size:14px; }
   .pill { border:1px solid var(--line); background:var(--card); color:var(--text); padding:9px 14px; border-radius:999px; font:inherit; }
   .pill.main { background:#fff; color:#111; border-color:#fff; font-weight:700; min-width:110px; }
   .pill.danger { background:var(--bad); border-color:var(--bad); color:#111; font-weight:700; }
@@ -104,6 +105,7 @@
       <div class="row"><label>Make</label><div class="seg" id="media"></div></div>
       <div class="row" id="lenrow"><label>Length</label><div class="seg" id="length"></div></div>
       <div class="row"><label>Shape</label><div class="seg" id="shape"></div></div>
+      <div class="row"><label>Style</label><select id="look"></select></div>
     </div>
     <div class="row spread" style="margin-top:10px">
       <label class="pill" style="cursor:pointer">+ Picture<input type="file" id="pic" accept="image/*" hidden></label>
@@ -194,8 +196,10 @@ function render(s) {
     seg($("media"), ["Image", "Video"], s.media, m => { $("lenrow").style.display = m === "Video" ? "" : "none"; placeholder(); });
     seg($("length"), ["Auto", "5s", "6s", "8s", "10s"], s.length);
     seg($("shape"), ["Auto", "1:1", "16:9", "9:16", "4:3", "3:4"], s.shape);
+    lookList(s.looks, s.look);
     $("lenrow").style.display = s.media === "Video" ? "" : "none";
   }
+  if (JSON.stringify(s.looks) !== lastLooks) lookList(s.looks, $("look").value || s.look);   // a run named new looks
   $("chip").style.display = s.picture ? "flex" : "none";
   $("chiplabel").textContent = val($("media")) === "Video" ? "The video starts from" : "This picture will be edited:";
   $("chipname").textContent = s.picture || "";
@@ -203,6 +207,15 @@ function render(s) {
   $("gridtitle").textContent = s.source === "library" ? "Recent results (Library)" : "This run";
   const key = JSON.stringify(s.items);
   if (key !== lastItems) { lastItems = key; grid(s.items); }
+}
+
+// the Style list: Any (as if no style was asked for), then the looks the models here make
+let lastLooks = "";
+function lookList(looks, value) {
+  lastLooks = JSON.stringify(looks || []);
+  const el = $("look"); el.innerHTML = "";
+  for (const l of looks || ["Any"]) { const o = document.createElement("option"); o.value = o.textContent = l; el.appendChild(o); }
+  el.value = (looks || []).includes(value) ? value : "Any";
 }
 
 let lastQ = "";
@@ -402,7 +415,7 @@ $("make").onclick = async () => {
       if (!confirm("Stop this run? What was made so far is kept.")) return;
       await api("/api/stop", {});
     } else {
-      await api("/api/start", {prompt: $("prompt").value, media: val($("media")), length: val($("length")), shape: val($("shape"))});
+      await api("/api/start", {prompt: $("prompt").value, media: val($("media")), length: val($("length")), shape: val($("shape")), look: $("look").value});
       edited = false;
     }
     poll();

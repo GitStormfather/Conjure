@@ -73,6 +73,50 @@ def describe_model(ask, name, prompts=(), found=()):
             "not_picture": sorted({i for i in r.get("not_picture") or [] if isinstance(i, int) and 0 <= i < len(prompts)})}
 
 
+STYLES_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["models"], "properties": {
+    "models": {"type": "array", "maxItems": 60, "items": {
+        "type": "object", "additionalProperties": False, "required": ["model", "styles"],
+        "properties": {"model": {"type": "string", "maxLength": 200},
+                       "styles": {"type": "array", "maxItems": 6, "items": {"type": "string", "maxLength": 40}}}}}}}
+
+
+def name_styles(ask, makes, known=()):
+    """{model: [style, ...]}: the looks each model's pictures have (from makes = {model: what its pictures look
+    like}), short names shared across the models so the same look has one name. known: names already in use, reused
+    where they fit."""
+    makes = {m: d for m, d in makes.items() if d}
+    if not makes:
+        return {}
+    r = ask(("MODELS AND WHAT THEIR PICTURES LOOK LIKE:\n%s\n%s\nFor each model, list the looks (art styles or media) "
+             "its pictures have, from its line only: the main one first, then others it says many of them have. Each "
+             "name 1 to 3 lowercase words, a look and never a subject (for example: photo, anime, oil painting, 3d "
+             "render, pixel art, comic). Give the same look the same name for every model. JSON {\"models\": "
+             "[{\"model\": exactly as listed, \"styles\": [...]}]}")
+            % ("\n".join("- %s: %s" % kv for kv in makes.items()),
+               ("NAMES ALREADY IN USE (reuse them where they fit): %s\n" % ", ".join(known)) if known else ""),
+            STYLES_SCHEMA)
+    out = {}
+    for x in (r or {}).get("models") or []:
+        if isinstance(x, dict) and x.get("model") in makes:
+            names = []
+            for s in x.get("styles") or []:
+                s = " ".join(str(s).lower().split())
+                if s and s not in names:
+                    names.append(s)
+            out[x["model"]] = names
+    return out
+
+
+def style_choices(entries):
+    """The looks the described models make, the most common first, for the Style selector ("Any" is added by the
+    window). entries: the model_styles.json contents."""
+    count = {}
+    for e in (entries or {}).values():
+        for s in (e.get("styles") or []) if isinstance(e, dict) else []:
+            count[s] = count.get(s, 0) + 1
+    return [s for s, _ in sorted(count.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
 def unfit_models(ask, goal, makes):
     """{model: why} for the models (of makes = {model: what it makes}) whose pictures rarely or never have the look
     the request asks for. Only a request that names a look (or clearly implies one) filters: when it names none, no
