@@ -2930,14 +2930,14 @@ OVER_TIME = re.compile(r"(?i)\b(becom\w*|increasing\w*|gradual\w*|over time|prog
 SCENE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "place", "people"],
                 "properties": {"style": {"type": "string", "maxLength": 120}, "place": {"type": "string", "maxLength": 200},
                                "people": {"type": "string", "maxLength": 300}}}
-SAME_SCENE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "place", "people"],
+SAME_SCENE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["style", "place"],
                      "properties": {k: {"type": "string", "enum": ["same", "different", "can't tell"]}
-                                    for k in ("style", "place", "people")}}
+                                    for k in ("style", "place")}}
 
 
 def _scene_of(b64):
     """What one picture shows, described on its own (never next to another picture, so nothing is taken over from
-    it): its art style, the place, and each person or creature in it."""
+    it): its art style and the place (and who is in it, for the log)."""
     mime = "image/png" if b64.startswith("iVBOR") else "image/jpeg"
     content = [{"type": "text", "text": (
         "Describe this picture in plain words. style = the kind of picture (a photo, an anime drawing, a 3D render, a "
@@ -2953,11 +2953,43 @@ def _scene_of(b64):
     return json.loads(msg.get("content") or "{}")
 
 
-def drift_from_start(media):
+CUT_SCORE = 0.6        # ffmpeg's change from one frame to the next that counts as sudden (steady motion stays below)
+
+
+def sudden_changes(path):
+    """The times (seconds) at which a video changes suddenly: one frame unlike the frame before it, measured by
+    ffmpeg's scene change score - no model is asked. It says nothing about whether the change is wrong; it only
+    says which frames to look at."""
+    try:
+        r = subprocess.run([CFG["ffmpeg_bin"], "-hide_banner", "-i", path, "-an", "-vf",
+                            "select='gte(scene,0)',metadata=print:key=lavfi.scene_score", "-f", "null", "-"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    except Exception:
+        return []
+    found = re.findall(r"pts_time:([0-9.]+)\s*\n.*?scene_score=([0-9.]+)", r.stderr or "")
+    return [round(float(t), 2) for t, sc in found if float(sc) >= CUT_SCORE]
+
+
+def frame_at(path, t, side):
+    """The frame of a video at t seconds, as a JPEG for the vision model, or None."""
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "f.png")
+        subprocess.run([CFG["ffmpeg_bin"], "-loglevel", "error", "-y", "-ss", str(t), "-i", path, "-frames:v", "1", out],
+                       capture_output=True, timeout=120)
+        if not os.path.isfile(out):
+            return None
+        with Image.open(out) as im:
+            return jpeg_b64(im, side)
+
+
+def drift_from_start(media, path=None):
     """For a video made from the user's picture: what its later frames left of that picture - "the art style",
-    "the place", "the people" (the model cut to another look, place or person) - or [] when it kept them. The start
-    picture and each frame are described apart, then the descriptions compared: asked side by side, the judge tends
-    to call any two pictures the same."""
+    "the place" (the model turned it into another look or place) - or [] when it kept them. The start picture and
+    each frame are described apart, then the descriptions compared: asked side by side, the judge tends to call any
+    two pictures the same. The frames compared: the one right after each sudden change (sudden_changes) when the
+    video has one - a model often shows the picture for a moment, then jumps to another shot - else the middle one;
+    and the last. (Who is in it is not compared: a description of a person changes with their clothes and pose.)"""
     pictures, is_video = media
     if not is_video or not START.get("b64") or len(pictures) < 2:
         return []
@@ -2967,25 +2999,29 @@ def drift_from_start(media):
     gone, seen = None, []
     # the middle and the last frame: one description can be off (a map called a calendar), so only what BOTH
     # frames changed counts
-    for frame in (pictures[len(pictures) // 2], pictures[-1]):
+    frames = []
+    for t in (sudden_changes(path) if path else [])[:2]:
+        f = frame_at(path, t + 0.02, CFG["video_frame_side"])
+        if f:
+            frames.append(f)
+            print("    the video changes suddenly at %.2f s - that moment is compared with the start picture" % t)
+    frames = (frames or [pictures[len(pictures) // 2]]) + [pictures[-1]]
+    for frame in frames:
         later = _scene_of(frame)
         r = ask_schema(
             "Two descriptions: A is the picture a video started from, B a frame from later in that video.\n"
-            "A: style: %s; place: %s; people: %s\nB: style: %s; place: %s; people: %s\n"
-            "For each of style, place and people, are A and B the same, or different? The same place seen from "
-            "another angle or closer is the same place; another kind of room is a different place. People are "
-            "different only when the number of people, a hair colour, a hair length or a skin tone differs. "
-            "JSON {\"style\": ..., \"place\": ..., \"people\": ...}" % (
-                start.get("style"), start.get("place"), start.get("people"),
-                later.get("style"), later.get("place"), later.get("people")), SAME_SCENE_SCHEMA, 0)
-        now = {k for k in ("style", "place", "people") if isinstance(r, dict) and r.get(k) == "different"}
+            "A: style: %s; place: %s\nB: style: %s; place: %s\n"
+            "For each of style and place, are A and B the same, or different? The same place seen from another "
+            "angle or closer is the same place; another kind of room is a different place. "
+            "JSON {\"style\": ..., \"place\": ...}" % (
+                start.get("style"), start.get("place"), later.get("style"), later.get("place")), SAME_SCENE_SCHEMA, 0)
+        now = {k for k in ("style", "place") if isinstance(r, dict) and r.get(k) == "different"}
         gone = now if gone is None else gone & now
-        seen.append("%s; %s; %s" % (later.get("style"), later.get("place"), later.get("people")))
+        seen.append("%s; %s" % (later.get("style"), later.get("place")))
         if not gone:
             return []
     print("    later frames: %s" % " | ".join(seen))
-    return [{"style": "the art style", "place": "the place", "people": "the people"}[k]
-            for k in ("style", "place", "people") if k in gone]
+    return [{"style": "the art style", "place": "the place"}[k] for k in ("style", "place") if k in gone]
 
 
 def drop_unseen(media, defects, path=None):
@@ -3546,7 +3582,7 @@ def judge_image(path, goal, used, negative=""):
                     v["watched"] = watched
                     watch_findings(v, watched, goal)
                 try:
-                    drifted = drift_from_start(media)
+                    drifted = drift_from_start(media, path)
                 except Exception:
                     drifted = []
                 if drifted:
