@@ -8872,12 +8872,14 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
             plan = dict(plan, lora_changes=[{"action": "add", "lora": name, "strength": strength,
                                              "target": next(iter(model_targets(wf)), ""),
                                              "reason": "the plan changed nothing twice; made for this request"}])
-    if plan and must_change and not (plan.get("changes") or plan.get("lora_changes")):
+    # a LoRA change that is already so (one in use "added" at its strength) is no change
+    only_prompt = lambda p_: bool(plan_changes_nothing(dict(p_, prompt=best.get("prompt") or ""), wf, info, best))
+    if plan and must_change and only_prompt(plan):
         print("  the plan changed only the prompt again - asking once more for a setting or LoRA change")
         again = ask([dict(content[0], text=content[0]["text"] + "\nAN EARLIER ANSWER CHANGED NOTHING BUT THE PROMPT. "
                                                                   "Include at least one entry in changes or lora_changes.")]
                     + content[1:])
-        if again and (again.get("changes") or again.get("lora_changes")):
+        if again and not only_prompt(again):
             return again
         print("  it still changed only the prompt")
         pick = untried_lora(wf, info, goal, catalog)
