@@ -8270,6 +8270,28 @@ MUST_CHANGE_NOTE = ("\nTHE LAST %d ROUNDS CHANGED ONLY THE PROMPT, AND THE SCORE
                     "history and the LoRAs' earlier results point at, and say why in its reason.")
 
 
+LORA_FALLBACK = set()          # LoRAs Conjure added itself in this run after plans that changed nothing
+
+
+def untried_lora(wf, info, goal, catalog):
+    """(LoRA, strength) of an installed LoRA the request check (lora_relevant) already found made for this request,
+    offered to the planner, not in the workflow and not added this way before in this run; None when there is none."""
+    have = {comfy_models.base(v).lower() for v in used_loras(wf).values() if v}
+    for (name, g), ok in list(_RELEVANT.items()):
+        if not ok or g != goal or name in LORA_FALLBACK or comfy_models.base(name).lower() in have:
+            continue
+        if catalog and name not in catalog:
+            continue
+        try:
+            if comfy_facts.is_speed_lora(name):
+                continue
+            strength = float((catalog or {}).get(name, {}).get("recommended_strength") or 0.8)
+        except Exception:
+            strength = 0.8
+        return name, max(-2.0, min(2.0, strength))
+    return None
+
+
 def plan_changes_nothing(plan, wf, info, best):
     """Why a plan changes nothing (each of its changes is already so, and its prompt is the current one), or [] when
     it changes something."""
@@ -8363,6 +8385,17 @@ def plan_next(sample, goal, wf, info, verdicts, history, best, catalog, similar=
         if again and not plan_changes_nothing(again, wf, info, best):
             return again
         print("  it still changes nothing")
+        pick = untried_lora(wf, info, goal, catalog)
+        if pick:
+            # the round would only repeat the same setup with new seeds: Conjure adds one installed LoRA the request
+            # check already found made for this request, not used yet in this run
+            name, strength = pick
+            LORA_FALLBACK.add(name)
+            print("  so Conjure adds an installed LoRA made for this request, not tried yet in this run: %s (%s)"
+                  % (name, strength))
+            plan = dict(plan, lora_changes=[{"action": "add", "lora": name, "strength": strength,
+                                             "target": next(iter(model_targets(wf)), ""),
+                                             "reason": "the plan changed nothing twice; made for this request"}])
     if plan and must_change and not (plan.get("changes") or plan.get("lora_changes")):
         print("  the plan changed only the prompt again - asking once more for a setting or LoRA change")
         again = ask([dict(content[0], text=content[0]["text"] + "\nAN EARLIER ANSWER CHANGED NOTHING BUT THE PROMPT. "
