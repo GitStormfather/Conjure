@@ -10683,7 +10683,18 @@ def main():
                     continue
             if not done and rnd < CFG["max_rounds"]:
                 # next attempt builds on the best result of THIS workflow, so a bad change is not carried forward
+                ran = {comfy_models.base(f) for f in used_loras(wf).values() if f}
                 wf = copy.deepcopy(stage_wf)
+                back = {comfy_models.base(f) for f in used_loras(wf).values() if f}
+                if ran - back or back - ran:
+                    # said, and told the planner: otherwise it plans for LoRAs it thinks are still in the workflow
+                    what = "; ".join(x for x in ("left out %s" % ", ".join(sorted(ran - back)) if ran - back else "",
+                                                 "back in %s" % ", ".join(sorted(back - ran)) if back - ran else "") if x)
+                    print("  this round's LoRA changes did not raise the score above the best result (%.1f), so the next "
+                          "round starts from that result's workflow: %s" % (stage_best["score"], what))
+                    history.append({"round": rnd, "note": "this round's LoRA changes did not raise the score, so the "
+                                    "workflow went back to the best result's: %s. The LoRAs now in the workflow are the "
+                                    "ones listed as in it" % what})
                 verdicts = [{k: c.get(k) for k in ("score", "missing", "wrong", "artifacts", "audio_problems", "quality_score", "defects")}
                             for c in scored]
                 similar = []
